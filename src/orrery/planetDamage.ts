@@ -1,0 +1,366 @@
+/**
+ * Pure real-time 3D planetary crust deformation engine ("Solar Smash" cratering,
+ * molten trench carving, railgun through-bores, and glacial cryo-freezing).
+ *
+ * Decoupled from Three.js so geometry mutations can be unit-tested via node:test.
+ */
+
+export interface PlanetCrustBuffer {
+  radius: number;
+  vertexCount: number;
+  unitNormals: Float32Array;
+  restRadii: Float32Array;
+  craterDepth: Float32Array; // positive = inward depression (0..0.46), negative = slight outward rim/ice (-0.032..0)
+  scorch: Float32Array; // 0 = pristine, 0..0.45 = charred obsidian rim, 0.45..1 = glowing molten lava
+  frost: Float32Array; // 0 = unfrozen, 0..1 = crystalline glacial ice sheet
+  scarHits: number;
+}
+
+export interface CrustDeformResult {
+  affectedCount: number;
+  maxDepth: number;
+  coreExposed: boolean;
+}
+
+const MAX_CRATER_DEPTH = 0.46;
+const MIN_OUTWARD_BUMP = -0.032;
+const MANTLE_EXPOSE_DEPTH = 0.058;
+
+export function createPlanetCrustBuffer(
+  radius: number,
+  initialPositions: ArrayLike<number>
+): PlanetCrustBuffer {
+  const vertexCount = Math.floor(initialPositions.length / 3);
+  const unitNormals = new Float32Array(vertexCount * 3);
+  const restRadii = new Float32Array(vertexCount);
+  const craterDepth = new Float32Array(vertexCount);
+  const scorch = new Float32Array(vertexCount);
+  const frost = new Float32Array(vertexCount);
+
+  for (let i = 0; i < vertexCount; i++) {
+    const i3 = i * 3;
+    const x = initialPositions[i3];
+    const y = initialPositions[i3 + 1];
+    const z = initialPositions[i3 + 2];
+    const len = Math.hypot(x, y, z) || radius || 1;
+    restRadii[i] = len;
+    unitNormals[i3] = x / len;
+    unitNormals[i3 + 1] = y / len;
+    unitNormals[i3 + 2] = z / len;
+  }
+
+  return {
+    radius,
+    vertexCount,
+    unitNormals,
+    restRadii,
+    craterDepth,
+    scorch,
+    frost,
+    scarHits: 0,
+  };
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function writeVertexState(
+  buf: PlanetCrustBuffer,
+  index: number,
+  outPositions: Float32Array,
+  outColors: Float32Array,
+  outFrostPositions?: Float32Array
+): void {
+  const i3 = index * 3;
+  const nx = buf.unitNormals[i3];
+  const ny = buf.unitNormals[i3 + 1];
+  const nz = buf.unitNormals[i3 + 2];
+
+  // Radial displacement relative to natural 3D terrain elevation (restRadii)
+  const iceLift = buf.frost[index] * 0.016;
+  const baseR = buf.restRadii[index];
+  const r = baseR * (1 - buf.craterDepth[index]) + buf.radius * iceLift;
+  outPositions[i3] = nx * r;
+  outPositions[i3 + 1] = ny * r;
+  outPositions[i3 + 2] = nz * r;
+
+  // Dynamic 3D glacial ice sheet: smoothly emerges through raised terrain, tucked under craters when melted
+  const f = buf.frost[index];
+  if (outFrostPositions) {
+    const restScale = baseR / Math.max(1e-5, buf.radius);
+    const hiddenR = Math.max(0.5, restScale - Math.max(0, buf.craterDepth[index]) - 0.025);
+    const topR = Math.max(1.018, restScale + 0.014);
+    const frostR = buf.radius * (hiddenR + Math.pow(f, 0.72) * (topR - hiddenR));
+    outFrostPositions[i3] = nx * frostR;
+    outFrostPositions[i3 + 1] = ny * frostR;
+    outFrostPositions[i3 + 2] = nz * frostR;
+  }
+
+  // Vertex color modulation (multiplies procedural PBR albedo texture)
+  const s = buf.scorch[index];
+  let cr = 1;
+  let cg = 1;
+  let cb = 1;
+
+  if (s > 0.001) {
+    // Crisp dark charred obsidian & ember crust around crater rims & trenches
+    const charT = clamp(s * 1.15, 0, 1);
+    cr = 1 + (0.26 - 1) * charT;
+    cg = 1 + (0.14 - 1) * charT;
+    cb = 1 + (0.11 - 1) * charT;
+  }
+
+  if (f > 0.001) {
+    const iceR = 0.72 + f * 0.14;
+    const iceG = 0.92 + f * 0.06;
+    const iceB = 1.0;
+    const mix = clamp(f * 0.9, 0, 0.92);
+    cr = cr + (iceR - cr) * mix;
+    cg = cg + (iceG - cg) * mix;
+    cb = cb + (iceB - cb) * mix;
+  }
+
+  outColors[i3] = cr;
+  outColors[i3 + 1] = cg;
+  outColors[i3 + 2] = cb;
+}
+
+/**
+ * Carves a physical 3D impact crater or molten trench at a local-space surface direction.
+ * Features a smooth depressed bowl, raised outer ejecta rim, charred border, exposed magma mantle,
+ * and automatic melting of any pre-existing Cryo frost in the blast zone.
+ */
+export function applySurfaceCrater(
+  buf: PlanetCrustBuffer,
+  dirX: number,
+  dirY: number,
+  dirZ: number,
+  angularRadiusRad: number,
+  depthStrength: number,
+  scorchStrength: number,
+  outPositions: Float32Array,
+  outColors: Float32Array,
+  outFrostPositions?: Float32Array
+): CrustDeformResult {
+  const len = Math.hypot(dirX, dirY, dirZ);
+  if (len < 1e-6) {
+    return { affectedCount: 0, maxDepth: 0, coreExposed: false };
+  }
+  const ix = dirX / len;
+  const iy = dirY / len;
+  const iz = dirZ / len;
+
+  const rimOuter = angularRadiusRad * 1.24;
+  const cosOuter = Math.cos(Math.min(Math.PI, rimOuter));
+  let affectedCount = 0;
+  let maxDepth = 0;
+
+  for (let i = 0; i < buf.vertexCount; i++) {
+    const i3 = i * 3;
+    const dot =
+      buf.unitNormals[i3] * ix +
+      buf.unitNormals[i3 + 1] * iy +
+      buf.unitNormals[i3 + 2] * iz;
+
+    if (dot < cosOuter) continue;
+
+    const angle = Math.acos(clamp(dot, -1, 1));
+    if (angle > rimOuter) continue;
+
+    affectedCount++;
+    const u = angle / Math.max(1e-4, angularRadiusRad);
+
+    if (u <= 1.0) {
+      // Smooth crater bowl profile (deepest at center, zero at u = 1)
+      const bowl = 0.5 * (1 + Math.cos(u * Math.PI));
+      const addDepth = bowl * depthStrength;
+      const nextDepth = clamp(buf.craterDepth[i] + addDepth, MIN_OUTWARD_BUMP, MAX_CRATER_DEPTH);
+      buf.craterDepth[i] = nextDepth;
+      if (nextDepth > maxDepth) maxDepth = nextDepth;
+
+      // Scorch strongest inside bowl; melts any glacial frost cleanly
+      const addScorch = (0.4 + bowl * 0.85) * scorchStrength;
+      buf.scorch[i] = clamp(Math.max(buf.scorch[i], addScorch) + bowl * scorchStrength * 0.25, 0, 1);
+      if (buf.frost[i] > 0) {
+        buf.frost[i] = Math.max(0, buf.frost[i] - (0.65 + bowl * 0.9));
+      }
+    } else {
+      // Raised ejecta rim collar (u in 1.0 .. 1.24)
+      const rimT = (u - 1.0) / 0.24;
+      const rimProfile = Math.sin(rimT * Math.PI);
+      const lift = rimProfile * Math.min(0.028, depthStrength * 0.14);
+      if (buf.craterDepth[i] < 0.04) {
+        buf.craterDepth[i] = clamp(buf.craterDepth[i] - lift, MIN_OUTWARD_BUMP, MAX_CRATER_DEPTH);
+      }
+      buf.scorch[i] = clamp(
+        Math.max(buf.scorch[i], rimProfile * scorchStrength * 0.48),
+        0,
+        1
+      );
+      if (buf.frost[i] > 0) {
+        buf.frost[i] = Math.max(0, buf.frost[i] - rimProfile * 0.45);
+      }
+    }
+
+    writeVertexState(buf, i, outPositions, outColors, outFrostPositions);
+  }
+
+  if (affectedCount > 0) {
+    buf.scarHits++;
+  }
+
+  return {
+    affectedCount,
+    maxDepth,
+    coreExposed: maxDepth >= MANTLE_EXPOSE_DEPTH,
+  };
+}
+
+/**
+ * Punches a hypervelocity through-and-through bore (Railgun):
+ * carves a clean entry shaft on the impact face AND blows a wider molten exit crater
+ * straight out the opposite side of the planet!
+ */
+export function applyThroughBore(
+  buf: PlanetCrustBuffer,
+  entryDirX: number,
+  entryDirY: number,
+  entryDirZ: number,
+  exitDirX: number,
+  exitDirY: number,
+  exitDirZ: number,
+  angularRadiusRad: number,
+  depthStrength: number,
+  outPositions: Float32Array,
+  outColors: Float32Array,
+  outFrostPositions?: Float32Array
+): CrustDeformResult {
+  const entry = applySurfaceCrater(
+    buf,
+    entryDirX,
+    entryDirY,
+    entryDirZ,
+    angularRadiusRad,
+    depthStrength,
+    0.95,
+    outPositions,
+    outColors,
+    outFrostPositions
+  );
+  const exit = applySurfaceCrater(
+    buf,
+    exitDirX,
+    exitDirY,
+    exitDirZ,
+    angularRadiusRad * 1.28,
+    Math.min(MAX_CRATER_DEPTH, depthStrength * 1.18),
+    1.0,
+    outPositions,
+    outColors,
+    outFrostPositions
+  );
+
+  return {
+    affectedCount: entry.affectedCount + exit.affectedCount,
+    maxDepth: Math.max(entry.maxDepth, exit.maxDepth),
+    coreExposed: entry.coreExposed || exit.coreExposed,
+  };
+}
+
+/**
+ * Flash-freezes a region of the planet's surface into glistening glacial ice (Cryo Ray).
+ * Zero structural destruction: cools glowing lava scars and raises 3D glacial ice sheets.
+ */
+export function applySurfaceFreeze(
+  buf: PlanetCrustBuffer,
+  dirX: number,
+  dirY: number,
+  dirZ: number,
+  angularRadiusRad: number,
+  freezeStrength: number,
+  outPositions: Float32Array,
+  outColors: Float32Array,
+  outFrostPositions?: Float32Array
+): { affectedCount: number; maxFrost: number } {
+  const len = Math.hypot(dirX, dirY, dirZ);
+  if (len < 1e-6) {
+    return { affectedCount: 0, maxFrost: 0 };
+  }
+  const ix = dirX / len;
+  const iy = dirY / len;
+  const iz = dirZ / len;
+
+  const cosLim = Math.cos(Math.min(Math.PI, angularRadiusRad));
+  let affectedCount = 0;
+  let maxFrost = 0;
+
+  for (let i = 0; i < buf.vertexCount; i++) {
+    const i3 = i * 3;
+    const dot =
+      buf.unitNormals[i3] * ix +
+      buf.unitNormals[i3 + 1] * iy +
+      buf.unitNormals[i3 + 2] * iz;
+
+    if (dot < cosLim) continue;
+
+    const angle = Math.acos(clamp(dot, -1, 1));
+    if (angle > angularRadiusRad) continue;
+
+    affectedCount++;
+    const u = angle / Math.max(1e-4, angularRadiusRad);
+    const falloff = 0.5 * (1 + Math.cos(u * Math.PI));
+
+    if (buf.scorch[i] > 0) {
+      buf.scorch[i] = Math.max(0, buf.scorch[i] - falloff * freezeStrength * 1.25);
+    }
+    const nextFrost = clamp(buf.frost[i] + falloff * freezeStrength, 0, 1);
+    buf.frost[i] = nextFrost;
+    if (nextFrost > maxFrost) maxFrost = nextFrost;
+
+    writeVertexState(buf, i, outPositions, outColors, outFrostPositions);
+  }
+
+  if (affectedCount > 0) {
+    buf.scarHits++;
+  }
+
+  return { affectedCount, maxFrost };
+}
+
+/**
+ * Restores a scarred, cratered, or frozen planet back to pristine spherical geometry & colors.
+ */
+export function resetPlanetCrust(
+  buf: PlanetCrustBuffer,
+  outPositions: Float32Array,
+  outColors: Float32Array,
+  outFrostPositions?: Float32Array
+): void {
+  buf.craterDepth.fill(0);
+  buf.scorch.fill(0);
+  buf.frost.fill(0);
+  buf.scarHits = 0;
+
+  for (let i = 0; i < buf.vertexCount; i++) {
+    const i3 = i * 3;
+    const nx = buf.unitNormals[i3];
+    const ny = buf.unitNormals[i3 + 1];
+    const nz = buf.unitNormals[i3 + 2];
+    const baseR = buf.restRadii[i];
+
+    outPositions[i3] = nx * baseR;
+    outPositions[i3 + 1] = ny * baseR;
+    outPositions[i3 + 2] = nz * baseR;
+
+    outColors[i3] = 1;
+    outColors[i3 + 1] = 1;
+    outColors[i3 + 2] = 1;
+
+    if (outFrostPositions) {
+      outFrostPositions[i3] = nx * baseR * 0.975;
+      outFrostPositions[i3 + 1] = ny * baseR * 0.975;
+      outFrostPositions[i3 + 2] = nz * baseR * 0.975;
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Remix Heliosphere — 3D Solar System \u0026 Exoplanet Orrery",
+  "description": "Interactive 3D Solar System and exoplanet orbital Orrery in Three.js with Keplerian mechanics, adjustable time-scale playback, smooth planet focus camera transitions, and live orbital telemetry.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

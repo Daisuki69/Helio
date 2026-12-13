@@ -1,0 +1,782 @@
+import {
+  clamp01,
+  computeMasterGains,
+  evaluateStepEvents,
+  getActiveTrack,
+  getSurfaceAudioMood,
+  midiToFreq,
+  type AudioMixState,
+  type MusicMode,
+  type SongTrack,
+  type SurfaceAudioMood,
+} from './audioTheory';
+
+const STORAGE_KEY = 'heliosphere.audio.v1';
+const LOOKAHEAD_MS = 25;
+const SCHEDULE_AHEAD_SEC = 0.12;
+
+export interface AudioStatusSnapshot extends AudioMixState {
+  unlocked: boolean;
+  mode: MusicMode;
+  mood: SurfaceAudioMood;
+  trackName: string;
+  bpm: number;
+}
+
+type AudioListener = (snapshot: AudioStatusSnapshot) => void;
+
+class HeliosphereAudioEngine {
+  private ctx: AudioContext | null = null;
+  private compressor: DynamicsCompressorNode | null = null;
+  private musicBus: GainNode | null = null;
+  private sfxBus: GainNode | null = null;
+
+  // Lush spatial effects buses (no static noise generators!)
+  private reverbSend: GainNode | null = null;
+  private delayNode: DelayNode | null = null;
+  private delaySend: GainNode | null = null;
+  private drumNoiseBuf: AudioBuffer | null = null;
+
+  // Precision lookahead sequencer ("A Tale of Two Clocks")
+  private schedulerTimer: number | null = null;
+  private nextNoteTime = 0;
+  private currentStep = 0;
+
+  private state: AudioMixState = {
+    muted: false,
+    musicVolume: 0.56,
+    sfxVolume: 0.72,
+  };
+
+  private mode: MusicMode = 'orbital';
+  private mood: SurfaceAudioMood = 'temperate';
+  private unlocked = false;
+  private gestureBound = false;
+  private listeners = new Set<AudioListener>();
+
+  constructor() {
+    this.loadPersistedState();
+  }
+
+  private loadPersistedState(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Partial<AudioMixState>;
+      if (typeof parsed.muted === 'boolean') this.state.muted = parsed.muted;
+      if (typeof parsed.musicVolume === 'number') {
+        this.state.musicVolume = clamp01(parsed.musicVolume);
+      }
+      if (typeof parsed.sfxVolume === 'number') {
+        this.state.sfxVolume = clamp01(parsed.sfxVolume);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  private persistState(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(this.state));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  private getCurrentTrack(): SongTrack {
+    return getActiveTrack(this.mode, this.mood);
+  }
+
+  private syncDomAndNotify(): void {
+    const track = this.getCurrentTrack();
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.dataset.audioUnlocked = String(this.unlocked);
+      document.body.dataset.audioMuted = String(this.state.muted);
+      document.body.dataset.musicMode = this.mode;
+      document.body.dataset.musicTrack = track.id;
+      document.body.dataset.musicBpm = String(track.bpm);
+      document.body.dataset.musicStep = String(this.currentStep);
+    }
+    const snap = this.getSnapshot();
+    for (const listener of this.listeners) {
+      listener(snap);
+    }
+  }
+
+  public getSnapshot(): AudioStatusSnapshot {
+    const track = this.getCurrentTrack();
+    return {
+      ...this.state,
+      unlocked: this.unlocked,
+      mode: this.mode,
+      mood: this.mood,
+      trackName: track.name,
+      bpm: track.bpm,
+    };
+  }
+
+  public subscribe(listener: AudioListener): () => void {
+    this.listeners.add(listener);
+    listener(this.getSnapshot());
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  public bindAutoUnlock(): void {
+    if (typeof window === 'undefined' || this.gestureBound) return;
+    this.gestureBound = true;
+    const onFirstGesture = () => {
+      this.unlockAudio();
+      if (this.unlocked) {
+        window.removeEventListener('pointerdown', onFirstGesture, true);
+        window.removeEventListener('keydown', onFirstGesture, true);
+        window.removeEventListener('touchstart', onFirstGesture, true);
+      }
+    };
+    window.addEventListener('pointerdown', onFirstGesture, { capture: true, passive: true });
+    window.addEventListener('keydown', onFirstGesture, { capture: true, passive: true });
+    window.addEventListener('touchstart', onFirstGesture, { capture: true, passive: true });
+    this.syncDomAndNotify();
+  }
+
+  public ensureContext(): AudioContext | null {
+    if (typeof window === 'undefined') return null;
+    if (!this.ctx) {
+      const Ctor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctor) return null;
+      try {
+        this.ctx = new Ctor();
+        this.buildAudioGraph(this.ctx);
+      } catch {
+        return null;
+      }
+    }
+    return this.ctx;
+  }
+
+  public unlockAudio(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+
+    const finishUnlock = () => {
+      this.unlocked = true;
+      this.applyMixGains(0.25);
+      this.syncTempoDelay();
+      this.startSequencer();
+      this.syncDomAndNotify();
+    };
+
+    if (ctx.state === 'suspended') {
+      ctx
+        .resume()
+        .then(() => {
+          finishUnlock();
+        })
+        .catch(() => {
+          // Will retry on next gesture
+        });
+    } else {
+      finishUnlock();
+    }
+  }
+
+  public getSfxOutput(): { ctx: AudioContext; destination: AudioNode } | null {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.sfxBus) return null;
+    if (ctx.state === 'suspended') {
+      ctx
+        .resume()
+        .then(() => {
+          if (!this.unlocked) {
+            this.unlocked = true;
+            this.applyMixGains(0.25);
+            this.syncTempoDelay();
+            this.startSequencer();
+            this.syncDomAndNotify();
+          }
+        })
+        .catch(() => {});
+    } else if (!this.unlocked) {
+      this.unlocked = true;
+      this.applyMixGains(0.25);
+      this.syncTempoDelay();
+      this.startSequencer();
+      this.syncDomAndNotify();
+    }
+    return { ctx, destination: this.sfxBus };
+  }
+
+  public isMuted(): boolean {
+    return this.state.muted;
+  }
+
+  public toggleMute(): boolean {
+    this.state.muted = !this.state.muted;
+    this.persistState();
+    if (!this.state.muted) {
+      this.unlockAudio();
+    }
+    this.applyMixGains(0.08);
+    this.syncDomAndNotify();
+    return this.state.muted;
+  }
+
+  public setMuted(muted: boolean): void {
+    if (this.state.muted === muted) return;
+    this.state.muted = muted;
+    this.persistState();
+    if (!muted) {
+      this.unlockAudio();
+    }
+    this.applyMixGains(0.08);
+    this.syncDomAndNotify();
+  }
+
+  public setMusicVolume(volume: number): void {
+    this.state.musicVolume = clamp01(volume);
+    this.persistState();
+    this.applyMixGains(0.08);
+    this.syncDomAndNotify();
+  }
+
+  public setSfxVolume(volume: number): void {
+    this.state.sfxVolume = clamp01(volume);
+    this.persistState();
+    this.applyMixGains(0.06);
+    this.syncDomAndNotify();
+  }
+
+  public setMusicScene(mode: MusicMode, surfaceStyle?: string | null): void {
+    const nextMood = getSurfaceAudioMood(surfaceStyle);
+    const changed = this.mode !== mode || this.mood !== nextMood;
+    this.mode = mode;
+    this.mood = nextMood;
+    if (changed) {
+      // Restart cleanly at bar 0 on scene change so the new theme opens on beat 1!
+      this.currentStep = 0;
+      if (this.ctx) {
+        this.nextNoteTime = Math.max(this.nextNoteTime, this.ctx.currentTime + 0.06);
+        this.syncTempoDelay();
+      }
+    }
+    this.syncDomAndNotify();
+  }
+
+  private buildAudioGraph(ctx: AudioContext): void {
+    const now = ctx.currentTime;
+
+    // Gentle warm master EQ + transparent safety limiter (zero clipping/static)
+    const highShelf = ctx.createBiquadFilter();
+    highShelf.type = 'highshelf';
+    highShelf.frequency.setValueAtTime(6800, now);
+    highShelf.gain.setValueAtTime(-2.5, now);
+
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.setValueAtTime(-9, now);
+    comp.knee.setValueAtTime(16, now);
+    comp.ratio.setValueAtTime(3.2, now);
+    comp.attack.setValueAtTime(0.01, now);
+    comp.release.setValueAtTime(0.2, now);
+
+    highShelf.connect(comp);
+    comp.connect(ctx.destination);
+    this.compressor = comp;
+
+    const musicBus = ctx.createGain();
+    musicBus.gain.setValueAtTime(0.0001, now);
+    musicBus.connect(highShelf);
+    this.musicBus = musicBus;
+
+    const sfxBus = ctx.createGain();
+    const initialGains = computeMasterGains(this.state);
+    sfxBus.gain.setValueAtTime(initialGains.sfxGain, now);
+    sfxBus.connect(comp);
+    this.sfxBus = sfxBus;
+
+    // --- 1. Warm Band-Limited Stereo Convolution Reverb ---
+    const convolver = ctx.createConvolver();
+    convolver.buffer = this.createWarmReverbImpulse(ctx, 2.2);
+
+    const reverbHighpass = ctx.createBiquadFilter();
+    reverbHighpass.type = 'highpass';
+    reverbHighpass.frequency.setValueAtTime(180, now);
+
+    const reverbLowpass = ctx.createBiquadFilter();
+    reverbLowpass.type = 'lowpass';
+    reverbLowpass.frequency.setValueAtTime(2600, now);
+
+    const reverbSend = ctx.createGain();
+    reverbSend.gain.setValueAtTime(0.36, now);
+
+    reverbSend
+      .connect(convolver)
+      .connect(reverbHighpass)
+      .connect(reverbLowpass)
+      .connect(musicBus);
+    this.reverbSend = reverbSend;
+
+    // --- 2. Tempo-Synced Dotted-Eighth Warm Echo Bus ---
+    const delaySend = ctx.createGain();
+    delaySend.gain.setValueAtTime(0.26, now);
+
+    const delayNode = ctx.createDelay(1.5);
+    const track = this.getCurrentTrack();
+    delayNode.delayTime.setValueAtTime((60 / track.bpm) * 0.75, now);
+
+    const delayFilter = ctx.createBiquadFilter();
+    delayFilter.type = 'lowpass';
+    delayFilter.frequency.setValueAtTime(2100, now);
+
+    const delayFeedback = ctx.createGain();
+    delayFeedback.gain.setValueAtTime(0.28, now);
+
+    delaySend.connect(delayNode);
+    delayNode.connect(delayFilter);
+    delayFilter.connect(delayFeedback);
+    delayFeedback.connect(delayNode);
+    delayFilter.connect(musicBus);
+
+    this.delayNode = delayNode;
+    this.delaySend = delaySend;
+
+    // --- 3. Short crisp noise buffer strictly for transient drum hits (never looped!) ---
+    const drumLen = Math.floor(ctx.sampleRate * 0.25);
+    const drumBuf = ctx.createBuffer(1, drumLen, ctx.sampleRate);
+    const drumData = drumBuf.getChannelData(0);
+    for (let i = 0; i < drumLen; i++) {
+      drumData[i] = Math.random() * 2 - 1;
+    }
+    this.drumNoiseBuf = drumBuf;
+  }
+
+  /**
+   * Builds a smooth, warm stereo concert-hall impulse response with low-pass damping
+   * so reverb tails sound velvety and musical instead of hissy.
+   */
+  private createWarmReverbImpulse(ctx: AudioContext, durationSec: number): AudioBuffer {
+    const rate = ctx.sampleRate;
+    const length = Math.floor(rate * durationSec);
+    const buf = ctx.createBuffer(2, length, rate);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buf.getChannelData(ch);
+      let lp = 0;
+      for (let i = 0; i < length; i++) {
+        const env = Math.pow(1 - i / length, 2.8);
+        const white = Math.random() * 2 - 1;
+        // One-pole low-pass smoothing removes harsh high-frequency static from the IR
+        lp = lp * 0.72 + white * 0.28;
+        data[i] = lp * env * 0.65;
+      }
+    }
+    return buf;
+  }
+
+  private syncTempoDelay(): void {
+    if (!this.ctx || !this.delayNode) return;
+    const track = this.getCurrentTrack();
+    const dottedEighth = (60 / track.bpm) * 0.75;
+    this.delayNode.delayTime.setTargetAtTime(dottedEighth, this.ctx.currentTime, 0.15);
+  }
+
+  private applyMixGains(timeConstantSec: number): void {
+    if (!this.ctx || !this.musicBus || !this.sfxBus) return;
+    const now = this.ctx.currentTime;
+    const { musicGain, sfxGain } = computeMasterGains(this.state);
+    this.musicBus.gain.setTargetAtTime(
+      this.unlocked ? musicGain : 0,
+      now,
+      Math.max(0.02, timeConstantSec)
+    );
+    this.sfxBus.gain.setTargetAtTime(sfxGain, now, 0.03);
+  }
+
+  private startSequencer(): void {
+    if (typeof window === 'undefined' || !this.ctx) return;
+    if (this.schedulerTimer !== null) return;
+
+    this.nextNoteTime = this.ctx.currentTime + 0.05;
+    this.schedulerTimer = window.setInterval(() => {
+      this.runScheduler();
+    }, LOOKAHEAD_MS);
+  }
+
+  private runScheduler(): void {
+    if (!this.ctx || this.ctx.state !== 'running') return;
+
+    // Recover gracefully if tab was backgrounded without triggering note bursts
+    if (this.nextNoteTime < this.ctx.currentTime - 0.25) {
+      this.nextNoteTime = this.ctx.currentTime + 0.04;
+    }
+
+    const track = this.getCurrentTrack();
+    const sixteenthSec = 60 / track.bpm / 4;
+
+    while (this.nextNoteTime < this.ctx.currentTime + SCHEDULE_AHEAD_SEC) {
+      if (!this.state.muted) {
+        this.scheduleStep(track, this.currentStep, this.nextNoteTime, sixteenthSec);
+      }
+      this.nextNoteTime += sixteenthSec;
+      this.currentStep = (this.currentStep + 1) % 128;
+
+      if (typeof document !== 'undefined' && document.body && this.currentStep % 4 === 0) {
+        document.body.dataset.musicStep = String(this.currentStep);
+      }
+    }
+  }
+
+  private scheduleStep(
+    track: SongTrack,
+    stepIndex: number,
+    time: number,
+    sixteenthSec: number
+  ): void {
+    const ev = evaluateStepEvents(track, stepIndex);
+
+    // 1. Warm FM Electric Piano Chords
+    if (ev.triggerChord) {
+      const chordDur = ev.stepInBar === 0 ? sixteenthSec * 14.5 : sixteenthSec * 6.0;
+      this.playElectricPianoChord(ev.chord.chordNotes, time, chordDur, ev.chordVel);
+    }
+
+    // 2. Punchy Analog Plucked Synth Bassline
+    if (ev.bassMidi !== null) {
+      this.playSynthBass(
+        midiToFreq(ev.bassMidi),
+        time,
+        sixteenthSec * 1.9,
+        ev.bassAccent ? 0.92 : 0.72
+      );
+    }
+
+    // 3. Sparkling Cosmic Arpeggio Pluck
+    if (ev.arpMidi !== null) {
+      const pan = Math.sin(stepIndex * 0.85) * 0.52;
+      this.playArpPluck(midiToFreq(ev.arpMidi), time, sixteenthSec * 2.2, 0.55, pan);
+    }
+
+    // 4. Composed Singing Lead Melody
+    if (ev.melodyNote) {
+      this.playLeadMelody(
+        midiToFreq(ev.melodyNote.midi),
+        time,
+        sixteenthSec * ev.melodyNote.lenSteps * 0.94,
+        ev.melodyNote.vel
+      );
+    }
+
+    // 5. Clean Warm Electronic Percussion Groove
+    if (ev.kickVel > 0) {
+      this.playKick(time, ev.kickVel);
+    }
+    if (ev.snareVel > 0) {
+      this.playSoftSnare(time, ev.snareVel);
+    }
+    if (ev.hatVel > 0) {
+      this.playSoftHiHat(time, ev.hatVel);
+    }
+  }
+
+  // --- SYNTHESIZER VOICES ---
+
+  /**
+   * Warm Rhodes-style FM electric piano chord with subtle stereo width and lush reverb.
+   */
+  private playElectricPianoChord(
+    midiNotes: readonly number[],
+    time: number,
+    duration: number,
+    velocity: number
+  ): void {
+    if (!this.ctx || !this.musicBus || !this.reverbSend) return;
+    const ctx = this.ctx;
+
+    const chordFilter = ctx.createBiquadFilter();
+    chordFilter.type = 'lowpass';
+    chordFilter.frequency.setValueAtTime(2200, time);
+    chordFilter.frequency.exponentialRampToValueAtTime(720, time + duration);
+
+    const chordGain = ctx.createGain();
+    const peak = 0.085 * velocity;
+    chordGain.gain.setValueAtTime(0.0001, time);
+    chordGain.gain.linearRampToValueAtTime(peak, time + 0.025);
+    chordGain.gain.exponentialRampToValueAtTime(peak * 0.55, time + 0.25);
+    chordGain.gain.exponentialRampToValueAtTime(0.0001, time + duration);
+
+    chordFilter.connect(chordGain);
+    chordGain.connect(this.musicBus);
+    chordGain.connect(this.reverbSend);
+
+    for (let i = 0; i < midiNotes.length; i++) {
+      const freq = midiToFreq(midiNotes[i]);
+      // Subtle human strum offset (12ms per voice) makes chords sound alive & pianistic!
+      const noteTime = time + i * 0.012;
+
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, noteTime);
+      osc.detune.setValueAtTime((i - 1.5) * 3.5, noteTime);
+
+      // Soft FM bell tine harmonic that fades quickly like a real Rhodes
+      const tine = ctx.createOscillator();
+      tine.type = 'sine';
+      tine.frequency.setValueAtTime(freq * 2, noteTime);
+      const tineGain = ctx.createGain();
+      tineGain.gain.setValueAtTime(0.22, noteTime);
+      tineGain.gain.exponentialRampToValueAtTime(0.001, noteTime + 0.32);
+
+      const noteDest =
+        typeof ctx.createStereoPanner === 'function'
+          ? (() => {
+              const p = ctx.createStereoPanner();
+              p.pan.setValueAtTime((i - 1.5) * 0.28, noteTime);
+              p.connect(chordFilter);
+              return p;
+            })()
+          : chordFilter;
+
+      osc.connect(noteDest);
+      tine.connect(tineGain).connect(noteDest);
+
+      osc.start(noteTime);
+      tine.start(noteTime);
+      osc.stop(time + duration + 0.05);
+      tine.stop(time + Math.min(duration, 0.36) + 0.05);
+    }
+  }
+
+  /**
+   * Warm punchy analog synthwave bass pluck (dual detuned oscillators + filter envelope).
+   */
+  private playSynthBass(freq: number, time: number, duration: number, velocity: number): void {
+    if (!this.ctx || !this.musicBus) return;
+    const ctx = this.ctx;
+
+    const osc1 = ctx.createOscillator();
+    const osc2 = ctx.createOscillator();
+    osc1.type = 'sawtooth';
+    osc2.type = 'triangle';
+    osc1.frequency.setValueAtTime(freq, time);
+    osc2.frequency.setValueAtTime(freq, time);
+    osc1.detune.setValueAtTime(-5, time);
+    osc2.detune.setValueAtTime(5, time);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.Q.setValueAtTime(2.6, time);
+    filter.frequency.setValueAtTime(110, time);
+    filter.frequency.exponentialRampToValueAtTime(640, time + 0.028);
+    filter.frequency.exponentialRampToValueAtTime(125, time + duration);
+
+    const gain = ctx.createGain();
+    const peak = 0.21 * velocity;
+    gain.gain.setValueAtTime(0.0001, time);
+    gain.gain.linearRampToValueAtTime(peak, time + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, time + duration);
+
+    osc1.connect(filter);
+    osc2.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.musicBus);
+
+    osc1.start(time);
+    osc2.start(time);
+    osc1.stop(time + duration + 0.03);
+    osc2.stop(time + duration + 0.03);
+  }
+
+  /**
+   * Singing cosmic synth lead with subtle vibrato, warm filter envelope, and echo/reverb.
+   */
+  private playLeadMelody(freq: number, time: number, duration: number, velocity: number): void {
+    if (!this.ctx || !this.musicBus || !this.reverbSend || !this.delaySend) return;
+    const ctx = this.ctx;
+
+    const osc1 = ctx.createOscillator();
+    const osc2 = ctx.createOscillator();
+    osc1.type = 'triangle';
+    osc2.type = 'sawtooth';
+    osc1.frequency.setValueAtTime(freq, time);
+    osc2.frequency.setValueAtTime(freq, time);
+    osc2.detune.setValueAtTime(7, time);
+
+    // Subtle expressive vibrato
+    const vib = ctx.createOscillator();
+    const vibGain = ctx.createGain();
+    vib.type = 'sine';
+    vib.frequency.setValueAtTime(5.2, time);
+    vibGain.gain.setValueAtTime(0.001, time);
+    vibGain.gain.linearRampToValueAtTime(freq * 0.0045, time + Math.min(0.28, duration * 0.6));
+    vib.connect(vibGain);
+    vibGain.connect(osc1.frequency);
+    vibGain.connect(osc2.frequency);
+
+    const osc2Mix = ctx.createGain();
+    osc2Mix.gain.setValueAtTime(0.32, time);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.Q.setValueAtTime(1.5, time);
+    filter.frequency.setValueAtTime(850, time);
+    filter.frequency.exponentialRampToValueAtTime(2450, time + 0.055);
+    filter.frequency.exponentialRampToValueAtTime(1050, time + duration);
+
+    const env = ctx.createGain();
+    const peak = 0.145 * velocity;
+    const releaseStart = Math.max(time + 0.04, time + duration - 0.08);
+    env.gain.setValueAtTime(0.0001, time);
+    env.gain.linearRampToValueAtTime(peak, time + 0.03);
+    env.gain.setValueAtTime(peak * 0.82, releaseStart);
+    env.gain.exponentialRampToValueAtTime(0.0001, time + duration + 0.14);
+
+    osc1.connect(filter);
+    osc2.connect(osc2Mix).connect(filter);
+    filter.connect(env);
+
+    env.connect(this.musicBus);
+    env.connect(this.delaySend);
+    env.connect(this.reverbSend);
+
+    osc1.start(time);
+    osc2.start(time);
+    vib.start(time);
+    osc1.stop(time + duration + 0.18);
+    osc2.stop(time + duration + 0.18);
+    vib.stop(time + duration + 0.18);
+  }
+
+  /**
+   * Delicate sparkling cosmic arpeggio pluck routed through stereo pan + dotted-eighth echo.
+   */
+  private playArpPluck(
+    freq: number,
+    time: number,
+    duration: number,
+    velocity: number,
+    pan: number
+  ): void {
+    if (!this.ctx || !this.musicBus || !this.delaySend || !this.reverbSend) return;
+    const ctx = this.ctx;
+
+    const osc = ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, time);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.setValueAtTime(2600, time);
+    filter.frequency.exponentialRampToValueAtTime(600, time + duration);
+
+    const env = ctx.createGain();
+    const peak = 0.062 * velocity;
+    env.gain.setValueAtTime(0.0001, time);
+    env.gain.linearRampToValueAtTime(peak, time + 0.01);
+    env.gain.exponentialRampToValueAtTime(0.0001, time + duration);
+
+    osc.connect(filter).connect(env);
+
+    if (typeof ctx.createStereoPanner === 'function') {
+      const p = ctx.createStereoPanner();
+      p.pan.setValueAtTime(pan, time);
+      env.connect(p);
+      p.connect(this.musicBus);
+      p.connect(this.delaySend);
+      p.connect(this.reverbSend);
+    } else {
+      env.connect(this.musicBus);
+      env.connect(this.delaySend);
+      env.connect(this.reverbSend);
+    }
+
+    osc.start(time);
+    osc.stop(time + duration + 0.03);
+  }
+
+  /**
+   * Warm round sub-kick drum.
+   */
+  private playKick(time: number, velocity: number): void {
+    if (!this.ctx || !this.musicBus) return;
+    const ctx = this.ctx;
+
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(132, time);
+    osc.frequency.exponentialRampToValueAtTime(42, time + 0.11);
+
+    const env = ctx.createGain();
+    const peak = 0.34 * velocity;
+    env.gain.setValueAtTime(0.0001, time);
+    env.gain.linearRampToValueAtTime(peak, time + 0.005);
+    env.gain.exponentialRampToValueAtTime(0.0001, time + 0.24);
+
+    osc.connect(env).connect(this.musicBus);
+    osc.start(time);
+    osc.stop(time + 0.26);
+  }
+
+  /**
+   * Soft retro synthwave snare / rimshot with tonal body + crisp damped brush into reverb.
+   */
+  private playSoftSnare(time: number, velocity: number): void {
+    if (!this.ctx || !this.musicBus || !this.reverbSend || !this.drumNoiseBuf) return;
+    const ctx = this.ctx;
+
+    // Warm woody/electronic drum tone body
+    const body = ctx.createOscillator();
+    body.type = 'triangle';
+    body.frequency.setValueAtTime(215, time);
+    body.frequency.exponentialRampToValueAtTime(115, time + 0.07);
+    const bodyGain = ctx.createGain();
+    bodyGain.gain.setValueAtTime(0.14 * velocity, time);
+    bodyGain.gain.exponentialRampToValueAtTime(0.0001, time + 0.11);
+    body.connect(bodyGain).connect(this.musicBus);
+    body.start(time);
+    body.stop(time + 0.13);
+
+    // Tight band-passed snap (0.09s) into smooth reverb
+    const noise = ctx.createBufferSource();
+    noise.buffer = this.drumNoiseBuf;
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1850, time);
+    bp.Q.setValueAtTime(1.2, time);
+
+    const nGain = ctx.createGain();
+    nGain.gain.setValueAtTime(0.095 * velocity, time);
+    nGain.gain.exponentialRampToValueAtTime(0.0001, time + 0.1);
+
+    noise.connect(bp).connect(nGain);
+    nGain.connect(this.musicBus);
+    nGain.connect(this.reverbSend);
+    noise.start(time, 0, 0.11);
+  }
+
+  /**
+   * Delicate crisp closed hi-hat tick (28ms — rhythmic sparkle, zero static hiss).
+   */
+  private playSoftHiHat(time: number, velocity: number): void {
+    if (!this.ctx || !this.musicBus || !this.drumNoiseBuf) return;
+    const ctx = this.ctx;
+
+    const noise = ctx.createBufferSource();
+    noise.buffer = this.drumNoiseBuf;
+
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.setValueAtTime(7600, time);
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.042 * velocity, time);
+    env.gain.exponentialRampToValueAtTime(0.0001, time + 0.028);
+
+    noise.connect(hp).connect(env).connect(this.musicBus);
+    noise.start(time, 0, 0.035);
+  }
+}
+
+export const audioEngine = new HeliosphereAudioEngine();

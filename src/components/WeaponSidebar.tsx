@@ -1,0 +1,285 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  ArrowUp,
+  Asterisk,
+  Bomb,
+  ChevronLeft,
+  ChevronRight,
+  Crosshair,
+  Flame,
+  Hand,
+  Orbit,
+  Radio,
+  RotateCcw,
+  Snowflake,
+  Sparkles,
+  Target,
+  Wind,
+  Zap,
+} from 'lucide-react';
+import type { OrbitalWeaponId, SurfaceWeaponId } from '../orrery/weaponsAndRagdoll';
+
+export interface WeaponSidebarItem {
+  id: string;
+  label: string;
+  accentHex: string;
+  description: string;
+}
+
+interface WeaponSidebarProps {
+  mode: 'orbital' | 'surface';
+  items: readonly WeaponSidebarItem[];
+  activeWeaponId: string | null;
+  isMobile: boolean;
+  onSelectWeapon: (id: string | null) => void;
+  utilityAction?: {
+    label: string;
+    title: string;
+    badgeCount?: number;
+    onClick: () => void;
+  };
+}
+
+function renderWeaponIcon(id: string) {
+  switch (id as OrbitalWeaponId | SurfaceWeaponId) {
+    case 'solar-lance':
+    case 'pulse-blaster':
+      return <Zap className="w-3.5 h-3.5 shrink-0" />;
+    case 'plasma-gatling':
+      return <Sparkles className="w-3.5 h-3.5 shrink-0" />;
+    case 'railgun':
+      return <Crosshair className="w-3.5 h-3.5 shrink-0" />;
+    case 'homing-swarm':
+      return <Target className="w-3.5 h-3.5 shrink-0" />;
+    case 'scatter-shot':
+      return <Asterisk className="w-3.5 h-3.5 shrink-0" />;
+    case 'anti-grav':
+      return <ArrowUp className="w-3.5 h-3.5 shrink-0" />;
+    case 'meteor-barrage':
+    case 'meteor-strike':
+      return <Flame className="w-3.5 h-3.5 shrink-0" />;
+    case 'nova-bomb':
+      return <Bomb className="w-3.5 h-3.5 shrink-0" />;
+    case 'black-hole':
+    case 'vortex-gun':
+      return <Orbit className="w-3.5 h-3.5 shrink-0" />;
+    case 'gravity-wave':
+      return <Radio className="w-3.5 h-3.5 shrink-0" />;
+    case 'force-shove':
+      return <Wind className="w-3.5 h-3.5 shrink-0" />;
+    case 'cryo-beam':
+    case 'cryo-ray':
+      return <Snowflake className="w-3.5 h-3.5 shrink-0" />;
+    default:
+      return <Crosshair className="w-3.5 h-3.5 shrink-0" />;
+  }
+}
+
+export function WeaponSidebar({
+  mode,
+  items,
+  activeWeaponId,
+  isMobile,
+  onSelectWeapon,
+  utilityAction,
+}: WeaponSidebarProps) {
+  const [isCompact, setIsCompact] = useState<boolean>(isMobile);
+
+  useEffect(() => {
+    setIsCompact(isMobile);
+  }, [isMobile]);
+
+  const showLabels = !isCompact;
+
+  return (
+    <aside
+      aria-label={mode === 'orbital' ? 'Orbital weapons' : 'Surface weapons'}
+      className={`fixed z-40 pointer-events-auto flex flex-col bg-[#090d16]/94 border border-slate-800/90 rounded-lg p-1 gap-0.5 ${
+        isMobile
+          ? 'left-2 top-[54px]'
+          : 'left-3 sm:left-4 top-1/2 -translate-y-1/2'
+      } ${showLabels ? 'w-[114px]' : 'w-[42px]'}`}
+    >
+      {/* Top Row: Unarmed Cam + Compact/Expand Toggle */}
+      <div className={`flex items-center gap-0.5 ${showLabels ? 'justify-between' : 'flex-col'}`}>
+        <button
+          type="button"
+          onClick={() => onSelectWeapon(null)}
+          title="Free camera"
+          aria-label="Free camera"
+          aria-pressed={activeWeaponId === null}
+          className={`flex-1 min-h-[30px] flex items-center gap-1.5 rounded-md border transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
+            showLabels ? 'px-2 py-1 text-left' : 'w-full justify-center py-1'
+          } ${
+            activeWeaponId === null
+              ? 'bg-slate-800/95 text-white border-slate-600'
+              : 'text-slate-400 border-transparent hover:text-slate-100 hover:bg-slate-800/60'
+          }`}
+        >
+          <Hand className="w-3.5 h-3.5 shrink-0 text-slate-300" />
+          {showLabels && <span className="text-[11px] font-medium truncate">Cam</span>}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setIsCompact((v) => !v)}
+          title={showLabels ? 'Compact rail' : 'Expand rail'}
+          aria-label={showLabels ? 'Compact weapon rail' : 'Expand weapon rail'}
+          className="min-h-[30px] p-1 text-slate-400 hover:text-white hover:bg-slate-800/80 rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 shrink-0"
+        >
+          {showLabels ? (
+            <ChevronLeft className="w-3.5 h-3.5" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5" />
+          )}
+        </button>
+      </div>
+
+      <div aria-hidden="true" className="h-px bg-slate-800/80 my-0.5" />
+
+      {/* Vertical 8-Weapon Arsenal */}
+      <div className="flex flex-col gap-0.5">
+        {items.map((item, idx) => {
+          const isActive = activeWeaponId === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => onSelectWeapon(isActive ? null : item.id)}
+              title={isMobile ? item.label : `${item.label} (${idx + 1})`}
+              aria-label={item.label}
+              aria-pressed={isActive}
+              className={`relative min-h-[30px] flex items-center gap-2 rounded-md border transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
+                showLabels ? 'px-2 py-1 text-left' : 'justify-center py-1'
+              } ${
+                isActive
+                  ? 'bg-slate-800 text-white border-slate-500'
+                  : 'text-slate-300 border-transparent hover:text-white hover:bg-slate-800/65'
+              }`}
+            >
+              {isActive && (
+                <span
+                  aria-hidden="true"
+                  className="absolute left-0 top-1 bottom-1 w-0.5 rounded-full"
+                  style={{ backgroundColor: item.accentHex }}
+                />
+              )}
+              <span style={{ color: item.accentHex }}>{renderWeaponIcon(item.id)}</span>
+              {showLabels && (
+                <>
+                  <span className="text-[11px] font-medium truncate flex-1">{item.label}</span>
+                  {!isMobile && (
+                    <span className="text-[10px] font-mono text-slate-500">{idx + 1}</span>
+                  )}
+                </>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Optional Utility Action (Restore / Reset) */}
+      {utilityAction && (
+        <>
+          <div aria-hidden="true" className="h-px bg-slate-800/80 my-0.5" />
+          <button
+            type="button"
+            onClick={utilityAction.onClick}
+            title={utilityAction.title}
+            aria-label={utilityAction.title}
+            className={`min-h-[30px] flex items-center gap-1.5 rounded-md border border-slate-700/80 bg-slate-900/90 hover:bg-slate-800 text-amber-300 hover:text-amber-200 transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
+              showLabels ? 'px-2 py-1 text-left' : 'justify-center py-1'
+            }`}
+          >
+            <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+            {showLabels && (
+              <span className="text-[11px] font-medium truncate">
+                {utilityAction.label}
+                {utilityAction.badgeCount && utilityAction.badgeCount > 0
+                  ? ` (${utilityAction.badgeCount})`
+                  : ''}
+              </span>
+            )}
+          </button>
+        </>
+      )}
+    </aside>
+  );
+}
+
+interface MobileFireButtonProps {
+  accentHex: string;
+  weaponLabel: string;
+  bottomClass: string;
+  onFireHeld: (held: boolean) => void;
+}
+
+export function MobileFireButton({
+  accentHex,
+  weaponLabel,
+  bottomClass,
+  onFireHeld,
+}: MobileFireButtonProps) {
+  const [isPressed, setIsPressed] = useState(false);
+  const pointerIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const release = () => {
+      if (pointerIdRef.current !== null) {
+        pointerIdRef.current = null;
+        setIsPressed(false);
+        onFireHeld(false);
+      }
+    };
+    window.addEventListener('blur', release);
+    return () => {
+      window.removeEventListener('blur', release);
+      release();
+    };
+  }, [onFireHeld]);
+
+  const handleDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture unavailable
+    }
+    pointerIdRef.current = e.pointerId;
+    setIsPressed(true);
+    onFireHeld(true);
+  };
+
+  const handleUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.stopPropagation();
+    if (pointerIdRef.current === e.pointerId || pointerIdRef.current !== null) {
+      pointerIdRef.current = null;
+      setIsPressed(false);
+      onFireHeld(false);
+    }
+  };
+
+  return (
+    <div
+      onContextMenu={(e) => e.preventDefault()}
+      className={`fixed right-3 z-40 pointer-events-auto touch-none select-none ${bottomClass}`}
+    >
+      <button
+        type="button"
+        aria-label={`Fire ${weaponLabel}`}
+        onPointerDown={handleDown}
+        onPointerUp={handleUp}
+        onPointerCancel={handleUp}
+        onLostPointerCapture={handleUp}
+        style={{
+          borderColor: isPressed ? '#ffffff' : accentHex,
+          backgroundColor: isPressed ? accentHex : 'rgba(15, 23, 42, 0.92)',
+        }}
+        className="w-14 h-14 rounded-full border-2 flex items-center justify-center text-white transition-transform active:scale-95 touch-none select-none focus-visible:outline-2 focus-visible:outline-white"
+      >
+        <Flame className="w-6 h-6" />
+      </button>
+    </div>
+  );
+}
