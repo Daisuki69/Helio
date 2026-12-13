@@ -12,16 +12,25 @@ import {
 import {
   createAtmosphereMaterial,
   createHabitableZoneMaterial,
+  createMilkyWayMaterial,
+  createPlanetaryRingMaterial,
   createStarCoronaShellMaterial,
+  createStarfieldMaterial,
   createStarSurfaceMaterial,
   enhanceCloudLayerMaterial,
   enhancePlanetSurfaceMaterial,
   type PlanetAtmosphereHandle,
+  type PlanetaryRingHandle,
   type PlanetCloudShaderUniforms,
   type PlanetSurfaceShaderUniforms,
 } from './shaders';
 import { DebrisPlumeSystem } from './debrisPlume';
-import { createPlanetCrustBuffer, type PlanetCrustBuffer } from './planetDamage';
+import {
+  createDamageMaskBuffer,
+  createPlanetCrustBuffer,
+  type DamageMaskBuffer,
+  type PlanetCrustBuffer,
+} from './planetDamage';
 import { VaginaOrbitSimulator, type VaginaMoonPose } from './vaginaOrbit';
 
 export interface VaginaMoonParts {
@@ -49,6 +58,8 @@ export interface BuiltMoon {
 
 export interface PlanetCrustHandle {
   buffer: PlanetCrustBuffer;
+  damageMask: DamageMaskBuffer;
+  damageTexture: THREE.DataTexture;
   geometry: THREE.BufferGeometry;
   frostGeometry: THREE.BufferGeometry;
   frostShellMesh: THREE.Mesh;
@@ -67,6 +78,7 @@ export interface BuiltPlanet {
   surfaceUniforms?: PlanetSurfaceShaderUniforms;
   cloudUniforms?: PlanetCloudShaderUniforms[];
   atmoHandle?: PlanetAtmosphereHandle;
+  ringHandle?: PlanetaryRingHandle;
   maxTerrainScale: number;
   focusRingMesh: THREE.Mesh;
   axisGroup: THREE.Group;
@@ -83,6 +95,7 @@ export interface BuiltStar {
   surfaceMat: THREE.ShaderMaterial;
   coronaMat: THREE.ShaderMaterial;
   gimbalGroup: THREE.Group;
+  gimbalMaterials: { mat: THREE.Material; baseOpacity: number }[];
   proxyMesh: THREE.Mesh;
 }
 
@@ -93,6 +106,7 @@ export interface BuiltSystem {
   orbitsGroup: THREE.Group;
   habitableZoneMesh: THREE.Mesh;
   eclipticGroup: THREE.Group;
+  eclipticMaterials: { mat: THREE.Material; baseOpacity: number }[];
   beltMesh?: THREE.InstancedMesh;
   beltAngularSpeed: number;
   raycastProxies: THREE.Object3D[];
@@ -230,18 +244,22 @@ function buildStarAssembly(
   rootGroup.add(glowSprite);
   disposables.push(glowTex, glowMat);
 
-  // 4. Precision Orrery Brass & Brushed-Titanium Equatorial Gimbal Cradle (multi-part instrument frame)
+  // 4. Precision Orrery Brass & Brushed-Titanium Equatorial Gimbal Cradle (fades smoothly during close planet exploration)
   const gimbalGroup = new THREE.Group();
   const brassMat = new THREE.MeshPhysicalMaterial({
     color: 0xc99c52,
     metalness: 0.92,
     roughness: 0.22,
     clearcoat: 0.3,
+    transparent: true,
+    opacity: 0.9,
   });
   const titaniumMat = new THREE.MeshStandardMaterial({
     color: 0x3b4454,
     metalness: 0.85,
     roughness: 0.48,
+    transparent: true,
+    opacity: 0.9,
   });
   disposables.push(brassMat, titaniumMat);
 
@@ -286,6 +304,10 @@ function buildStarAssembly(
     surfaceMat,
     coronaMat,
     gimbalGroup,
+    gimbalMaterials: [
+      { mat: brassMat, baseOpacity: 0.9 },
+      { mat: titaniumMat, baseOpacity: 0.9 },
+    ],
     proxyMesh,
   };
 }
@@ -313,10 +335,22 @@ function buildPlanetAssembly(
   let crustDamage: PlanetCrustHandle | undefined;
   let debrisPlume: DebrisPlumeSystem | undefined;
   let cloudMap: THREE.CanvasTexture | undefined;
+  let ringTex: THREE.CanvasTexture | undefined;
+  let ringHandle: PlanetaryRingHandle | undefined;
   let surfaceUniforms: PlanetSurfaceShaderUniforms | undefined;
   const cloudUniforms: PlanetCloudShaderUniforms[] = [];
   let atmoHandle: PlanetAtmosphereHandle | undefined;
   let maxTerrainScale = 1.004;
+
+  if (planet.rings) {
+    ringTex = generateRingTexture(
+      planet.rings,
+      planet.id,
+      maxAnisotropy,
+      isSoftwareGl ? 256 : 1024
+    );
+    disposables.push(ringTex);
+  }
 
   if (planet.shapeVariant === 'phallic') {
     const r = planet.radiusVisual;
@@ -448,14 +482,34 @@ function buildPlanetAssembly(
       planet.surfaceStyle,
       planet.palette,
       Boolean(planet.hasClouds),
-      maxAnisotropy
+      maxAnisotropy,
+      isSoftwareGl ? 0.55 : 1.0
     );
-    disposables.push(textures.albedoMap, textures.bumpMap, textures.roughnessMap);
+    disposables.push(textures.albedoMap, textures.normalMap, textures.roughnessMap);
     if (textures.emissiveMap) disposables.push(textures.emissiveMap);
+    if (textures.cityLightsMap) disposables.push(textures.cityLightsMap);
     if (textures.cloudMap) {
       cloudMap = textures.cloudMap;
       disposables.push(textures.cloudMap);
     }
+
+    const damageMask = createDamageMaskBuffer(
+      isSoftwareGl ? 192 : 256,
+      isSoftwareGl ? 96 : 128
+    );
+    const damageTexture = new THREE.DataTexture(
+      damageMask.rgba,
+      damageMask.width,
+      damageMask.height,
+      THREE.RGBAFormat
+    );
+    damageTexture.magFilter = THREE.LinearFilter;
+    damageTexture.minFilter = THREE.LinearFilter;
+    damageTexture.wrapS = THREE.RepeatWrapping;
+    damageTexture.wrapT = THREE.ClampToEdgeWrapping;
+    damageTexture.flipY = false;
+    damageTexture.needsUpdate = true;
+    disposables.push(damageTexture);
 
     const isGasGiant =
       planet.surfaceStyle === 'jupiter' ||
@@ -470,8 +524,8 @@ function buildPlanetAssembly(
 
     const surfaceMat = new THREE.MeshStandardMaterial({
       map: textures.albedoMap,
-      bumpMap: textures.bumpMap,
-      bumpScale: isGasGiant ? 0.08 : 0.48,
+      normalMap: textures.normalMap,
+      normalScale: new THREE.Vector2(isGasGiant ? 0.24 : 0.96, isGasGiant ? 0.24 : 0.96),
       roughnessMap: textures.roughnessMap,
       roughness: 0.9,
       metalness: 0.06,
@@ -480,7 +534,7 @@ function buildPlanetAssembly(
         ? {
             emissive: new THREE.Color('#ff6a2b'),
             emissiveMap: textures.emissiveMap,
-            emissiveIntensity: 1.45,
+            emissiveIntensity: 1.55,
           }
         : {}),
     });
@@ -491,6 +545,13 @@ function buildPlanetAssembly(
       atmoIntensity: planet.atmosphereIntensity,
       isWaterWorld,
       isGasGiant,
+      cloudMap: cloudMap ?? null,
+      cityLightsMap: textures.cityLightsMap ?? null,
+      ringTex: ringTex ?? null,
+      ringInner: planet.rings ? planet.radiusVisual * planet.rings.innerFactor : 0,
+      ringOuter: planet.rings ? planet.radiusVisual * planet.rings.outerFactor : 0,
+      ringOpacity: planet.rings ? planet.rings.opacity : 0,
+      damageMap: damageTexture,
     });
 
     const wSegs = isGasGiant || planet.surfaceStyle === 'venus' ? 56 : 84;
@@ -515,10 +576,8 @@ function buildPlanetAssembly(
 
         let scaleMult = 1.0;
         if (isWaterWorld) {
-          // Flat ocean sea level (h <= 0.50), crisp mountain ridges (+0.0042R max, well below 1.0068R clouds)
           scaleMult = h > 0.5 ? 1.0 + Math.pow((h - 0.5) * 2.0, 1.15) * 0.0042 : 1.0;
         } else {
-          // Rocky/cratered/icy topography (-0.002R basins to +0.0042R mountain & crater rims)
           scaleMult = 1.0 + (h - 0.45) * 0.0075;
         }
         if (scaleMult > maxTerrainScale) {
@@ -552,7 +611,6 @@ function buildPlanetAssembly(
     tiltGroup.add(surfaceMesh);
     disposables.push(surfaceGeo, surfaceMat);
 
-    // Inner incandescent volcanic magma mantle (0.942R) & white-gold core (0.68R) parented to sphereMesh so lava rotates with craters!
     const magmaTex = createSharedMagmaTexture();
     const mantleGeo = new THREE.SphereGeometry(planet.radiusVisual * 0.942, 28, 20);
     const mantleMat = new THREE.MeshBasicMaterial({ map: magmaTex, color: 0xffd6b0 });
@@ -566,14 +624,13 @@ function buildPlanetAssembly(
     moltenCoreMesh.visible = false;
     sphereMesh.add(moltenCoreMesh);
 
-    // Dynamic 3D Glacial Ice Sheet (tucked smoothly at 0.975R until frozen, emerging with organic curved coastlines!)
     const frostGeo = new THREE.SphereGeometry(planet.radiusVisual * 0.975, 72, 50);
     const frostPosAttr = frostGeo.attributes.position as THREE.BufferAttribute;
     frostPosAttr.setUsage(THREE.DynamicDrawUsage);
     const frostMat = new THREE.MeshStandardMaterial({
       color: 0xdff8ff,
-      emissive: new THREE.Color(0x38bdf8),
-      emissiveIntensity: 0.24,
+      emissive: new THREE.Color(0x0ea5e9),
+      emissiveIntensity: 0.08,
       roughness: 0.28,
       metalness: 0.12,
     });
@@ -585,6 +642,8 @@ function buildPlanetAssembly(
 
     crustDamage = {
       buffer: crustBuffer,
+      damageMask,
+      damageTexture,
       geometry: surfaceGeo,
       frostGeometry: frostGeo,
       frostShellMesh,
@@ -594,18 +653,15 @@ function buildPlanetAssembly(
     };
   }
 
-  // 2. Single Surface-Hugging Cumulus Cloud Stratum (1.0062R — zero multi-shell overdraw!)
+  // 2. Single Surface-Hugging Cumulus Cloud Stratum (zero night-side emissive brightness)
   let cloudMesh: THREE.Mesh | undefined;
   if (planet.hasClouds && cloudMap) {
     const cloudGeo = new THREE.SphereGeometry(planet.radiusVisual * 1.0062, 76, 54);
     const cloudMat = new THREE.MeshStandardMaterial({
       map: cloudMap,
       transparent: true,
-      opacity: Math.min(0.56, planet.cloudOpacity ?? 0.5),
-      emissive: new THREE.Color('#dbeafe'),
-      emissiveMap: cloudMap,
-      emissiveIntensity: 0.14,
-      roughness: 0.88,
+      opacity: Math.min(0.62, planet.cloudOpacity ?? 0.54),
+      roughness: 0.9,
       metalness: 0.0,
       side: THREE.FrontSide,
       depthWrite: false,
@@ -634,27 +690,17 @@ function buildPlanetAssembly(
     disposables.push(atmoGeo, atmoHandle.material);
   }
 
-  // 4. Annular Planetary Rings
-  if (planet.rings) {
+  // 4. Annular Planetary Rings (analytical ray-sphere planet eclipse shadow + phase scattering)
+  if (planet.rings && ringTex) {
     const ringInner = planet.radiusVisual * planet.rings.innerFactor;
     const ringOuter = planet.radiusVisual * planet.rings.outerFactor;
-    const ringGeo = createRadialRingGeometry(ringInner, ringOuter, 96);
+    const ringGeo = createRadialRingGeometry(ringInner, ringOuter, 128);
     ringGeo.rotateX(-Math.PI / 2);
-    const ringTex = generateRingTexture(planet.rings, planet.id, maxAnisotropy);
-    const ringMat = new THREE.MeshStandardMaterial({
-      map: ringTex,
-      transparent: true,
-      opacity: planet.rings.opacity,
-      roughness: 0.72,
-      metalness: 0.08,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const ringMesh = new THREE.Mesh(ringGeo, ringMat);
-    ringMesh.receiveShadow = !isSoftwareGl;
+    ringHandle = createPlanetaryRingMaterial(ringTex, planet.rings.opacity, planet.radiusVisual);
+    const ringMesh = new THREE.Mesh(ringGeo, ringHandle.material);
     ringMesh.renderOrder = 4;
     tiltGroup.add(ringMesh);
-    disposables.push(ringGeo, ringTex, ringMat);
+    disposables.push(ringGeo, ringHandle.material);
   }
 
   // 5. Axial Spin Pole Spindle & Focus Reticle Ring (instrument accent shown when focused)
@@ -784,14 +830,14 @@ function buildPlanetAssembly(
           [mData.color, mData.secondaryColor, '#e2e0db'],
           false,
           maxAnisotropy,
-          0.34
+          isSoftwareGl ? 0.28 : 0.38
         );
-        disposables.push(mTextures.albedoMap, mTextures.bumpMap, mTextures.roughnessMap);
+        disposables.push(mTextures.albedoMap, mTextures.normalMap, mTextures.roughnessMap);
         const mGeo = new THREE.SphereGeometry(mData.radiusVisual, 20, 16);
         const mMat = new THREE.MeshStandardMaterial({
           map: mTextures.albedoMap,
-          bumpMap: mTextures.bumpMap,
-          bumpScale: 0.045,
+          normalMap: mTextures.normalMap,
+          normalScale: new THREE.Vector2(0.85, 0.85),
           roughnessMap: mTextures.roughnessMap,
           roughness: 0.9,
           metalness: 0.05,
@@ -860,6 +906,7 @@ function buildPlanetAssembly(
     surfaceUniforms,
     cloudUniforms: cloudUniforms.length > 0 ? cloudUniforms : undefined,
     atmoHandle,
+    ringHandle,
     maxTerrainScale,
     focusRingMesh,
     axisGroup,
@@ -878,9 +925,14 @@ function buildEclipticStage(
   system: StarSystemData,
   maxAnisotropy: number,
   disposables: { dispose: () => void }[]
-): { eclipticGroup: THREE.Group; habitableZoneMesh: THREE.Mesh } {
+): {
+  eclipticGroup: THREE.Group;
+  eclipticMaterials: { mat: THREE.Material; baseOpacity: number }[];
+  habitableZoneMesh: THREE.Mesh;
+} {
   const eclipticGroup = new THREE.Group();
   const outerR = system.eclipticOuterRadius;
+  const eclipticMaterials: { mat: THREE.Material; baseOpacity: number }[] = [];
 
   // 1. Ecliptic Coordinate Dial Plane (offset below orbital plane to eliminate Z-fighting)
   const dialGeo = new THREE.CircleGeometry(outerR, 128);
@@ -895,6 +947,7 @@ function buildEclipticStage(
     polygonOffsetFactor: 1,
     polygonOffsetUnits: 1,
   });
+  eclipticMaterials.push({ mat: dialMat, baseOpacity: 0.72 });
   const dialMesh = new THREE.Mesh(dialGeo, dialMat);
   dialMesh.position.y = -0.3;
   eclipticGroup.add(dialMesh);
@@ -905,13 +958,21 @@ function buildEclipticStage(
     color: 0x262f3f,
     metalness: 0.88,
     roughness: 0.36,
+    transparent: true,
+    opacity: 0.88,
   });
   const rimBrassMat = new THREE.MeshPhysicalMaterial({
     color: 0xc89a4d,
     metalness: 0.94,
     roughness: 0.2,
     clearcoat: 0.4,
+    transparent: true,
+    opacity: 0.88,
   });
+  eclipticMaterials.push(
+    { mat: rimTitaniumMat, baseOpacity: 0.88 },
+    { mat: rimBrassMat, baseOpacity: 0.88 }
+  );
   disposables.push(rimTitaniumMat, rimBrassMat);
 
   const outerTorusGeo = new THREE.TorusGeometry(outerR + 18.0, 5.6, 12, 128);
@@ -973,7 +1034,7 @@ function buildEclipticStage(
   habitableZoneMesh.renderOrder = 1;
   disposables.push(hzGeo, hzMat);
 
-  return { eclipticGroup, habitableZoneMesh };
+  return { eclipticGroup, eclipticMaterials, habitableZoneMesh };
 }
 
 /**
@@ -1065,7 +1126,7 @@ export function buildStarSystem(
   }
 
   // Ecliptic plane, Armillary ring & Habitable Zone
-  const { eclipticGroup, habitableZoneMesh } = buildEclipticStage(
+  const { eclipticGroup, eclipticMaterials, habitableZoneMesh } = buildEclipticStage(
     system,
     maxAnisotropy,
     disposables
@@ -1089,6 +1150,7 @@ export function buildStarSystem(
     orbitsGroup,
     habitableZoneMesh,
     eclipticGroup,
+    eclipticMaterials,
     beltMesh,
     beltAngularSpeed,
     raycastProxies,
@@ -1097,23 +1159,33 @@ export function buildStarSystem(
 }
 
 /**
- * Creates a deep-space multi-spectral starfield background.
+ * Creates a deep-space multi-spectral circular starfield background with realistic power-law
+ * magnitudes, subtle Milky Way galactic band, and brightness dimming near sunlit worlds.
  */
-export function buildBackgroundStarfield(): {
-  points: THREE.Points;
+export function buildBackgroundStarfield(isSoftwareGl = false): {
+  group: THREE.Group;
+  setBrightGlare: (glare: number) => void;
   dispose: () => void;
 } {
-  const count = 1800;
+  const group = new THREE.Group();
+  const count = isSoftwareGl ? 1500 : 3200;
   const positions = new Float32Array(count * 3);
   const colors = new Float32Array(count * 3);
+  const sizes = new Float32Array(count);
 
   const spectralPalette = [
-    new THREE.Color('#b6d0ff'), // O/B
-    new THREE.Color('#e8f0ff'), // A
-    new THREE.Color('#fff9ed'), // F/G
-    new THREE.Color('#ffd9a8'), // K
-    new THREE.Color('#ffbe99'), // M
+    new THREE.Color('#9ec4ff'), // O/B blue-white
+    new THREE.Color('#dce9ff'), // A white-blue
+    new THREE.Color('#fffaf0'), // F/G warm white
+    new THREE.Color('#ffd59e'), // K amber
+    new THREE.Color('#ffb088'), // M red-orange
   ];
+
+  // Galactic frame basis matching createMilkyWayMaterial (gNorm = normalize(0.42, 0.56, -0.71))
+  const gNorm = new THREE.Vector3(0.42, 0.56, -0.71).normalize();
+  const gU = new THREE.Vector3(0, 1, 0).cross(gNorm).normalize();
+  const gV = new THREE.Vector3().crossVectors(gNorm, gU).normalize();
+  const starDir = new THREE.Vector3();
 
   let s = 84721;
   const rand = () => {
@@ -1122,45 +1194,72 @@ export function buildBackgroundStarfield(): {
   };
 
   for (let i = 0; i < count; i++) {
-    const u = rand();
-    const v = rand();
-    const theta = u * Math.PI * 2;
-    const phi = Math.acos(2 * v - 1);
-    const radius = 8800 + rand() * 9600;
+    const inBand = i < count * 0.36;
+    if (inBand) {
+      const lon = rand() * Math.PI * 2;
+      // Gaussian-like concentration near galactic equator
+      const lat = ((rand() + rand() + rand()) / 3 - 0.5) * 0.42;
+      const cosB = Math.cos(lat);
+      starDir
+        .set(0, 0, 0)
+        .addScaledVector(gU, cosB * Math.cos(lon))
+        .addScaledVector(gV, cosB * Math.sin(lon))
+        .addScaledVector(gNorm, Math.sin(lat))
+        .normalize();
+    } else {
+      const theta = rand() * Math.PI * 2;
+      const phi = Math.acos(2 * rand() - 1);
+      starDir.set(
+        Math.sin(phi) * Math.cos(theta),
+        Math.cos(phi),
+        Math.sin(phi) * Math.sin(theta)
+      );
+    }
 
-    positions[i * 3] = radius * Math.sin(phi) * Math.cos(theta);
-    positions[i * 3 + 1] = radius * Math.cos(phi);
-    positions[i * 3 + 2] = radius * Math.sin(phi) * Math.sin(theta);
+    const radius = 11500 + rand() * 7500;
+    positions[i * 3] = starDir.x * radius;
+    positions[i * 3 + 1] = starDir.y * radius;
+    positions[i * 3 + 2] = starDir.z * radius;
 
     const col = spectralPalette[Math.floor(rand() * spectralPalette.length)];
-    const brightness = 0.45 + rand() * 0.55;
+    // Power-law brightness distribution: mostly faint pinpoint stars + sparse bright navigation stars
+    const mag = Math.pow(rand(), 2.8);
+    const brightness = 0.22 + mag * 0.92;
     colors[i * 3] = col.r * brightness;
     colors[i * 3 + 1] = col.g * brightness;
     colors[i * 3 + 2] = col.b * brightness;
+    sizes[i] = 1.6 + mag * 4.4;
   }
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.setAttribute('aColor', new THREE.BufferAttribute(colors, 3));
+  geo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
 
-  const mat = new THREE.PointsMaterial({
-    size: 24.0,
-    vertexColors: true,
-    transparent: true,
-    opacity: 0.85,
-    sizeAttenuation: true,
-    depthWrite: false,
-    fog: false,
-  });
-
-  const points = new THREE.Points(geo, mat);
+  const starShader = createStarfieldMaterial();
+  const points = new THREE.Points(geo, starShader.material);
   points.frustumCulled = false;
+  group.add(points);
+
+  const mwGeo = new THREE.SphereGeometry(20500, 28, 20);
+  const mwShader = createMilkyWayMaterial();
+  const mwMesh = new THREE.Mesh(mwGeo, mwShader.material);
+  mwMesh.frustumCulled = false;
+  mwMesh.renderOrder = -2;
+  group.add(mwMesh);
 
   return {
-    points,
+    group,
+    setBrightGlare: (glare: number) => {
+      const g = Math.max(0, Math.min(1, glare));
+      starShader.uniforms.uBrightGlare.value = g;
+      mwShader.uniforms.uBrightGlare.value = g;
+    },
     dispose: () => {
       geo.dispose();
-      mat.dispose();
+      starShader.material.dispose();
+      mwGeo.dispose();
+      mwShader.material.dispose();
     },
   };
 }

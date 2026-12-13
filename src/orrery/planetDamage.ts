@@ -364,3 +364,215 @@ export function resetPlanetCrust(
     }
   }
 }
+
+/**
+ * Dynamic equirectangular surface damage mask storing (R=scorch, G=thermalHeat, B=frost, A=craterRim)
+ * for high-resolution fragment shading and real-time blackbody cooling over ~8 seconds.
+ * Oriented with v=0 at South Pole (flipY=false) to match Three.js DataTexture + SphereGeometry UVs.
+ */
+export interface DamageMaskBuffer {
+  width: number;
+  height: number;
+  unitNormals: Float32Array;
+  scorch: Float32Array;
+  thermalHeat: Float32Array;
+  frost: Float32Array;
+  rimMask: Float32Array;
+  rgba: Uint8Array;
+  hasActiveHeat: boolean;
+  dirty: boolean;
+}
+
+export function createDamageMaskBuffer(width = 256, height = 128): DamageMaskBuffer {
+  const count = width * height;
+  const unitNormals = new Float32Array(count * 3);
+
+  for (let y = 0; y < height; y++) {
+    const v = (y + 0.5) / height;
+    const theta = (1 - v) * Math.PI;
+    const ny = Math.cos(theta);
+    const sinT = Math.sin(theta);
+    for (let x = 0; x < width; x++) {
+      const u = (x + 0.5) / width;
+      const phi = u * Math.PI * 2;
+      const i3 = (y * width + x) * 3;
+      unitNormals[i3] = -Math.cos(phi) * sinT;
+      unitNormals[i3 + 1] = ny;
+      unitNormals[i3 + 2] = Math.sin(phi) * sinT;
+    }
+  }
+
+  return {
+    width,
+    height,
+    unitNormals,
+    scorch: new Float32Array(count),
+    thermalHeat: new Float32Array(count),
+    frost: new Float32Array(count),
+    rimMask: new Float32Array(count),
+    rgba: new Uint8Array(count * 4),
+    hasActiveHeat: false,
+    dirty: false,
+  };
+}
+
+function syncMaskTexel(mask: DamageMaskBuffer, i: number): void {
+  const i4 = i * 4;
+  mask.rgba[i4] = Math.round(clamp(mask.scorch[i], 0, 1) * 255);
+  mask.rgba[i4 + 1] = Math.round(clamp(mask.thermalHeat[i], 0, 1) * 255);
+  mask.rgba[i4 + 2] = Math.round(clamp(mask.frost[i], 0, 1) * 255);
+  mask.rgba[i4 + 3] = Math.round(clamp(mask.rimMask[i], 0, 1) * 255);
+}
+
+export function paintDamageCrater(
+  mask: DamageMaskBuffer,
+  dirX: number,
+  dirY: number,
+  dirZ: number,
+  angularRadiusRad: number,
+  scorchStrength: number,
+  heatStrength = 1.0
+): boolean {
+  const len = Math.hypot(dirX, dirY, dirZ);
+  if (len < 1e-6) return false;
+  const ix = dirX / len;
+  const iy = dirY / len;
+  const iz = dirZ / len;
+
+  const rimOuter = angularRadiusRad * 1.38;
+  const cosOuter = Math.cos(Math.min(Math.PI, rimOuter));
+  const minY = iy - Math.sin(Math.min(Math.PI * 0.5, rimOuter)) - 0.15;
+  const maxY = iy + Math.sin(Math.min(Math.PI * 0.5, rimOuter)) + 0.15;
+  let changed = false;
+
+  for (let y = 0; y < mask.height; y++) {
+    const rowBase = y * mask.width;
+    const sampleY = mask.unitNormals[rowBase * 3 + 1];
+    if (sampleY < minY || sampleY > maxY) continue;
+
+    for (let x = 0; x < mask.width; x++) {
+      const i = rowBase + x;
+      const i3 = i * 3;
+      const dot =
+        mask.unitNormals[i3] * ix +
+        mask.unitNormals[i3 + 1] * iy +
+        mask.unitNormals[i3 + 2] * iz;
+      if (dot < cosOuter) continue;
+
+      const angle = Math.acos(clamp(dot, -1, 1));
+      if (angle > rimOuter) continue;
+
+      const u = angle / Math.max(1e-4, angularRadiusRad);
+      if (u <= 0.96) {
+        const bowl = 0.5 * (1 + Math.cos((u / 0.96) * Math.PI));
+        const scorchAdd = (0.55 + bowl * 0.6) * scorchStrength;
+        mask.scorch[i] = clamp(Math.max(mask.scorch[i], scorchAdd), 0, 1);
+        const heatAdd = (0.38 + Math.pow(bowl, 0.72) * 0.68) * heatStrength;
+        mask.thermalHeat[i] = clamp(Math.max(mask.thermalHeat[i], heatAdd), 0, 1);
+        if (mask.frost[i] > 0) {
+          mask.frost[i] = Math.max(0, mask.frost[i] - (0.65 + bowl * 0.9));
+        }
+      } else {
+        const rimT = (u - 0.96) / 0.42;
+        const rimBell = Math.sin(clamp(rimT, 0, 1) * Math.PI);
+        mask.scorch[i] = clamp(Math.max(mask.scorch[i], rimBell * scorchStrength * 0.55), 0, 1);
+        mask.rimMask[i] = clamp(Math.max(mask.rimMask[i], rimBell * 0.92), 0, 1);
+        mask.thermalHeat[i] = clamp(
+          Math.max(mask.thermalHeat[i], rimBell * heatStrength * 0.32),
+          0,
+          1
+        );
+        if (mask.frost[i] > 0) {
+          mask.frost[i] = Math.max(0, mask.frost[i] - rimBell * 0.5);
+        }
+      }
+      syncMaskTexel(mask, i);
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    if (heatStrength > 0.01) mask.hasActiveHeat = true;
+    mask.dirty = true;
+  }
+  return changed;
+}
+
+export function paintDamageFreeze(
+  mask: DamageMaskBuffer,
+  dirX: number,
+  dirY: number,
+  dirZ: number,
+  angularRadiusRad: number,
+  freezeStrength: number
+): boolean {
+  const len = Math.hypot(dirX, dirY, dirZ);
+  if (len < 1e-6) return false;
+  const ix = dirX / len;
+  const iy = dirY / len;
+  const iz = dirZ / len;
+
+  const cosLim = Math.cos(Math.min(Math.PI, angularRadiusRad));
+  let changed = false;
+
+  for (let i = 0; i < mask.width * mask.height; i++) {
+    const i3 = i * 3;
+    const dot =
+      mask.unitNormals[i3] * ix +
+      mask.unitNormals[i3 + 1] * iy +
+      mask.unitNormals[i3 + 2] * iz;
+    if (dot < cosLim) continue;
+
+    const angle = Math.acos(clamp(dot, -1, 1));
+    if (angle > angularRadiusRad) continue;
+
+    const u = angle / Math.max(1e-4, angularRadiusRad);
+    const falloff = 0.5 * (1 + Math.cos(u * Math.PI));
+    mask.scorch[i] = Math.max(0, mask.scorch[i] - falloff * freezeStrength * 1.15);
+    mask.thermalHeat[i] = Math.max(0, mask.thermalHeat[i] - falloff * freezeStrength * 1.4);
+    mask.frost[i] = clamp(mask.frost[i] + falloff * freezeStrength, 0, 1);
+    syncMaskTexel(mask, i);
+    changed = true;
+  }
+
+  if (changed) mask.dirty = true;
+  return changed;
+}
+
+/**
+ * Cools molten impact heat over ~7-9 seconds from blazing white-yellow through orange and cherry red
+ * down to charred obsidian scorch.
+ */
+export function stepDamageThermalCooling(mask: DamageMaskBuffer, deltaSec: number): boolean {
+  if (!mask.hasActiveHeat || deltaSec <= 0) return false;
+  const dt = Math.min(deltaSec, 0.25);
+  let stillHot = false;
+  let changed = false;
+  const total = mask.width * mask.height;
+
+  for (let i = 0; i < total; i++) {
+    const h = mask.thermalHeat[i];
+    if (h > 0.002) {
+      const next = Math.max(0, h - dt * (0.095 + 0.145 * h));
+      mask.thermalHeat[i] = next < 0.004 ? 0 : next;
+      mask.rgba[i * 4 + 1] = Math.round(mask.thermalHeat[i] * 255);
+      changed = true;
+      if (mask.thermalHeat[i] > 0) stillHot = true;
+    }
+  }
+
+  mask.hasActiveHeat = stillHot;
+  if (changed) mask.dirty = true;
+  return changed;
+}
+
+export function resetDamageMask(mask: DamageMaskBuffer): void {
+  mask.scorch.fill(0);
+  mask.thermalHeat.fill(0);
+  mask.frost.fill(0);
+  mask.rimMask.fill(0);
+  mask.rgba.fill(0);
+  mask.hasActiveHeat = false;
+  mask.dirty = true;
+}
+

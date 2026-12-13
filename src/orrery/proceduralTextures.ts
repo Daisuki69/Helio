@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import type { RingConfig, SurfaceStyle } from '../data/systems';
 import { hashString, hexToRgb, mixRgb, mulberry32 } from './shared';
 
-// Tileable 2D periodic value noise for seamless spherical mapping
+// Tileable 2D periodic value noise for sculpted UV-mapped assemblies (Dick Planet / Vagina Moon)
 function createPeriodicNoise(seed: number, gridW = 64, gridH = 32) {
   const rand = mulberry32(seed);
   const grid = new Float32Array(gridW * gridH);
@@ -52,11 +52,97 @@ function createPeriodicNoise(seed: number, gridW = 64, gridH = 32) {
   return { fbm, rand };
 }
 
+// Fast zero-allocation 3D spherical lattice value noise evaluated on unit sphere (nx, ny, nz)
+// Eliminates equirectangular UV pole pinching and longitudinal seams on all planets/clouds.
+function createSphericalNoise3D(seed: number) {
+  const rand = mulberry32(seed);
+  const N = 32;
+  const MASK = N - 1;
+  const grid = new Float32Array(N * N * N);
+  for (let i = 0; i < grid.length; i++) {
+    grid[i] = rand();
+  }
+
+  const sample3 = (x: number, y: number, z: number): number => {
+    const sx = x + 137.13;
+    const sy = y + 251.79;
+    const sz = z + 419.37;
+    const xi = Math.floor(sx);
+    const yi = Math.floor(sy);
+    const zi = Math.floor(sz);
+    const fx = sx - xi;
+    const fy = sy - yi;
+    const fz = sz - zi;
+    const u = fx * fx * (3 - 2 * fx);
+    const v = fy * fy * (3 - 2 * fy);
+    const w = fz * fz * (3 - 2 * fz);
+
+    const x0 = xi & MASK;
+    const x1 = (x0 + 1) & MASK;
+    const y0 = (yi & MASK) * N;
+    const y1 = ((yi + 1) & MASK) * N;
+    const z0 = (zi & MASK) * N * N;
+    const z1 = ((zi + 1) & MASK) * N * N;
+
+    const c000 = grid[z0 + y0 + x0];
+    const c100 = grid[z0 + y0 + x1];
+    const c010 = grid[z0 + y1 + x0];
+    const c110 = grid[z0 + y1 + x1];
+    const c001 = grid[z1 + y0 + x0];
+    const c101 = grid[z1 + y0 + x1];
+    const c011 = grid[z1 + y1 + x0];
+    const c111 = grid[z1 + y1 + x1];
+
+    const nx00 = c000 + (c100 - c000) * u;
+    const nx10 = c010 + (c110 - c010) * u;
+    const nx01 = c001 + (c101 - c001) * u;
+    const nx11 = c011 + (c111 - c011) * u;
+    const nxy0 = nx00 + (nx10 - nx00) * v;
+    const nxy1 = nx01 + (nx11 - nx01) * v;
+    return nxy0 + (nxy1 - nxy0) * w;
+  };
+
+  const fbm3 = (x: number, y: number, z: number, octaves = 5, baseFreq = 2.6): number => {
+    let sum = 0;
+    let amp = 0.5;
+    let norm = 0;
+    let freq = baseFreq;
+    for (let o = 0; o < octaves; o++) {
+      sum += sample3(x * freq, y * freq, z * freq) * amp;
+      norm += amp;
+      amp *= 0.5;
+      freq *= 2.07;
+    }
+    return sum / norm;
+  };
+
+  const ridged3 = (x: number, y: number, z: number, octaves = 4, baseFreq = 3.2): number => {
+    let sum = 0;
+    let amp = 0.5;
+    let weight = 1.0;
+    let norm = 0;
+    let freq = baseFreq;
+    for (let o = 0; o < octaves; o++) {
+      let signal = 1.0 - Math.abs(sample3(x * freq, y * freq, z * freq) * 2.0 - 1.0);
+      signal = signal * signal * weight;
+      weight = Math.max(0.15, Math.min(1.0, signal * 1.8));
+      sum += signal * amp;
+      norm += amp;
+      amp *= 0.5;
+      freq *= 2.13;
+    }
+    return sum / norm;
+  };
+
+  return { fbm3, ridged3, rand };
+}
+
 export interface PlanetTextureBundle {
   albedoMap: THREE.CanvasTexture;
-  bumpMap: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
   roughnessMap: THREE.CanvasTexture;
   emissiveMap?: THREE.CanvasTexture;
+  cityLightsMap?: THREE.CanvasTexture;
   cloudMap?: THREE.CanvasTexture;
   elevationData: Float32Array;
   elevationWidth: number;
@@ -74,7 +160,7 @@ export function generatePlanetTextures(
   const width = Math.max(128, Math.round(768 * resolutionScale));
   const height = Math.max(64, Math.round(384 * resolutionScale));
   const seed = hashString(id + ':' + style);
-  const { fbm, rand } = createPeriodicNoise(seed, 96, 48);
+  const { fbm3, ridged3, rand } = createSphericalNoise3D(seed);
 
   const c0 = hexToRgb(palette[0]);
   const c1 = hexToRgb(palette[1]);
@@ -86,11 +172,11 @@ export function generatePlanetTextures(
   const albedoCtx = albedoCanvas.getContext('2d')!;
   const albedoImg = albedoCtx.createImageData(width, height);
 
-  const bumpCanvas = document.createElement('canvas');
-  bumpCanvas.width = width;
-  bumpCanvas.height = height;
-  const bumpCtx = bumpCanvas.getContext('2d')!;
-  const bumpImg = bumpCtx.createImageData(width, height);
+  const normalCanvas = document.createElement('canvas');
+  normalCanvas.width = width;
+  normalCanvas.height = height;
+  const normalCtx = normalCanvas.getContext('2d')!;
+  const normalImg = normalCtx.createImageData(width, height);
 
   const roughCanvas = document.createElement('canvas');
   roughCanvas.width = width;
@@ -110,229 +196,359 @@ export function generatePlanetTextures(
     emissiveImg = emissiveCtx.createImageData(width, height);
   }
 
-  // Pre-generate craters with bright ejecta halos for rocky bodies
-  const craters: { u: number; v: number; r: number; depth: number; raySeed: number }[] = [];
+  let cityCanvas: HTMLCanvasElement | undefined;
+  let cityCtx: CanvasRenderingContext2D | undefined;
+  let cityImg: ImageData | undefined;
+  if (style === 'earth') {
+    cityCanvas = document.createElement('canvas');
+    cityCanvas.width = width;
+    cityCanvas.height = height;
+    cityCtx = cityCanvas.getContext('2d')!;
+    cityImg = cityCtx.createImageData(width, height);
+  }
+
+  // Pre-generate 3D unit-sphere craters with bright ejecta halos for rocky bodies (zero pole distortion)
+  const craters: {
+    cx: number;
+    cy: number;
+    cz: number;
+    tx: number;
+    ty: number;
+    tz: number;
+    bx: number;
+    by: number;
+    bz: number;
+    angR: number;
+    depth: number;
+    raySeed: number;
+  }[] = [];
   if (style === 'mercury' || style === 'mars' || style === 'rocky') {
-    const count = style === 'mercury' ? 48 : 28;
+    const count = style === 'mercury' ? 54 : 32;
     for (let i = 0; i < count; i++) {
+      const cu = rand();
+      const cv = 0.08 + rand() * 0.84;
+      const latC = (cv - 0.5) * Math.PI;
+      const lonC = cu * Math.PI * 2;
+      const cosLC = Math.cos(latC);
+      const cx = cosLC * Math.cos(lonC);
+      const cy = Math.sin(latC);
+      const cz = cosLC * Math.sin(lonC);
+      // Tangent frame around crater center for polar ejecta rays
+      const refX = Math.abs(cy) < 0.9 ? 0 : 1;
+      const refY = Math.abs(cy) < 0.9 ? 1 : 0;
+      let tx = refY * cz - 0 * cy;
+      let ty = 0 * cx - refX * cz;
+      let tz = refX * cy - refY * cx;
+      const tLen = Math.hypot(tx, ty, tz) || 1;
+      tx /= tLen;
+      ty /= tLen;
+      tz /= tLen;
+      const bx = cy * tz - cz * ty;
+      const by = cz * tx - cx * tz;
+      const bz = cx * ty - cy * tx;
+
       craters.push({
-        u: rand(),
-        v: 0.08 + rand() * 0.84,
-        r: 0.011 + rand() * 0.044,
+        cx,
+        cy,
+        cz,
+        tx,
+        ty,
+        tz,
+        bx,
+        by,
+        bz,
+        angR: 0.035 + Math.pow(rand(), 1.6) * 0.14,
         depth: 0.45 + rand() * 0.55,
         raySeed: rand() * Math.PI * 2,
       });
     }
   }
 
+  const isGasGiant =
+    style === 'jupiter' ||
+    style === 'saturn' ||
+    style === 'uranus' ||
+    style === 'neptune' ||
+    style === 'subneptune';
+
+  // Precompute lat/cosLat per row
   for (let y = 0; y < height; y++) {
     const v = y / (height - 1);
-    const lat = (v - 0.5) * Math.PI;
+    const lat = (0.5 - v) * Math.PI; // v=0 top is North Pole (+PI/2), v=1 bottom is South Pole (-PI/2)
+    const sinLat = Math.sin(lat);
+    const cosLat = Math.cos(lat);
     const absLat = Math.abs(lat) / (Math.PI * 0.5);
 
     for (let x = 0; x < width; x++) {
       const u = x / width;
+      const lon = u * Math.PI * 2;
+      const nx = cosLat * Math.cos(lon);
+      const ny = sinLat;
+      const nz = cosLat * Math.sin(lon);
       const idx = (y * width + x) * 4;
 
       let rgb: [number, number, number] = c0;
-      let bumpVal = 128;
+      let elev = 0.5;
       let roughVal = 200;
       let emR = 0;
       let emG = 0;
       let emB = 0;
+      let cityR = 0;
+      let cityG = 0;
+      let cityB = 0;
 
       if (style === 'earth') {
-        const warpU = (fbm(u + 0.13, v + 0.27, 3, 6, 3) - 0.5) * 0.09;
-        const warpV = (fbm(u + 0.61, v + 0.41, 3, 6, 3) - 0.5) * 0.07;
-        const continent = fbm(u + warpU, v + warpV, 5, 7, 4);
-        const detail = fbm(u + 0.37, v + 0.11, 5, 22, 11);
-        const ridge = Math.pow(1 - Math.abs(fbm(u + 0.71, v + 0.19, 4, 18, 9) - 0.5) * 2, 2.2);
-        const elevation = continent * 0.72 + detail * 0.22 + ridge * 0.08;
+        const wx = (fbm3(nx + 1.3, ny + 2.7, nz + 0.9, 3, 2.2) - 0.5) * 0.34;
+        const wy = (fbm3(nx + 4.1, ny + 0.7, nz + 3.2, 3, 2.2) - 0.5) * 0.34;
+        const wz = (fbm3(nx + 2.5, ny + 3.8, nz + 1.4, 3, 2.2) - 0.5) * 0.34;
+        const continent = fbm3(nx + wx, ny + wy, nz + wz, 5, 2.5);
+        const detail = fbm3(nx + 3.7, ny + 1.1, nz + 5.2, 5, 8.5);
+        const ridge = ridged3(nx + wx * 0.5 + 7.1, ny + wy * 0.5 + 1.9, nz + wz * 0.5 + 2.4, 4, 5.2);
+        const elevation = continent * 0.68 + detail * 0.21 + ridge * 0.13;
         const iceMask = absLat + (detail - 0.5) * 0.16;
 
-        if (iceMask > 0.85) {
+        if (iceMask > 0.855) {
           const glacialShade = 0.88 + detail * 0.12;
           rgb = [228 * glacialShade, 238 * glacialShade, 248 * glacialShade];
-          bumpVal = Math.floor(150 + detail * 42);
-          roughVal = 135;
+          elev = 0.58 + detail * 0.18;
+          roughVal = 132;
         } else if (elevation > 0.525) {
-          const landT = Math.min(1, (elevation - 0.525) / 0.32);
-          const arid = Math.max(0, 1 - Math.abs(absLat - 0.27) * 3.2) * detail;
-          let landColor = mixRgb(c1, [98, 134, 68], landT * 0.65);
-          landColor = mixRgb(landColor, c2, Math.min(1, arid * 1.25));
-          // Mountain ridge rock & alpine snow peaks
-          if (elevation > 0.69) {
-            const peakT = Math.min(1, (elevation - 0.69) / 0.14);
-            landColor = mixRgb(landColor, [146, 138, 132], peakT * 0.85);
-            if (elevation > 0.78) {
-              landColor = mixRgb(landColor, [236, 240, 244], (elevation - 0.78) * 4.5);
+          const landT = Math.min(1, (elevation - 0.525) / 0.34);
+          const arid = Math.max(0, 1 - Math.abs(absLat - 0.27) * 3.1) * detail;
+          let landColor = mixRgb(c1, [94, 132, 66], landT * 0.66);
+          landColor = mixRgb(landColor, c2, Math.min(1, arid * 1.28));
+          if (elevation > 0.68) {
+            const peakT = Math.min(1, (elevation - 0.68) / 0.15);
+            landColor = mixRgb(landColor, [144, 136, 130], peakT * 0.86);
+            if (elevation > 0.775) {
+              landColor = mixRgb(landColor, [238, 242, 246], Math.min(1, (elevation - 0.775) * 4.8));
             }
           }
           rgb = landColor;
-          bumpVal = Math.min(255, Math.floor(136 + landT * 96 + ridge * 32));
-          roughVal = Math.floor(215 + detail * 25);
+          elev = Math.min(1, 0.52 + landT * 0.36 + ridge * 0.16);
+          roughVal = Math.floor(214 + detail * 28);
+
+          if (cityImg) {
+            // Coastal & temperate river-basin population density clusters
+            const coast = Math.max(0, 1 - (elevation - 0.525) / 0.088);
+            const latBand = Math.exp(-Math.pow((absLat - 0.34) / 0.26, 2));
+            const macroUrban = fbm3(nx + 11.4, ny + 4.9, nz + 8.3, 4, 6.5);
+            const microGrid = fbm3(nx + 2.2, ny + 9.6, nz + 5.1, 3, 28.0);
+            const highway = Math.pow(
+              Math.max(0, 1 - Math.abs(fbm3(nx + 1.8, ny + 3.3, nz + 6.4, 3, 14.0) - 0.5) * 9.5),
+              1.6
+            );
+            const clusterRaw = macroUrban * 0.62 + coast * 0.48 - 0.48;
+            if (clusterRaw > 0) {
+              const cityVal = Math.min(
+                1,
+                Math.pow(clusterRaw * 2.2, 1.55) *
+                  latBand *
+                  (Math.pow(microGrid, 1.55) * 1.45 + highway * 0.42)
+              );
+              cityR = Math.min(255, Math.round(cityVal * 255));
+              cityG = Math.min(255, Math.round(cityVal * 198));
+              cityB = Math.min(255, Math.round(cityVal * 108));
+            }
+          }
         } else {
-          // Ocean bathymetry + turquoise coastal continental shelf
           const depthT = Math.max(0, (0.525 - elevation) / 0.525);
           const shelf = Math.max(0, 1 - depthT * 7.2);
-          let oceanCol = mixRgb([26, 98, 168], c0, Math.min(1, depthT * 1.55));
-          oceanCol = mixRgb(oceanCol, [46, 158, 178], shelf * 0.78);
+          let oceanCol = mixRgb([24, 96, 166], c0, Math.min(1, depthT * 1.55));
+          oceanCol = mixRgb(oceanCol, [44, 156, 176], shelf * 0.78);
           rgb = oceanCol;
-          bumpVal = 108;
-          roughVal = Math.floor(68 + detail * 28);
+          elev = 0.42;
+          roughVal = Math.floor(62 + detail * 26);
         }
       } else if (style === 'ocean' || style === 'temperate') {
-        const warp = (fbm(u + 0.17, v + 0.33, 3, 6, 3) - 0.5) * 0.08;
-        const n1 = fbm(u + warp, v, 5, 7, 4);
-        const n2 = fbm(u + 0.21, v + 0.43, 5, 20, 10);
-        const ridge = Math.pow(1 - Math.abs(fbm(u + 0.6, v + 0.2, 4, 16, 8) - 0.5) * 2, 2.0);
-        const h = n1 * 0.7 + n2 * 0.24 + ridge * 0.06;
+        const wx = (fbm3(nx + 1.7, ny + 3.3, nz + 2.1, 3, 2.3) - 0.5) * 0.3;
+        const wy = (fbm3(nx + 4.3, ny + 1.5, nz + 0.9, 3, 2.3) - 0.5) * 0.3;
+        const wz = (fbm3(nx + 0.8, ny + 2.9, nz + 4.7, 3, 2.3) - 0.5) * 0.3;
+        const n1 = fbm3(nx + wx, ny + wy, nz + wz, 5, 2.6);
+        const n2 = fbm3(nx + 2.1, ny + 4.3, nz + 1.7, 5, 8.2);
+        const ridge = ridged3(nx + 6.0, ny + 2.0, nz + 3.5, 4, 5.0);
+        const h = n1 * 0.68 + n2 * 0.22 + ridge * 0.1;
         const iceCap = absLat + (n2 - 0.5) * 0.18;
-        const landThresh = style === 'ocean' ? 0.59 : 0.48;
-        if (iceCap > 0.79) {
+        const landThresh = style === 'ocean' ? 0.59 : 0.485;
+        if (iceCap > 0.795) {
           rgb = mixRgb(c2, [234, 244, 250], 0.78);
-          bumpVal = Math.floor(148 + n2 * 38);
-          roughVal = 130;
+          elev = 0.58 + n2 * 0.15;
+          roughVal = 128;
         } else if (h > landThresh) {
           const lt = Math.min(1, (h - landThresh) / 0.34);
           rgb = mixRgb(c1, c2, lt * 0.78);
-          bumpVal = Math.min(255, Math.floor(138 + lt * 100 + ridge * 24));
-          roughVal = 218;
+          elev = Math.min(1, 0.52 + lt * 0.36 + ridge * 0.14);
+          roughVal = 216;
         } else {
           const dt = Math.min(1, (landThresh - h) / landThresh);
           const shelf = Math.max(0, 1 - dt * 6.5);
           let col = mixRgb([44, 118, 148], c0, dt * 1.35);
           col = mixRgb(col, [78, 178, 192], shelf * 0.68);
           rgb = col;
-          bumpVal = 110;
-          roughVal = 76;
+          elev = 0.42;
+          roughVal = 72;
         }
       } else if (style === 'jupiter' || style === 'saturn' || style === 'subneptune') {
-        const warp = (fbm(u, v, 4, 10, 5) - 0.5) * 0.095;
-        const swirlShear = (fbm(u * 2.2 + warp, v * 3.0, 4, 16, 8) - 0.5) * 0.032;
-        const bandFreq = style === 'jupiter' ? 15 : style === 'saturn' ? 12 : 9;
-        const band =
-          Math.sin((v + warp + swirlShear) * Math.PI * bandFreq) * 0.48 +
-          Math.sin((v + warp * 1.5) * Math.PI * (bandFreq * 2.2)) * 0.24 +
-          Math.cos((v + swirlShear * 2.0) * Math.PI * (bandFreq * 3.5)) * 0.08 +
-          0.5;
-        const eddy = fbm(u * 1.9 + warp * 3.5, v * 2.4, 5, 24, 12);
-        let col = mixRgb(c0, c1, Math.max(0, Math.min(1, band)));
-        col = mixRgb(col, c2, eddy * 0.58);
+        // Multi-step domain-warped turbulent zonal jets, festoons & polar vortex
+        const warpA = fbm3(nx + 1.1, ny + 2.3, nz + 0.7, 4, 3.4) - 0.5;
+        const warpB = fbm3(nx * 1.9 + warpA * 0.8, ny * 4.8 + warpA * 0.5, nz * 1.9 - warpA * 0.6, 4, 4.2) - 0.5;
+        const jetFreq = style === 'jupiter' ? 11.5 : style === 'saturn' ? 9.5 : 7.2;
+        const warpedLat = ny + warpA * 0.11 + warpB * 0.048;
+        const bandPrimary = Math.sin(warpedLat * Math.PI * jetFreq) * 0.46;
+        const bandHarm = Math.sin((warpedLat * 2.15 + warpB * 0.15) * Math.PI * jetFreq) * 0.24;
+        const fineRinglets = Math.cos((warpedLat * 4.1 + warpA * 0.25) * Math.PI * jetFreq) * 0.1;
+        const band = Math.max(0, Math.min(1, 0.52 + bandPrimary + bandHarm + fineRinglets));
+
+        // Stretched zonal shear eddies & festoons along jet interfaces
+        const eddy = fbm3(nx * 2.2 + warpB * 1.4, ny * 6.8 + warpA * 0.9, nz * 2.2 - warpB * 1.1, 5, 4.4);
+        const festoon = ridged3(nx * 2.8 + warpA, ny * 8.2, nz * 2.8, 3, 5.5);
+
+        let col = mixRgb(c0, c1, band);
+        col = mixRgb(col, c2, eddy * 0.54 + festoon * 0.18);
 
         if (style === 'jupiter') {
-          const du = Math.min(Math.abs(u - 0.62), 1 - Math.abs(u - 0.62));
-          const dv = v - 0.62;
-          const spotDist = Math.sqrt((du / 0.065) ** 2 + (dv / 0.036) ** 2);
+          // Great Red Spot at southern tropical latitude (~22 deg S) evaluated cleanly in 3D tangent offset
+          const gLat = -0.37;
+          const gLon = 3.85;
+          const dLon = Math.atan2(Math.sin(lon - gLon), Math.cos(lon - gLon));
+          const dLat = lat - gLat;
+          const spotDist = Math.sqrt((dLon / 0.21) ** 2 + (dLat / 0.115) ** 2);
           if (spotDist < 1.0) {
-            const ringSwirl = Math.sin(spotDist * 14.0 + eddy * 4.0) * 0.15;
-            const swirl = Math.pow(1 - spotDist, 1.35) + ringSwirl * (1 - spotDist);
-            col = mixRgb(col, [204, 78, 42], Math.max(0, Math.min(1, swirl * 0.9)));
+            const ang = Math.atan2(dLat, dLon);
+            const spiral = Math.sin(spotDist * 13.0 + ang * 2.0 + eddy * 4.5) * 0.18;
+            const rim = Math.max(0, 1 - spotDist);
+            const spotStrength = Math.min(1, Math.pow(rim, 1.15) + spiral * rim);
+            col = mixRgb(col, [202, 74, 38], spotStrength * 0.92);
+          }
+          // Subtle pale anticyclonic ovals along southern temperate zone
+          const ovalDist = Math.abs(ny + 0.52) * 14.0 + Math.abs(Math.sin(lon * 4.0 + warpA * 3.0)) * 0.8;
+          if (ovalDist < 1.1) {
+            col = mixRgb(col, [242, 232, 214], (1 - ovalDist / 1.1) * 0.42);
           }
         }
-        col = mixRgb(col, [42, 48, 64], Math.pow(absLat, 3.0) * 0.48);
+
+        // Polar darkening & subtle hexagonal/cyclonic polar vortex
+        const polarT = Math.pow(absLat, 2.75);
+        const polarHex =
+          style === 'saturn'
+            ? 0.5 + 0.5 * Math.cos(lon * 6.0 + Math.sin(absLat * 14.0) * 0.4)
+            : 0.5;
+        const polarShade = mixRgb(
+          style === 'saturn' ? [56, 68, 84] : [38, 44, 62],
+          [82, 92, 108],
+          polarHex * 0.25
+        );
+        col = mixRgb(col, polarShade, polarT * 0.56);
+
         rgb = col;
-        bumpVal = Math.floor(114 + band * 26 + eddy * 22);
-        roughVal = 178;
+        elev = 0.44 + band * 0.1 + eddy * 0.08;
+        roughVal = 174;
       } else if (style === 'uranus' || style === 'neptune') {
-        const warp = (fbm(u, v, 4, 8, 4) - 0.5) * 0.055;
-        const band = Math.sin((v + warp) * Math.PI * 8) * 0.5 + 0.5;
-        const cirrus = fbm(u * 2.4, v * 3.4, 5, 20, 10);
+        const warp = (fbm3(nx + 0.8, ny + 1.9, nz + 3.1, 4, 2.8) - 0.5) * 0.11;
+        const band = Math.sin((ny + warp) * Math.PI * 5.2) * 0.5 + 0.5;
+        const cirrus = fbm3(nx * 2.2 + warp, ny * 6.4, nz * 2.2, 5, 4.6);
         let col = mixRgb(c0, c1, band * 0.68);
-        if (cirrus > 0.64) {
-          col = mixRgb(col, c2, Math.min(1, (cirrus - 0.64) * 2.4));
+        if (cirrus > 0.62) {
+          col = mixRgb(col, c2, Math.min(1, (cirrus - 0.62) * 2.4));
         }
         if (style === 'neptune') {
-          const du = Math.min(Math.abs(u - 0.36), 1 - Math.abs(u - 0.36));
-          const dv = v - 0.58;
-          const dSpot = Math.sqrt((du / 0.055) ** 2 + (dv / 0.032) ** 2);
+          const dLon = Math.atan2(Math.sin(lon - 2.26), Math.cos(lon - 2.26));
+          const dLat = lat + 0.34;
+          const dSpot = Math.sqrt((dLon / 0.18) ** 2 + (dLat / 0.095) ** 2);
           if (dSpot < 1.0) {
-            col = mixRgb(col, [16, 30, 96], (1 - dSpot) * 0.78);
+            col = mixRgb(col, [16, 32, 102], (1 - dSpot) * 0.82);
           }
         }
         rgb = col;
-        bumpVal = Math.floor(120 + cirrus * 18);
-        roughVal = 160;
+        elev = 0.46 + cirrus * 0.08;
+        roughVal = 158;
       } else if (style === 'venus') {
-        const chevron = Math.abs(v - 0.5) * 0.6;
-        const swirl = fbm(u + chevron, v, 5, 10, 5);
-        const wisp = fbm(u * 2.2 - chevron, v * 1.5, 4, 20, 10);
-        const streak = Math.sin((v + swirl * 0.2) * Math.PI * 11) * 0.5 + 0.5;
+        const chevron = absLat * 0.55;
+        const swirl = fbm3(nx + chevron * 0.35, ny * 2.4, nz - chevron * 0.25, 5, 3.2);
+        const wisp = fbm3(nx * 2.0 - swirl * 0.6, ny * 3.8, nz * 2.0 + swirl * 0.5, 4, 6.0);
+        const streak = Math.sin((ny + swirl * 0.22) * Math.PI * 8.5) * 0.5 + 0.5;
         rgb = mixRgb(c1, c0, swirl);
-        rgb = mixRgb(rgb, c2, (streak * 0.65 + wisp * 0.35) * 0.52);
-        bumpVal = Math.floor(118 + swirl * 26 + wisp * 12);
-        roughVal = 172;
+        rgb = mixRgb(rgb, c2, (streak * 0.62 + wisp * 0.38) * 0.54);
+        elev = 0.44 + swirl * 0.1 + wisp * 0.06;
+        roughVal = 170;
       } else if (style === 'lava') {
-        const warp = (fbm(u, v, 3, 8, 4) - 0.5) * 0.06;
-        const crust = fbm(u + warp, v, 5, 12, 6);
-        const crackNoise = Math.abs(fbm(u + 0.19, v + 0.31, 5, 20, 10) - 0.5) * 2.0;
-        const fissure = Math.max(0, 1 - crackNoise / 0.16);
+        const warp = (fbm3(nx + 0.5, ny + 1.2, nz + 2.4, 3, 2.8) - 0.5) * 0.22;
+        const crust = fbm3(nx + warp, ny + warp, nz - warp, 5, 3.8);
+        const crackNoise = ridged3(nx + 1.9, ny + 3.1, nz + 0.7, 4, 5.4);
+        const fissure = Math.max(0, (crackNoise - 0.74) / 0.26);
         const magmaPool = crust < 0.34 ? (0.34 - crust) / 0.34 : 0;
         const heat = Math.min(1, fissure * 0.96 + magmaPool * 0.92);
 
-        const darkBasalt = mixRgb(c0, [30, 20, 22], crust);
+        const darkBasalt = mixRgb(c0, [28, 18, 20], crust);
         const glowColor = mixRgb(c1, c2, Math.pow(heat, 1.45));
         rgb = mixRgb(darkBasalt, glowColor, heat);
-        bumpVal = Math.floor(178 - heat * 98 + crust * 58);
-        roughVal = Math.floor(238 - heat * 125);
+        elev = Math.max(0.05, Math.min(1, 0.72 - heat * 0.42 + crust * 0.24));
+        roughVal = Math.floor(236 - heat * 124);
 
         if (emissiveImg) {
-          const eIntensity = Math.pow(heat, 1.32);
-          emR = Math.min(255, Math.floor(glowColor[0] * eIntensity * 1.28));
-          emG = Math.min(255, Math.floor(glowColor[1] * eIntensity * 1.18));
-          emB = Math.min(255, Math.floor(glowColor[2] * eIntensity * 0.82));
+          const eIntensity = Math.pow(heat, 1.28);
+          emR = Math.min(255, Math.floor(glowColor[0] * eIntensity * 1.32));
+          emG = Math.min(255, Math.floor(glowColor[1] * eIntensity * 1.2));
+          emB = Math.min(255, Math.floor(glowColor[2] * eIntensity * 0.84));
         }
       } else if (style === 'ice') {
-        const base = fbm(u, v, 5, 10, 5);
-        const detail = fbm(u + 0.4, v + 0.2, 4, 24, 12);
-        const lineae = Math.abs(fbm(u * 1.8 + 0.12, v * 1.8, 5, 20, 10) - 0.5) * 2.0;
-        const fracture = Math.max(0, 1 - lineae / 0.13);
-        let col = mixRgb(c1, c2, base * 0.72 + detail * 0.28);
-        col = mixRgb(col, c0, fracture * 0.76);
+        const base = fbm3(nx, ny, nz, 5, 3.4);
+        const detail = fbm3(nx + 4.1, ny + 2.2, nz + 1.3, 4, 8.8);
+        const lineae = ridged3(nx * 1.6 + 1.2, ny * 1.6, nz * 1.6 + 0.8, 4, 5.2);
+        const fracture = Math.max(0, (lineae - 0.76) / 0.24);
+        let col = mixRgb(c1, c2, base * 0.7 + detail * 0.3);
+        col = mixRgb(col, c0, fracture * 0.78);
         rgb = col;
-        bumpVal = Math.floor(148 - fracture * 74 + detail * 42);
-        roughVal = Math.floor(82 + fracture * 105);
+        elev = Math.max(0.1, Math.min(1, 0.56 - fracture * 0.32 + detail * 0.18));
+        roughVal = Math.floor(78 + fracture * 108);
       } else {
-        // mercury, mars, rocky: domain-warped ridges, micro-regolith & crater ray ejecta
-        const warp = (fbm(u + 0.09, v + 0.17, 3, 8, 4) - 0.5) * 0.05;
-        const base = fbm(u + warp, v, 5, 12, 6);
-        const fine = fbm(u + 0.51, v + 0.27, 5, 32, 16);
-        const ridge = Math.pow(1 - Math.abs(fbm(u + 0.23, v + 0.61, 4, 18, 9) - 0.5) * 2, 2.3);
-        let h = base * 0.58 + fine * 0.27 + ridge * 0.15;
+        // mercury, mars, rocky: 3D spherical ridged multifractals, domain-warped basins & 3D spherical craters
+        const wx = (fbm3(nx + 0.9, ny + 1.7, nz + 2.3, 3, 2.9) - 0.5) * 0.18;
+        const wy = (fbm3(nx + 2.4, ny + 0.5, nz + 1.8, 3, 2.9) - 0.5) * 0.18;
+        const wz = (fbm3(nx + 1.2, ny + 3.1, nz + 0.6, 3, 2.9) - 0.5) * 0.18;
+        const base = fbm3(nx + wx, ny + wy, nz + wz, 5, 3.8);
+        const fine = fbm3(nx + 5.1, ny + 2.7, nz + 3.9, 5, 11.5);
+        const ridge = ridged3(nx + 2.3, ny + 6.1, nz + 1.4, 4, 5.8);
+        let h = base * 0.54 + fine * 0.25 + ridge * 0.21;
         let ejectaHighlight = 0;
 
         for (let ci = 0; ci < craters.length; ci++) {
           const cr = craters[ci];
-          let du = Math.abs(u - cr.u);
-          if (du > 0.5) du = 1 - du;
-          const dv = v - cr.v;
-          const d = Math.sqrt(du * du + dv * dv * 0.55);
-          if (d < cr.r * 1.85) {
-            const norm = d / cr.r;
+          const dotP = Math.max(-1, Math.min(1, nx * cr.cx + ny * cr.cy + nz * cr.cz));
+          const maxAng = cr.angR * 1.85;
+          // Fast chord bound before acos
+          if (dotP > 1 - 0.5 * maxAng * maxAng) {
+            const angDist = Math.acos(dotP);
+            const norm = angDist / cr.angR;
             if (norm < 0.78) {
-              h -= (1 - (norm / 0.78) ** 2) * 0.26 * cr.depth;
-            } else if (norm < 1.05) {
-              const rim = 1 - Math.abs((norm - 0.89) / 0.16);
-              h += Math.max(0, rim) * 0.14 * cr.depth;
-              ejectaHighlight += Math.max(0, rim) * 0.22;
-            } else {
-              const ang = Math.atan2(dv, du) + cr.raySeed;
+              h -= (1 - (norm / 0.78) ** 2) * 0.27 * cr.depth;
+            } else if (norm < 1.06) {
+              const rim = 1 - Math.abs((norm - 0.9) / 0.16);
+              h += Math.max(0, rim) * 0.15 * cr.depth;
+              ejectaHighlight += Math.max(0, rim) * 0.24;
+            } else if (norm < 1.85) {
+              const dx = nx - cr.cx;
+              const dy = ny - cr.cy;
+              const dz = nz - cr.cz;
+              const uProj = dx * cr.tx + dy * cr.ty + dz * cr.tz;
+              const vProj = dx * cr.bx + dy * cr.by + dz * cr.bz;
+              const ang = Math.atan2(vProj, uProj) + cr.raySeed;
               const ray = Math.max(0, Math.sin(ang * 7.0) * 0.5 + 0.5);
-              const fade = Math.max(0, 1 - (norm - 1.05) / 0.8);
-              ejectaHighlight += ray * fade * 0.14 * cr.depth;
+              const fade = Math.max(0, 1 - (norm - 1.06) / 0.79);
+              ejectaHighlight += ray * fade * 0.15 * cr.depth;
             }
           }
         }
 
         h = Math.max(0, Math.min(1, h));
         let col = mixRgb(c1, c0, h);
-        col = mixRgb(col, c2, Math.min(1, Math.max(0, (h - 0.54) * 1.85) + ejectaHighlight));
-        if (style === 'mars' && absLat > 0.85 + (fine - 0.5) * 0.09) {
-          col = mixRgb(col, [240, 234, 226], 0.88);
+        col = mixRgb(col, c2, Math.min(1, Math.max(0, (h - 0.52) * 1.9) + ejectaHighlight));
+        if (style === 'mars' && absLat > 0.855 + (fine - 0.5) * 0.09) {
+          col = mixRgb(col, [242, 236, 228], 0.88);
         }
         rgb = col;
-        bumpVal = Math.min(255, Math.floor(h * 240 + ridge * 24));
-        roughVal = Math.floor(225 - ejectaHighlight * 45);
+        elev = h;
+        roughVal = Math.floor(226 - ejectaHighlight * 48);
       }
 
       albedoImg.data[idx] = Math.round(rgb[0]);
@@ -340,11 +556,7 @@ export function generatePlanetTextures(
       albedoImg.data[idx + 2] = Math.round(rgb[2]);
       albedoImg.data[idx + 3] = 255;
 
-      bumpImg.data[idx] = bumpVal;
-      bumpImg.data[idx + 1] = bumpVal;
-      bumpImg.data[idx + 2] = bumpVal;
-      bumpImg.data[idx + 3] = 255;
-      elevationData[y * width + x] = bumpVal / 255;
+      elevationData[y * width + x] = Math.max(0, Math.min(1, elev));
 
       roughImg.data[idx] = roughVal;
       roughImg.data[idx + 1] = roughVal;
@@ -357,11 +569,60 @@ export function generatePlanetTextures(
         emissiveImg.data[idx + 2] = emB;
         emissiveImg.data[idx + 3] = 255;
       }
+
+      if (cityImg) {
+        cityImg.data[idx] = cityR;
+        cityImg.data[idx + 1] = cityG;
+        cityImg.data[idx + 2] = cityB;
+        cityImg.data[idx + 3] = 255;
+      }
+    }
+  }
+
+  // Compute tangent-space Sobel normal map directly from spherical elevation heightfield
+  const normalStrength = isGasGiant ? 2.4 : 8.5;
+  for (let y = 0; y < height; y++) {
+    const yUp = Math.max(0, y - 1);
+    const yDn = Math.min(height - 1, y + 1);
+    const lat = (0.5 - y / (height - 1)) * Math.PI;
+    const invCosLat = 1.0 / Math.max(0.28, Math.cos(lat));
+
+    for (let x = 0; x < width; x++) {
+      const xL = (x - 1 + width) % width;
+      const xR = (x + 1) % width;
+
+      const tl = elevationData[yUp * width + xL];
+      const tc = elevationData[yUp * width + x];
+      const tr = elevationData[yUp * width + xR];
+      const ml = elevationData[y * width + xL];
+      const mr = elevationData[y * width + xR];
+      const bl = elevationData[yDn * width + xL];
+      const bc = elevationData[yDn * width + x];
+      const br = elevationData[yDn * width + xR];
+
+      // Horizontal gradient (+x = +U east), scaled smoothly for equirectangular latitude compression
+      const gx = (tr + 2 * mr + br - (tl + 2 * ml + bl)) * 0.25 * invCosLat;
+      // Vertical gradient (+y in canvas = -V south; therefore dH/dV = top - bottom)
+      const gyV = (tl + 2 * tc + tr - (bl + 2 * bc + br)) * 0.25;
+
+      let nx = -gx * normalStrength;
+      let ny = -gyV * normalStrength;
+      let nz = 1.0;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      nx /= len;
+      ny /= len;
+      nz /= len;
+
+      const idx = (y * width + x) * 4;
+      normalImg.data[idx] = Math.round((nx * 0.5 + 0.5) * 255);
+      normalImg.data[idx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      normalImg.data[idx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      normalImg.data[idx + 3] = 255;
     }
   }
 
   albedoCtx.putImageData(albedoImg, 0, 0);
-  bumpCtx.putImageData(bumpImg, 0, 0);
+  normalCtx.putImageData(normalImg, 0, 0);
   roughCtx.putImageData(roughImg, 0, 0);
 
   const albedoMap = new THREE.CanvasTexture(albedoCanvas);
@@ -370,12 +631,14 @@ export function generatePlanetTextures(
   albedoMap.wrapT = THREE.ClampToEdgeWrapping;
   albedoMap.anisotropy = maxAnisotropy;
 
-  const bumpMap = new THREE.CanvasTexture(bumpCanvas);
-  bumpMap.wrapS = THREE.RepeatWrapping;
-  bumpMap.wrapT = THREE.ClampToEdgeWrapping;
-  bumpMap.anisotropy = maxAnisotropy;
+  const normalMap = new THREE.CanvasTexture(normalCanvas);
+  normalMap.colorSpace = THREE.NoColorSpace;
+  normalMap.wrapS = THREE.RepeatWrapping;
+  normalMap.wrapT = THREE.ClampToEdgeWrapping;
+  normalMap.anisotropy = maxAnisotropy;
 
   const roughnessMap = new THREE.CanvasTexture(roughCanvas);
+  roughnessMap.colorSpace = THREE.NoColorSpace;
   roughnessMap.wrapS = THREE.RepeatWrapping;
   roughnessMap.wrapT = THREE.ClampToEdgeWrapping;
   roughnessMap.anisotropy = maxAnisotropy;
@@ -390,16 +653,27 @@ export function generatePlanetTextures(
     emissiveMap.anisotropy = maxAnisotropy;
   }
 
+  let cityLightsMap: THREE.CanvasTexture | undefined;
+  if (cityCanvas && cityCtx && cityImg) {
+    cityCtx.putImageData(cityImg, 0, 0);
+    cityLightsMap = new THREE.CanvasTexture(cityCanvas);
+    cityLightsMap.colorSpace = THREE.SRGBColorSpace;
+    cityLightsMap.wrapS = THREE.RepeatWrapping;
+    cityLightsMap.wrapT = THREE.ClampToEdgeWrapping;
+    cityLightsMap.anisotropy = maxAnisotropy;
+  }
+
   let cloudMap: THREE.CanvasTexture | undefined;
   if (hasClouds) {
-    cloudMap = generateCloudTexture(seed + 997, style === 'venus', maxAnisotropy);
+    cloudMap = generateCloudTexture(seed + 997, style === 'venus', maxAnisotropy, resolutionScale);
   }
 
   return {
     albedoMap,
-    bumpMap,
+    normalMap,
     roughnessMap,
     emissiveMap,
+    cityLightsMap,
     cloudMap,
     elevationData,
     elevationWidth: width,
@@ -410,34 +684,48 @@ export function generatePlanetTextures(
 function generateCloudTexture(
   seed: number,
   denseSulfur: boolean,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  resolutionScale = 1
 ): THREE.CanvasTexture {
-  const width = 768;
-  const height = 384;
+  const width = Math.max(192, Math.round(768 * resolutionScale));
+  const height = Math.max(96, Math.round(384 * resolutionScale));
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d')!;
   const img = ctx.createImageData(width, height);
-  const { fbm } = createPeriodicNoise(seed, 96, 48);
+  const { fbm3 } = createSphericalNoise3D(seed);
 
   for (let y = 0; y < height; y++) {
     const v = y / (height - 1);
-    const latBand = 0.86 + 0.14 * Math.cos((v - 0.5) * Math.PI * 5);
+    const lat = (0.5 - v) * Math.PI;
+    const sinLat = Math.sin(lat);
+    const cosLat = Math.cos(lat);
+    const latBand = 0.86 + 0.14 * Math.cos(lat * 4.5);
+
     for (let x = 0; x < width; x++) {
-      const u = x / width;
+      const lon = (x / width) * Math.PI * 2;
+      const nx = cosLat * Math.cos(lon);
+      const ny = sinLat;
+      const nz = cosLat * Math.sin(lon);
       const idx = (y * width + x) * 4;
-      const macro = fbm(u + Math.sin(v * Math.PI * 4) * 0.05, v, 5, 9, 4);
-      const wispy = fbm(u * 2.2 + macro * 0.14, v * 1.5, 4, 22, 11);
-      const puff = fbm(u * 3.8 - macro * 0.08, v * 2.6, 3, 38, 19);
-      const swirl = macro * 0.54 + wispy * 0.3 + puff * 0.16;
+
+      // Coriolis zonal shear twist on sphere
+      const shearLon = lon + Math.sin(lat * 3.0) * 0.35;
+      const sx = cosLat * Math.cos(shearLon);
+      const sz = cosLat * Math.sin(shearLon);
+
+      const macro = fbm3(sx, ny, sz, 5, 3.0);
+      const wispy = fbm3(nx + macro * 0.45, ny * 1.4 - macro * 0.2, nz - macro * 0.4, 4, 7.6);
+      const puff = fbm3(nx * 1.3 - macro * 0.25, ny * 1.3, nz * 1.3 + macro * 0.25, 3, 14.2);
+      const swirl = macro * 0.52 + wispy * 0.31 + puff * 0.17;
 
       let density: number;
       if (denseSulfur) {
-        const sT = Math.max(0, Math.min(1, (swirl - 0.34) / 0.24));
-        density = 0.22 + sT * sT * (3 - 2 * sT) * 0.76;
+        const sT = Math.max(0, Math.min(1, (swirl - 0.33) / 0.25));
+        density = 0.24 + sT * sT * (3 - 2 * sT) * 0.74;
       } else {
-        const cT = Math.max(0, Math.min(1, (swirl * latBand - 0.452) / 0.138));
+        const cT = Math.max(0, Math.min(1, (swirl * latBand - 0.45) / 0.14));
         density = Math.pow(cT * cT * (3 - 2 * cT), 0.92) * 0.98;
       }
 
@@ -460,41 +748,82 @@ function generateCloudTexture(
 export function generateRingTexture(
   config: RingConfig,
   seedKey: string,
-  maxAnisotropy: number
+  maxAnisotropy: number,
+  resolution = 1024
 ): THREE.CanvasTexture {
-  const width = 256;
+  const width = Math.max(256, resolution);
   const height = 8;
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d')!;
+  const img = ctx.createImageData(width, height);
   const rand = mulberry32(hashString(seedKey + ':ring'));
 
   const cA = hexToRgb(config.primaryColor);
   const cB = hexToRgb(config.secondaryColor);
 
+  const smoothstep = (e0: number, e1: number, x: number): number => {
+    const t = Math.max(0, Math.min(1, (x - e0) / Math.max(1e-5, e1 - e0)));
+    return t * t * (3 - 2 * t);
+  };
+
   for (let x = 0; x < width; x++) {
     const t = x / (width - 1); // 0 = inner edge, 1 = outer edge
-    // Fine harmonic ringlets + Cassini/Encke gaps
-    const wave =
-      0.5 +
-      0.26 * Math.sin(t * 78.0) +
-      0.16 * Math.sin(t * 195.0 + 1.2) +
-      0.08 * (rand() - 0.5);
 
-    // Smooth edge fade
-    const edgeFade = Math.min(1, t / 0.07) * Math.min(1, (1 - t) / 0.08);
-    // Cassini Division gap around 0.62 - 0.69
-    const cassiniGap = t > 0.61 && t < 0.685 ? 0.08 : 1.0;
-    // Encke gap near 0.87
-    const enckeGap = t > 0.86 && t < 0.878 ? 0.2 : 1.0;
+    // Multi-frequency fine ringlets & orbital resonance density waves
+    const fineRinglets =
+      0.52 +
+      0.22 * Math.sin(t * 92.0) +
+      0.14 * Math.sin(t * 240.0 + 1.1) +
+      0.08 * Math.cos(t * 530.0 + 2.4) +
+      0.05 * (rand() - 0.5);
 
-    const alpha = Math.max(0, Math.min(1, wave * edgeFade * cassiniGap * enckeGap));
-    const col = mixRgb(cB, cA, Math.max(0, Math.min(1, wave * 1.15)));
+    // Physical optical depth regions (C ring -> B ring -> Cassini Division -> A ring -> Encke/Keeler -> F ring)
+    let opticalDepth: number;
+    if (t < 0.145) {
+      // Translucent dusty C ring
+      const cFade = smoothstep(0.0, 0.05, t);
+      opticalDepth = (0.14 + 0.12 * Math.sin(t * 140.0)) * cFade;
+    } else if (t < 0.59) {
+      // Dense icy B ring (brightest, thickest optical depth)
+      const bIn = smoothstep(0.14, 0.175, t);
+      const bOut = 1 - smoothstep(0.575, 0.595, t);
+      const bProfile = 0.68 + 0.24 * Math.sin((t - 0.15) * 18.0) + 0.12 * fineRinglets;
+      opticalDepth = bProfile * (0.32 + 0.68 * bIn * bOut);
+    } else if (t < 0.66) {
+      // Sharp Cassini Division (nearly empty gap with faint Huygens ringlet at 0.618)
+      const huygens = Math.exp(-Math.pow((t - 0.618) / 0.004, 2)) * 0.22;
+      opticalDepth = 0.025 + huygens;
+    } else if (t < 0.962) {
+      // Outer A ring with crisp Encke gap (0.858) & Keeler gap (0.946)
+      const aIn = smoothstep(0.652, 0.672, t);
+      const aOut = 1 - smoothstep(0.948, 0.962, t);
+      const enckeGap = 1 - 0.92 * Math.exp(-Math.pow((t - 0.858) / 0.0065, 2));
+      const keelerGap = 1 - 0.85 * Math.exp(-Math.pow((t - 0.946) / 0.003, 2));
+      opticalDepth = (0.46 + 0.24 * fineRinglets) * aIn * aOut * enckeGap * keelerGap;
+    } else {
+      // Narrow exterior F ring strand near 0.982
+      opticalDepth = Math.exp(-Math.pow((t - 0.982) / 0.0055, 2)) * 0.45;
+    }
 
-    ctx.fillStyle = `rgba(${Math.round(col[0])},${Math.round(col[1])},${Math.round(col[2])},${alpha.toFixed(3)})`;
-    ctx.fillRect(x, 0, 1, height);
+    const alpha = Math.max(0, Math.min(1, opticalDepth));
+    const colMix = Math.max(0, Math.min(1, fineRinglets * 0.72 + (t < 0.59 && t > 0.14 ? 0.28 : 0.05)));
+    const col = mixRgb(cB, cA, colMix);
+    const r = Math.round(col[0]);
+    const g = Math.round(col[1]);
+    const b = Math.round(col[2]);
+    const a = Math.round(alpha * 255);
+
+    for (let y = 0; y < height; y++) {
+      const idx = (y * width + x) * 4;
+      img.data[idx] = r;
+      img.data[idx + 1] = g;
+      img.data[idx + 2] = b;
+      img.data[idx + 3] = a;
+    }
   }
+  ctx.putImageData(img, 0, 0);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;

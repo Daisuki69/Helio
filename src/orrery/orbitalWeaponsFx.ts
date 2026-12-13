@@ -59,7 +59,7 @@ interface ActiveBlackHole {
 
 interface ShockwaveFx {
   mesh: THREE.Mesh;
-  mat: THREE.MeshBasicMaterial;
+  mat: THREE.ShaderMaterial;
   flashMesh: THREE.Mesh;
   flashMat: THREE.MeshBasicMaterial;
   pos: THREE.Vector3;
@@ -67,6 +67,7 @@ interface ShockwaveFx {
   duration: number;
   startRadius: number;
   maxRadius: number;
+  isSphericalSurface: boolean;
 }
 
 interface ShatteredDebrisField {
@@ -74,6 +75,12 @@ interface ShatteredDebrisField {
   parent: THREE.Object3D;
   instanced: THREE.InstancedMesh;
   material: THREE.MeshStandardMaterial;
+  dustPoints: THREE.Points;
+  dustMat: THREE.PointsMaterial;
+  dustPos: Float32Array;
+  dustVel: Float32Array;
+  vaporShell: THREE.Mesh;
+  vaporMat: THREE.MeshBasicMaterial;
   count: number;
   pos: Float32Array;
   vel: Float32Array;
@@ -94,6 +101,50 @@ const _impactPos = new THREE.Vector3();
 const _dummy = new THREE.Object3D();
 const _color = new THREE.Color();
 const _worldShard = new THREE.Vector3();
+
+function createIrregularCrustShardGeometry(): THREE.BufferGeometry {
+  const geo = new THREE.DodecahedronGeometry(1, 1);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const v = new THREE.Vector3();
+  const colors = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    v.fromBufferAttribute(pos, i);
+    // Deterministic spatial perturbation so shared vertices move together cleanly
+    const n1 = Math.sin(v.x * 3.7 + v.y * 5.1 + v.z * 2.9);
+    const n2 = Math.cos(v.x * 6.3 - v.z * 4.4);
+    const radial = 0.72 + 0.34 * n1 + 0.16 * n2;
+    // Slightly flatten along Y like fractured tectonic crust plates
+    v.multiplyScalar(radial);
+    v.y *= 0.62;
+    pos.setXYZ(i, v.x, v.y, v.z);
+    // Underside (-Y) glows warmer incandescent magma compared to cooler crust top (+Y)
+    const underside = THREE.MathUtils.clamp(0.5 - v.y * 0.85, 0, 1);
+    colors[i * 3] = 0.72 + underside * 0.28;
+    colors[i * 3 + 1] = 0.56 + underside * 0.18;
+    colors[i * 3 + 2] = 0.48 - underside * 0.22;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function createSoftDustSpriteTexture(): THREE.CanvasTexture {
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d')!;
+  const g = ctx.createRadialGradient(32, 32, 2, 32, 32, 31);
+  g.addColorStop(0, 'rgba(255, 224, 185, 0.92)');
+  g.addColorStop(0.35, 'rgba(214, 168, 132, 0.52)');
+  g.addColorStop(0.75, 'rgba(130, 108, 96, 0.18)');
+  g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
 
 export interface PlanetHitCallback {
   (
@@ -129,10 +180,11 @@ export class OrbitalWeaponSystem {
   private vortexCoreGeo = new THREE.SphereGeometry(1, 20, 16);
   private vortexRingGeo = new THREE.TorusGeometry(1.9, 0.16, 10, 36);
   private vortexOuterGeo = new THREE.TorusGeometry(2.75, 0.08, 8, 36);
-  private shockRingGeo = new THREE.RingGeometry(0.8, 1.0, 36);
+  private shockSphereGeo = new THREE.SphereGeometry(1, 32, 24);
   private flashSphereGeo = new THREE.SphereGeometry(1, 16, 12);
-  private shardGeo = new THREE.DodecahedronGeometry(1, 0);
-  private crackShellGeo = new THREE.IcosahedronGeometry(1.06, 1);
+  private shardGeo = createIrregularCrustShardGeometry();
+  private dustSpriteTex = createSoftDustSpriteTexture();
+  private fallbackCoreGlowGeo = new THREE.SphereGeometry(1.018, 20, 16);
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -627,22 +679,96 @@ export class OrbitalWeaponSystem {
     pos: THREE.Vector3,
     baseRadius: number,
     accentHex: string,
-    scaleBoost = 1
+    scaleBoost = 1,
+    planetCenter?: THREE.Vector3,
+    planetRadius?: number
   ): void {
     const r = Math.max(1.6, baseRadius);
-    const mat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(accentHex),
-      transparent: true,
-      opacity: 0.92,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(this.shockRingGeo, mat);
-    mesh.position.copy(pos);
-    mesh.rotation.x = -Math.PI * 0.44 + (Math.random() - 0.5) * 0.35;
-    mesh.rotation.z = Math.random() * Math.PI;
-    mesh.scale.setScalar(r * 0.7);
+    const isSphericalSurface = Boolean(planetCenter && planetRadius && planetRadius > 0.1);
+    const impactNormal = isSphericalSurface
+      ? _dir.copy(pos).sub(planetCenter!).normalize().clone()
+      : new THREE.Vector3(0, 1, 0);
+
+    const mat = isSphericalSurface
+      ? new THREE.ShaderMaterial({
+          uniforms: {
+            uImpactDir: { value: impactNormal },
+            uColor: { value: new THREE.Color(accentHex) },
+            uProgress: { value: 0 },
+            uOpacity: { value: 0.94 },
+          },
+          vertexShader: `
+            varying vec3 vObjNormal;
+            void main() {
+              vObjNormal = normalize(position);
+              gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }
+          `,
+          fragmentShader: `
+            uniform vec3 uImpactDir;
+            uniform vec3 uColor;
+            uniform float uProgress;
+            uniform float uOpacity;
+            varying vec3 vObjNormal;
+            void main() {
+              float ang = acos(clamp(dot(normalize(vObjNormal), normalize(uImpactDir)), -1.0, 1.0));
+              float waveCenter = mix(0.05, 1.85, uProgress);
+              float waveWidth = mix(0.11, 0.24, uProgress);
+              float d = abs(ang - waveCenter);
+              float ring = exp(-(d * d) / max(0.0004, waveWidth * waveWidth * 0.24));
+              float trailing = smoothstep(waveCenter + 0.04, waveCenter - 0.35, ang) * smoothstep(0.0, waveCenter, ang) * 0.28;
+              float alpha = (ring + trailing) * uOpacity;
+              if (alpha < 0.01) discard;
+              vec3 col = mix(uColor, vec3(1.0, 0.95, 0.85), ring * 0.55);
+              gl_FragColor = vec4(col, alpha);
+            }
+          `,
+          transparent: true,
+          side: THREE.DoubleSide,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        })
+      : new THREE.ShaderMaterial({
+          uniforms: {
+            uColor: { value: new THREE.Color(accentHex) },
+            uOpacity: { value: 0.88 },
+          },
+          vertexShader: `
+            varying vec3 vNormalView;
+            varying vec3 vViewPos;
+            void main() {
+              vec4 mv = modelViewMatrix * vec4(position, 1.0);
+              vViewPos = -mv.xyz;
+              vNormalView = normalize(normalMatrix * normal);
+              gl_Position = projectionMatrix * mv;
+            }
+          `,
+          fragmentShader: `
+            uniform vec3 uColor;
+            uniform float uOpacity;
+            varying vec3 vNormalView;
+            varying vec3 vViewPos;
+            void main() {
+              float fres = 1.0 - abs(dot(normalize(vNormalView), normalize(vViewPos)));
+              float rim = pow(clamp(fres, 0.0, 1.0), 2.2);
+              vec3 col = mix(uColor, vec3(1.0, 0.96, 0.9), rim * 0.45);
+              gl_FragColor = vec4(col, rim * uOpacity);
+            }
+          `,
+          transparent: true,
+          side: THREE.DoubleSide,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        });
+
+    const mesh = new THREE.Mesh(this.shockSphereGeo, mat);
+    if (isSphericalSurface && planetCenter && planetRadius) {
+      mesh.position.copy(planetCenter);
+      mesh.scale.setScalar(planetRadius * 1.032);
+    } else {
+      mesh.position.copy(pos);
+      mesh.scale.setScalar(r * 0.7);
+    }
     this.scene.add(mesh);
 
     const flashMat = new THREE.MeshBasicMaterial({
@@ -664,15 +790,30 @@ export class OrbitalWeaponSystem {
       flashMat,
       pos: pos.clone(),
       elapsed: 0,
-      duration: 0.36,
+      duration: isSphericalSurface ? 0.56 : 0.42,
       startRadius: r * 0.48,
       maxRadius: r * (2.15 * scaleBoost),
+      isSphericalSurface,
     });
   }
 
   public setPlanetCrackGlow(target: BuiltPlanet, crackLevel: number): void {
+    const clamped = THREE.MathUtils.clamp(crackLevel, 0, 1);
+    if (target.surfaceUniforms) {
+      target.surfaceUniforms.uCrackLevel.value = clamped;
+      // Clean up any legacy fallback halo if present
+      const existing = this.crackHalos.get(target.data.id);
+      if (existing) {
+        existing.mesh.parent?.remove(existing.mesh);
+        existing.mat.dispose();
+        this.crackHalos.delete(target.data.id);
+      }
+      return;
+    }
+
+    // Non-spherical custom sculpted body fallback (soft non-wireframe incandescent fissure aura)
     const existing = this.crackHalos.get(target.data.id);
-    if (crackLevel <= 0.01) {
+    if (clamped <= 0.01) {
       if (existing) {
         existing.mesh.parent?.remove(existing.mesh);
         existing.mat.dispose();
@@ -684,13 +825,12 @@ export class OrbitalWeaponSystem {
     if (!existing) {
       const mat = new THREE.MeshBasicMaterial({
         color: 0xf97316,
-        wireframe: true,
         transparent: true,
-        opacity: 0.42 * crackLevel,
+        opacity: 0.36 * clamped,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       });
-      const mesh = new THREE.Mesh(this.crackShellGeo, mat);
+      const mesh = new THREE.Mesh(this.fallbackCoreGlowGeo, mat);
       const r = target.data.radiusVisual;
       mesh.scale.set(
         r,
@@ -700,7 +840,7 @@ export class OrbitalWeaponSystem {
       target.tiltGroup.add(mesh);
       this.crackHalos.set(target.data.id, { mesh, mat });
     } else {
-      existing.mat.opacity = 0.25 + crackLevel * 0.5;
+      existing.mat.opacity = 0.16 + clamped * 0.34;
     }
   }
 
@@ -708,14 +848,15 @@ export class OrbitalWeaponSystem {
     this.clearPlanetDebris(target.data.id);
     this.setPlanetCrackGlow(target, 0);
 
-    const count = 84;
+    const count = 96;
     const baseRadius = Math.max(0.45, target.data.radiusVisual);
     const mat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
-      roughness: 0.72,
-      metalness: 0.14,
-      emissive: new THREE.Color(0xf97316),
-      emissiveIntensity: 1.55,
+      roughness: 0.78,
+      metalness: 0.12,
+      vertexColors: true,
+      emissive: new THREE.Color(0xff5a1f),
+      emissiveIntensity: 1.85,
     });
 
     const instanced = new THREE.InstancedMesh(this.shardGeo, mat, count);
@@ -729,7 +870,7 @@ export class OrbitalWeaponSystem {
 
     const baseCol = new THREE.Color(target.data.swatchColor);
     const magmaCol = new THREE.Color(0xff6b2b);
-    const darkRock = new THREE.Color(0x3a322d);
+    const darkRock = new THREE.Color(0x282220);
 
     for (let i = 0; i < count; i++) {
       const u = Math.random() * 2 - 1;
@@ -739,36 +880,43 @@ export class OrbitalWeaponSystem {
       const dy = u * 0.72;
       const dz = sinPhi * Math.sin(theta);
 
-      const startR = baseRadius * (0.18 + Math.random() * 0.65);
+      const startR = baseRadius * (0.14 + Math.random() * 0.68);
       pos[i * 3] = dx * startR;
       pos[i * 3 + 1] = dy * startR;
       pos[i * 3 + 2] = dz * startR;
 
-      const speed = baseRadius * (1.55 + Math.random() * 3.1);
-      const swirl = (Math.random() - 0.5) * 1.1;
+      const speed = baseRadius * (1.35 + Math.random() * 3.15);
+      const swirl = (Math.random() - 0.5) * 1.25;
       vel[i * 3] = dx * speed - dz * swirl;
-      vel[i * 3 + 1] = dy * speed * 0.75;
+      vel[i * 3 + 1] = dy * speed * 0.72;
       vel[i * 3 + 2] = dz * speed + dx * swirl;
 
       rot[i * 3] = Math.random() * Math.PI * 2;
       rot[i * 3 + 1] = Math.random() * Math.PI * 2;
       rot[i * 3 + 2] = Math.random() * Math.PI * 2;
 
-      spin[i * 3] = (Math.random() - 0.5) * 4.5;
-      spin[i * 3 + 1] = (Math.random() - 0.5) * 4.5;
-      spin[i * 3 + 2] = (Math.random() - 0.5) * 4.5;
+      spin[i * 3] = (Math.random() - 0.5) * 4.8;
+      spin[i * 3 + 1] = (Math.random() - 0.5) * 4.8;
+      spin[i * 3 + 2] = (Math.random() - 0.5) * 4.8;
 
-      const s = baseRadius * (0.065 + Math.pow(Math.random(), 1.9) * 0.22);
-      scales[i * 3] = s * (0.75 + Math.random() * 0.6);
-      scales[i * 3 + 1] = s * (0.65 + Math.random() * 0.55);
-      scales[i * 3 + 2] = s * (0.75 + Math.random() * 0.6);
+      // Multi-scale irregular tectonic chunks: a few huge continent slabs + medium boulders + fine fragments
+      const sizeRoll = Math.random();
+      const s =
+        sizeRoll > 0.88
+          ? baseRadius * (0.24 + Math.random() * 0.14)
+          : sizeRoll > 0.45
+            ? baseRadius * (0.10 + Math.random() * 0.11)
+            : baseRadius * (0.045 + Math.random() * 0.055);
+      scales[i * 3] = s * (0.72 + Math.random() * 0.65);
+      scales[i * 3 + 1] = s * (0.58 + Math.random() * 0.55);
+      scales[i * 3 + 2] = s * (0.72 + Math.random() * 0.65);
 
       if (i % 4 === 0) {
         _color.copy(magmaCol);
       } else if (i % 3 === 0) {
-        _color.copy(darkRock).lerp(baseCol, 0.35);
+        _color.copy(darkRock).lerp(baseCol, 0.32);
       } else {
-        _color.copy(baseCol).lerp(darkRock, 0.28);
+        _color.copy(baseCol).lerp(darkRock, 0.34);
       }
       instanced.setColorAt(i, _color);
 
@@ -781,13 +929,67 @@ export class OrbitalWeaponSystem {
 
     instanced.instanceMatrix.needsUpdate = true;
     if (instanced.instanceColor) instanced.instanceColor.needsUpdate = true;
-
     target.rootGroup.add(instanced);
+
+    // Expanding incandescent dust & silicate vapor cloud halo
+    const dustCount = 160;
+    const dustPos = new Float32Array(dustCount * 3);
+    const dustVel = new Float32Array(dustCount * 3);
+    for (let i = 0; i < dustCount; i++) {
+      const u = Math.random() * 2 - 1;
+      const th = Math.random() * Math.PI * 2;
+      const sp = Math.sqrt(Math.max(0, 1 - u * u));
+      const dx = sp * Math.cos(th);
+      const dy = u * 0.8;
+      const dz = sp * Math.sin(th);
+      const sr = baseRadius * (0.2 + Math.random() * 0.85);
+      dustPos[i * 3] = dx * sr;
+      dustPos[i * 3 + 1] = dy * sr;
+      dustPos[i * 3 + 2] = dz * sr;
+      const dSpd = baseRadius * (0.75 + Math.random() * 1.9);
+      dustVel[i * 3] = dx * dSpd;
+      dustVel[i * 3 + 1] = dy * dSpd;
+      dustVel[i * 3 + 2] = dz * dSpd;
+    }
+    const dustGeo = new THREE.BufferGeometry();
+    dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
+    const dustMat = new THREE.PointsMaterial({
+      map: this.dustSpriteTex,
+      color: new THREE.Color(target.data.swatchColor).lerp(new THREE.Color(0xff9a52), 0.45),
+      size: baseRadius * 0.88,
+      sizeAttenuation: true,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const dustPoints = new THREE.Points(dustGeo, dustMat);
+    dustPoints.frustumCulled = false;
+    target.rootGroup.add(dustPoints);
+
+    const vaporMat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(target.data.atmosphereColor ?? '#fb923c'),
+      transparent: true,
+      opacity: 0.34,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const vaporShell = new THREE.Mesh(this.flashSphereGeo, vaporMat);
+    vaporShell.scale.setScalar(baseRadius * 1.08);
+    target.rootGroup.add(vaporShell);
+
     this.debrisByPlanet.set(target.data.id, {
       planetId: target.data.id,
       parent: target.rootGroup,
       instanced,
       material: mat,
+      dustPoints,
+      dustMat,
+      dustPos,
+      dustVel,
+      vaporShell,
+      vaporMat,
       count,
       pos,
       vel,
@@ -802,9 +1004,12 @@ export class OrbitalWeaponSystem {
   public clearPlanetDebris(planetId: string): void {
     const field = this.debrisByPlanet.get(planetId);
     if (field) {
-      field.parent.remove(field.instanced);
+      field.parent.remove(field.instanced, field.dustPoints, field.vaporShell);
       field.material.dispose();
       field.instanced.dispose();
+      field.dustPoints.geometry.dispose();
+      field.dustMat.dispose();
+      field.vaporMat.dispose();
       this.debrisByPlanet.delete(planetId);
     }
     const crack = this.crackHalos.get(planetId);
@@ -955,7 +1160,14 @@ export class OrbitalWeaponSystem {
             }
           }
         } else if (hitPlanet) {
-          this.spawnShockwaveAt(pr.pos, hitPlanet.data.radiusVisual * 0.48, pr.accentHex, 0.82);
+          this.spawnShockwaveAt(
+            pr.pos,
+            hitPlanet.data.radiusVisual * 0.48,
+            pr.accentHex,
+            0.82,
+            hitPlanet.rootGroup.position,
+            hitPlanet.data.radiusVisual
+          );
           onHitPlanet(
             hitPlanet,
             pr.weaponId,
@@ -1085,9 +1297,14 @@ export class OrbitalWeaponSystem {
       sw.elapsed += dt;
       const t = Math.min(1, sw.elapsed / sw.duration);
       const easeOut = 1 - Math.pow(1 - t, 3);
-      sw.mesh.position.copy(sw.pos);
-      sw.mesh.scale.setScalar(sw.startRadius + (sw.maxRadius - sw.startRadius) * easeOut);
-      sw.mat.opacity = (1 - t) * 0.9;
+      if (sw.isSphericalSurface) {
+        sw.mat.uniforms.uProgress.value = easeOut;
+        sw.mat.uniforms.uOpacity.value = Math.max(0, (1 - t) * 0.94);
+      } else {
+        sw.mesh.position.copy(sw.pos);
+        sw.mesh.scale.setScalar(sw.startRadius + (sw.maxRadius - sw.startRadius) * easeOut);
+        sw.mat.uniforms.uOpacity.value = Math.max(0, (1 - t) * 0.88);
+      }
 
       sw.flashMesh.position.copy(sw.pos);
       const flashT = Math.min(1, sw.elapsed / (sw.duration * 0.34));
@@ -1102,10 +1319,35 @@ export class OrbitalWeaponSystem {
       }
     }
 
-    // 5. Update shattered debris fields (orbit + swirl + get sucked into active Black Holes!)
+    // 5. Update shattered debris fields (orbit + swirl + cooling incandescent glow + vapor halo)
     for (const field of this.debrisByPlanet.values()) {
       field.age += dt;
-      field.material.emissiveIntensity = Math.max(0.18, 1.55 * Math.exp(-field.age * 0.42));
+      // Blackbody cooling of incandescent debris undersides over ~6-8 seconds
+      const heat = Math.exp(-field.age * 0.45);
+      field.material.emissiveIntensity = Math.max(0.05, 1.85 * heat);
+      field.material.emissive.setRGB(
+        1.0 * Math.max(0.25, heat),
+        0.38 * heat * heat,
+        0.08 * heat * heat * heat
+      );
+
+      // Expanding vapor shell & drifting dust cloud halo
+      const dustDrag = Math.exp(-0.55 * dt);
+      const dPos = field.dustPoints.geometry.attributes.position as THREE.BufferAttribute;
+      for (let i = 0; i < field.dustVel.length; i += 3) {
+        field.dustVel[i] *= dustDrag;
+        field.dustVel[i + 1] *= dustDrag;
+        field.dustVel[i + 2] *= dustDrag;
+        field.dustPos[i] += field.dustVel[i] * dt;
+        field.dustPos[i + 1] += field.dustVel[i + 1] * dt;
+        field.dustPos[i + 2] += field.dustVel[i + 2] * dt;
+      }
+      dPos.needsUpdate = true;
+      field.dustMat.opacity = Math.max(0, 0.72 * Math.exp(-field.age * 0.28));
+      const vaporGrow = 1.08 + field.age * 0.68;
+      field.vaporShell.scale.setScalar(field.baseRadius * vaporGrow);
+      field.vaporMat.opacity = Math.max(0, 0.34 * Math.exp(-field.age * 0.72));
+      field.vaporShell.visible = field.vaporMat.opacity > 0.006;
 
       const drag = Math.exp(-0.92 * dt);
       const swirlOmega = 0.24 * dt;
@@ -1208,10 +1450,11 @@ export class OrbitalWeaponSystem {
     this.vortexCoreGeo.dispose();
     this.vortexRingGeo.dispose();
     this.vortexOuterGeo.dispose();
-    this.shockRingGeo.dispose();
+    this.shockSphereGeo.dispose();
     this.flashSphereGeo.dispose();
     this.shardGeo.dispose();
-    this.crackShellGeo.dispose();
+    this.dustSpriteTex.dispose();
+    this.fallbackCoreGlowGeo.dispose();
     this.missileGeo.dispose();
   }
 }

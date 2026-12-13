@@ -4,8 +4,13 @@ import {
   applySurfaceCrater,
   applySurfaceFreeze,
   applyThroughBore,
+  createDamageMaskBuffer,
   createPlanetCrustBuffer,
+  paintDamageCrater,
+  paintDamageFreeze,
+  resetDamageMask,
   resetPlanetCrust,
+  stepDamageThermalCooling,
 } from './planetDamage';
 
 function buildUnitSphereVertices(radius: number, latSteps = 18, lonSteps = 28): Float32Array {
@@ -199,5 +204,44 @@ describe('Solar Smash planetary crust deformation engine', () => {
       positions[peakIdx * 3 + 2]
     );
     assert.ok(Math.abs(rPeakRestored - peakRestR) < 1e-4);
+  });
+
+  it('paints high-res dynamic damage masks, cools incandescent heat over ~8s, freezes, and resets', () => {
+    const mask = createDamageMaskBuffer(64, 32);
+    const painted = paintDamageCrater(mask, 1, 0, 0, 0.35, 0.95, 1.0);
+    assert.equal(painted, true);
+    assert.equal(mask.hasActiveHeat, true);
+
+    let maxHeat = 0;
+    let maxScorch = 0;
+    for (let i = 0; i < mask.width * mask.height; i++) {
+      if (mask.thermalHeat[i] > maxHeat) maxHeat = mask.thermalHeat[i];
+      if (mask.scorch[i] > maxScorch) maxScorch = mask.scorch[i];
+    }
+    assert.ok(maxHeat > 0.85, 'fresh crater should flash blazing thermal heat');
+    assert.ok(maxScorch > 0.85, 'fresh crater should stamp obsidian scorch');
+
+    // Step 2s -> should still glow orange/red, then by 10s cool completely while preserving scorch
+    for (let s = 0; s < 20; s++) stepDamageThermalCooling(mask, 0.1);
+    assert.equal(mask.hasActiveHeat, true);
+    for (let s = 0; s < 100; s++) stepDamageThermalCooling(mask, 0.1);
+    assert.equal(mask.hasActiveHeat, false, 'heat should finish cooling to obsidian within ~10s');
+
+    let remainingScorch = 0;
+    for (let i = 0; i < mask.width * mask.height; i++) {
+      if (mask.scorch[i] > remainingScorch) remainingScorch = mask.scorch[i];
+    }
+    assert.ok(remainingScorch > 0.8, 'charred obsidian scorch should remain after cooling');
+
+    paintDamageFreeze(mask, 1, 0, 0, 0.45, 0.95);
+    let maxFrost = 0;
+    for (let i = 0; i < mask.width * mask.height; i++) {
+      if (mask.frost[i] > maxFrost) maxFrost = mask.frost[i];
+    }
+    assert.ok(maxFrost > 0.75);
+
+    resetDamageMask(mask);
+    assert.equal(mask.hasActiveHeat, false);
+    assert.equal(mask.rgba[0], 0);
   });
 });

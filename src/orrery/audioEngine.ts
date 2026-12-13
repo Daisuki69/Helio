@@ -31,11 +31,22 @@ class HeliosphereAudioEngine {
   private musicBus: GainNode | null = null;
   private sfxBus: GainNode | null = null;
 
-  // Lush spatial effects buses (no static noise generators!)
+  // Lush spatial effects buses (zero harsh static!)
   private reverbSend: GainNode | null = null;
   private delayNode: DelayNode | null = null;
   private delaySend: GainNode | null = null;
   private drumNoiseBuf: AudioBuffer | null = null;
+
+  // Biome-reactive environmental ambience bed
+  private ambienceBus: GainNode | null = null;
+  private ambienceFilter: BiquadFilterNode | null = null;
+  private ambienceNoiseGain: GainNode | null = null;
+  private ambienceSubOsc: OscillatorNode | null = null;
+  private ambienceSubGain: GainNode | null = null;
+  private ambienceLfo: OscillatorNode | null = null;
+  private ambienceLfoGain: GainNode | null = null;
+  private surfaceStyle: string | null = null;
+  private ambienceProfile = 'deep-space';
 
   // Precision lookahead sequencer ("A Tale of Two Clocks")
   private schedulerTimer: number | null = null;
@@ -98,6 +109,7 @@ class HeliosphereAudioEngine {
       document.body.dataset.musicTrack = track.id;
       document.body.dataset.musicBpm = String(track.bpm);
       document.body.dataset.musicStep = String(this.currentStep);
+      document.body.dataset.ambienceProfile = this.ambienceProfile;
     }
     const snap = this.getSnapshot();
     for (const listener of this.listeners) {
@@ -253,15 +265,18 @@ class HeliosphereAudioEngine {
 
   public setMusicScene(mode: MusicMode, surfaceStyle?: string | null): void {
     const nextMood = getSurfaceAudioMood(surfaceStyle);
-    const changed = this.mode !== mode || this.mood !== nextMood;
+    const nextStyle = surfaceStyle ?? null;
+    const changed = this.mode !== mode || this.mood !== nextMood || this.surfaceStyle !== nextStyle;
     this.mode = mode;
     this.mood = nextMood;
+    this.surfaceStyle = nextStyle;
     if (changed) {
       // Restart cleanly at bar 0 on scene change so the new theme opens on beat 1!
       this.currentStep = 0;
       if (this.ctx) {
         this.nextNoteTime = Math.max(this.nextNoteTime, this.ctx.currentTime + 0.06);
         this.syncTempoDelay();
+        this.syncAmbienceProfile();
       }
     }
     this.syncDomAndNotify();
@@ -352,6 +367,172 @@ class HeliosphereAudioEngine {
       drumData[i] = Math.random() * 2 - 1;
     }
     this.drumNoiseBuf = drumBuf;
+
+    // --- 4. Biome-Reactive Smooth Atmospheric Wind & Space Resonance Bed ---
+    const ambienceBus = ctx.createGain();
+    ambienceBus.gain.setValueAtTime(0.0001, now);
+    ambienceBus.connect(highShelf);
+    this.ambienceBus = ambienceBus;
+
+    const ambSrc = ctx.createBufferSource();
+    ambSrc.buffer = this.createSeamlessAmbienceBuffer(ctx, 2.8);
+    ambSrc.loop = true;
+
+    const ambFilter = ctx.createBiquadFilter();
+    ambFilter.type = 'lowpass';
+    ambFilter.frequency.setValueAtTime(160, now);
+    ambFilter.Q.setValueAtTime(0.8, now);
+
+    const ambNoiseGain = ctx.createGain();
+    ambNoiseGain.gain.setValueAtTime(0.04, now);
+
+    const ambLfo = ctx.createOscillator();
+    ambLfo.type = 'sine';
+    ambLfo.frequency.setValueAtTime(0.14, now);
+    const ambLfoGain = ctx.createGain();
+    ambLfoGain.gain.setValueAtTime(35, now);
+    ambLfo.connect(ambLfoGain).connect(ambFilter.frequency);
+
+    const ambSubOsc = ctx.createOscillator();
+    ambSubOsc.type = 'sine';
+    ambSubOsc.frequency.setValueAtTime(55, now);
+    const ambSubGain = ctx.createGain();
+    ambSubGain.gain.setValueAtTime(0.022, now);
+
+    ambSrc.connect(ambFilter).connect(ambNoiseGain).connect(ambienceBus);
+    ambSubOsc.connect(ambSubGain).connect(ambienceBus);
+
+    ambSrc.start(now);
+    ambLfo.start(now);
+    ambSubOsc.start(now);
+
+    this.ambienceFilter = ambFilter;
+    this.ambienceNoiseGain = ambNoiseGain;
+    this.ambienceSubOsc = ambSubOsc;
+    this.ambienceSubGain = ambSubGain;
+    this.ambienceLfo = ambLfo;
+    this.ambienceLfoGain = ambLfoGain;
+    this.syncAmbienceProfile();
+  }
+
+  /**
+   * Builds a smooth brown-smoothed atmospheric buffer with seamless boundary crossfade
+   * so environmental wind & pressure ambience loops cleanly with zero clicks or harsh hiss.
+   */
+  private createSeamlessAmbienceBuffer(ctx: AudioContext, durationSec: number): AudioBuffer {
+    const rate = ctx.sampleRate;
+    const length = Math.floor(rate * durationSec);
+    const buf = ctx.createBuffer(1, length, rate);
+    const data = buf.getChannelData(0);
+    let brown = 0;
+    for (let i = 0; i < length; i++) {
+      const white = Math.random() * 2 - 1;
+      brown = brown * 0.96 + white * 0.08;
+      data[i] = Math.max(-0.9, Math.min(0.9, brown * 1.35));
+    }
+    const fadeLen = Math.min(Math.floor(rate * 0.12), Math.floor(length * 0.1));
+    for (let i = 0; i < fadeLen; i++) {
+      const t = i / fadeLen;
+      const tailIdx = length - fadeLen + i;
+      const blended = data[i] * t + data[tailIdx] * (1 - t);
+      data[i] = blended;
+      data[tailIdx] = blended;
+    }
+    return buf;
+  }
+
+  private syncAmbienceProfile(): void {
+    let profile = 'deep-space';
+    let filterType: BiquadFilterType = 'lowpass';
+    let filterFreq = 150;
+    let filterQ = 0.85;
+    let noiseGain = 0.045;
+    let subFreq = 55;
+    let subGain = 0.024;
+    let lfoFreq = 0.12;
+    let lfoDepth = 32;
+
+    if (this.mode === 'surface') {
+      const isAirless =
+        this.surfaceStyle === 'mercury' ||
+        this.surfaceStyle === 'rocky' ||
+        this.surfaceStyle === 'dick';
+      if (isAirless) {
+        profile = 'eva-airless';
+        filterType = 'lowpass';
+        filterFreq = 135;
+        filterQ = 0.9;
+        noiseGain = 0.028;
+        subFreq = 62;
+        subGain = 0.014;
+        lfoFreq = 0.15;
+        lfoDepth = 18;
+      } else if (this.mood === 'temperate') {
+        profile = 'earth-wind';
+        filterType = 'bandpass';
+        filterFreq = 420;
+        filterQ = 0.72;
+        noiseGain = 0.085;
+        subFreq = 58;
+        subGain = 0.004;
+        lfoFreq = 0.18;
+        lfoDepth = 145;
+      } else if (this.mood === 'arid') {
+        profile = 'arid-gusts';
+        filterType = 'bandpass';
+        filterFreq = 670;
+        filterQ = 1.3;
+        noiseGain = 0.095;
+        subFreq = 64;
+        subGain = 0.006;
+        lfoFreq = 0.28;
+        lfoDepth = 230;
+      } else if (this.mood === 'volcanic') {
+        profile = 'volcanic-rumble';
+        filterType = 'lowpass';
+        filterFreq = 210;
+        filterQ = 1.15;
+        noiseGain = 0.095;
+        subFreq = 44;
+        subGain = 0.036;
+        lfoFreq = 0.22;
+        lfoDepth = 55;
+      } else if (this.mood === 'icy') {
+        profile = 'icy-wind';
+        filterType = 'bandpass';
+        filterFreq = 950;
+        filterQ = 1.85;
+        noiseGain = 0.072;
+        subFreq = 68;
+        subGain = 0.004;
+        lfoFreq = 0.24;
+        lfoDepth = 200;
+      } else if (this.mood === 'gas') {
+        profile = 'gas-storm';
+        filterType = 'bandpass';
+        filterFreq = 300;
+        filterQ = 0.95;
+        noiseGain = 0.095;
+        subFreq = 58;
+        subGain = 0.022;
+        lfoFreq = 0.26;
+        lfoDepth = 95;
+      }
+    }
+
+    this.ambienceProfile = profile;
+    if (!this.ctx || !this.ambienceFilter || !this.ambienceNoiseGain || !this.ambienceSubOsc || !this.ambienceSubGain || !this.ambienceLfo || !this.ambienceLfoGain) {
+      return;
+    }
+    const now = this.ctx.currentTime;
+    this.ambienceFilter.type = filterType;
+    this.ambienceFilter.frequency.setTargetAtTime(filterFreq, now, 0.25);
+    this.ambienceFilter.Q.setTargetAtTime(filterQ, now, 0.25);
+    this.ambienceNoiseGain.gain.setTargetAtTime(noiseGain, now, 0.25);
+    this.ambienceSubOsc.frequency.setTargetAtTime(subFreq, now, 0.25);
+    this.ambienceSubGain.gain.setTargetAtTime(subGain, now, 0.25);
+    this.ambienceLfo.frequency.setTargetAtTime(lfoFreq, now, 0.25);
+    this.ambienceLfoGain.gain.setTargetAtTime(lfoDepth, now, 0.25);
   }
 
   /**
@@ -392,6 +573,14 @@ class HeliosphereAudioEngine {
       now,
       Math.max(0.02, timeConstantSec)
     );
+    if (this.ambienceBus) {
+      const ambLevel = this.unlocked && !this.state.muted ? 0.38 + musicGain * 0.62 : 0;
+      this.ambienceBus.gain.setTargetAtTime(
+        ambLevel,
+        now,
+        Math.max(0.03, timeConstantSec)
+      );
+    }
     this.sfxBus.gain.setTargetAtTime(sfxGain, now, 0.03);
   }
 

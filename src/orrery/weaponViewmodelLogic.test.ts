@@ -142,4 +142,51 @@ describe('first-person weapon viewmodel kinematics', () => {
     assert.ok(state.bobAmount > 0.6, 'walk bob should engage during grounded movement');
     assert.ok(Number.isFinite(pose.posX) && Number.isFinite(pose.posY));
   });
+
+  it('uses damped harmonic spring dynamics with physical kickback velocity on heavy fire', () => {
+    const state = createViewmodelKinematicsState();
+    equipViewmodelWeapon(state, 'scatter-shot');
+    for (let i = 0; i < 30; i++) {
+      stepViewmodelKinematics(state, {
+        dt: 0.016,
+        moveSpeed: 0,
+        isGrounded: true,
+        yawDelta: 0,
+        pitchDelta: 0,
+        cursorNdcX: 0,
+        cursorNdcY: 0,
+      });
+    }
+
+    triggerViewmodelFire(state);
+    assert.ok(state.recoilZVel > 0.1, 'firing imparts physical kickback spring velocity');
+    assert.ok(state.recoilPitchVel > 0.2, 'firing imparts upward muzzle climb velocity');
+
+    // Immediately after 1 frame, velocity pushes displacement slightly deeper before spring pulls back
+    const afterOne = state.recoilZ;
+    stepViewmodelKinematics(state, {
+      dt: 0.016,
+      moveSpeed: 0,
+      isGrounded: true,
+      yawDelta: 0,
+      pitchDelta: 0,
+      cursorNdcX: 0,
+      cursorNdcY: 0,
+    });
+    assert.ok(state.recoilZ > afterOne * 0.9, 'spring momentum carries kick smoothly');
+
+    for (let i = 0; i < 45; i++) {
+      stepViewmodelKinematics(state, {
+        dt: 0.016,
+        moveSpeed: 0,
+        isGrounded: true,
+        yawDelta: 0,
+        pitchDelta: 0,
+        cursorNdcX: 0,
+        cursorNdcY: 0,
+      });
+    }
+    assert.ok(Math.abs(state.recoilZ) < 0.002 && Math.abs(state.recoilZVel) < 0.02);
+    assert.ok(Math.abs(state.recoilPitch) < 0.003);
+  });
 });

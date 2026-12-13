@@ -42,6 +42,9 @@ export interface ViewmodelKinematicsState {
   recoilZ: number;
   recoilPitch: number;
   recoilRoll: number;
+  recoilZVel: number;
+  recoilPitchVel: number;
+  recoilRollVel: number;
   muzzleFlash: number; // 0..1
   spinAngle: number;
   spinSpeed: number;
@@ -253,6 +256,9 @@ export function createViewmodelKinematicsState(): ViewmodelKinematicsState {
     recoilZ: 0,
     recoilPitch: 0,
     recoilRoll: 0,
+    recoilZVel: 0,
+    recoilPitchVel: 0,
+    recoilRollVel: 0,
     muzzleFlash: 0,
     spinAngle: 0,
     spinSpeed: 0,
@@ -276,6 +282,9 @@ export function equipViewmodelWeapon(
   state.recoilZ = 0;
   state.recoilPitch = 0;
   state.recoilRoll = 0;
+  state.recoilZVel = 0;
+  state.recoilPitchVel = 0;
+  state.recoilRollVel = 0;
   state.muzzleFlash = 0;
   state.spinSpeed = nextId ? PROFILES[nextId].idleSpin : 0;
 }
@@ -283,11 +292,37 @@ export function equipViewmodelWeapon(
 export function triggerViewmodelFire(state: ViewmodelKinematicsState): void {
   if (!state.equippedId) return;
   const p = PROFILES[state.equippedId];
-  state.recoilZ = Math.max(-0.14, Math.min(0.19, state.recoilZ + p.kickZ));
-  state.recoilPitch = Math.min(0.32, state.recoilPitch + p.kickPitch);
-  state.recoilRoll = Math.max(-0.18, Math.min(0.18, state.recoilRoll + p.kickRoll));
+  state.recoilZ = Math.max(-0.14, Math.min(0.19, state.recoilZ + p.kickZ * 0.72));
+  state.recoilPitch = Math.min(0.32, state.recoilPitch + p.kickPitch * 0.72);
+  state.recoilRoll = Math.max(-0.18, Math.min(0.18, state.recoilRoll + p.kickRoll * 0.72));
+  // Physical spring velocity kick so heavy weapons punch back before recovering with slight overshoot damping
+  state.recoilZVel = Math.max(-2.4, Math.min(2.8, state.recoilZVel + p.kickZ * 4.8));
+  state.recoilPitchVel = Math.min(4.2, state.recoilPitchVel + p.kickPitch * 4.8);
+  state.recoilRollVel = Math.max(-2.6, Math.min(2.6, state.recoilRollVel + p.kickRoll * 4.4));
   state.muzzleFlash = 1.0;
   state.spinSpeed = Math.min(34, state.spinSpeed + p.spinBoost);
+}
+
+function stepDampedSpring(
+  value: number,
+  vel: number,
+  stiffness: number,
+  damping: number,
+  dt: number
+): [number, number] {
+  // Semi-implicit Euler sub-stepped twice for unconditional stability up to dt = 0.06s
+  const subDt = dt * 0.5;
+  let x = value;
+  let v = vel;
+  for (let s = 0; s < 2; s++) {
+    const accel = -stiffness * x - damping * v;
+    v += accel * subDt;
+    x += v * subDt;
+  }
+  if (Math.abs(x) < 1e-5 && Math.abs(v) < 1e-4) {
+    return [0, 0];
+  }
+  return [x, v];
 }
 
 export function stepViewmodelKinematics(
@@ -319,11 +354,28 @@ export function stepViewmodelKinematics(
   state.equipProgress += (1 - state.equipProgress) * equipAlpha;
   if (state.equipProgress > 0.999) state.equipProgress = 1;
 
-  // Exponential spring-like recoil recovery
-  const recoilDecay = Math.exp(-12.5 * dt);
-  state.recoilZ *= recoilDecay;
-  state.recoilPitch *= recoilDecay;
-  state.recoilRoll *= recoilDecay;
+  // Damped physical harmonic spring recoil recovery (k=220, c=27 -> natural crisp settle with micro-cushion)
+  const [nextZ, nextZVel] = stepDampedSpring(state.recoilZ, state.recoilZVel, 220, 27, dt);
+  const [nextPitch, nextPitchVel] = stepDampedSpring(
+    state.recoilPitch,
+    state.recoilPitchVel,
+    210,
+    26,
+    dt
+  );
+  const [nextRoll, nextRollVel] = stepDampedSpring(
+    state.recoilRoll,
+    state.recoilRollVel,
+    190,
+    24,
+    dt
+  );
+  state.recoilZ = Math.max(-0.16, Math.min(0.22, nextZ));
+  state.recoilZVel = nextZVel;
+  state.recoilPitch = Math.max(-0.04, Math.min(0.36, nextPitch));
+  state.recoilPitchVel = nextPitchVel;
+  state.recoilRoll = Math.max(-0.22, Math.min(0.22, nextRoll));
+  state.recoilRollVel = nextRollVel;
 
   // Muzzle flash decay
   const flashDecay = dt / Math.max(0.04, profile.flashDuration);

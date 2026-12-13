@@ -1,5 +1,9 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import type { PlanetData, StarSystemData } from '../data/systems';
 import { buildBackgroundStarfield, buildStarSystem, type BuiltPlanet, type BuiltSystem } from './builders';
 import { resolveOrbitalMovement, type OrbitalSphereCollider } from './collisions';
@@ -16,7 +20,11 @@ import {
   applySurfaceCrater,
   applySurfaceFreeze,
   applyThroughBore,
+  paintDamageCrater,
+  paintDamageFreeze,
+  resetDamageMask,
   resetPlanetCrust,
+  stepDamageThermalCooling,
 } from './planetDamage';
 import { playWeaponSfx } from './sfx';
 import { detectSoftwareWebGL, scheduleAfterDraw, wrapAngleDelta } from './shared';
@@ -130,6 +138,8 @@ export class OrreryEngine {
   private isSoftwareGl: boolean;
 
   private renderer!: THREE.WebGLRenderer;
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
   private starLight!: THREE.PointLight;
@@ -137,6 +147,8 @@ export class OrreryEngine {
   private raycaster = new THREE.Raycaster();
 
   private starfieldCleanup: (() => void) | null = null;
+  private setStarGlare: ((glare: number) => void) | null = null;
+  private lastDamageUploadMs = 0;
   private envTexture: THREE.Texture | null = null;
 
   private currentSystemData: StarSystemData;
@@ -252,24 +264,23 @@ export class OrreryEngine {
 
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.12;
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5)
-    );
+    this.renderer.toneMappingExposure = 1.06;
+    const pixelRatio = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5);
+    this.renderer.setPixelRatio(pixelRatio);
     this.renderer.setSize(width, height);
     this.renderer.shadowMap.enabled = false;
     this.renderer.domElement.style.touchAction = 'none';
     this.container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x05070c);
-    this.scene.fog = new THREE.FogExp2(0x05070c, 0.000024);
+    this.scene.background = new THREE.Color(0x020408);
+    this.scene.fog = new THREE.FogExp2(0x020408, 0.000016);
 
-    // Mandatory studio environment reflection via RoomEnvironment + PMREMGenerator
+    // Subtle specular environment reflection via RoomEnvironment + PMREMGenerator
     const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.envTexture = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
     this.scene.environment = this.envTexture;
-    this.scene.environmentIntensity = 0.42;
+    this.scene.environmentIntensity = 0.36;
     pmremGenerator.dispose();
 
     // Adaptive depth tiers allow standard Early-Z hardware depth buffer with crisp close-up precision
@@ -277,23 +288,43 @@ export class OrreryEngine {
     this.camera.position.set(...this.currentSystemData.overviewCameraPos);
     this.orientCameraToward(0, 0, 0, true);
 
-    // Lighting Rig: Central Star PointLight + Warm Directional Key + Cool Hemisphere Fill
-    this.starLight = new THREE.PointLight(0xfff1d6, 3.8, 0, 0);
+    // Space Lighting Rig: High-contrast central Star PointLight + near-zero ambient floor for crisp dark sides
+    this.starLight = new THREE.PointLight(0xfff1d6, 4.8, 0, 0);
     this.starLight.position.set(0, 0, 0);
     this.scene.add(this.starLight);
 
-    this.keyDirLight = new THREE.DirectionalLight(0xffe9c7, 0.72);
+    this.keyDirLight = new THREE.DirectionalLight(0xffe9c7, 0.03);
     this.keyDirLight.position.set(1240, 1900, 1440);
     this.keyDirLight.castShadow = false;
     this.scene.add(this.keyDirLight);
 
-    const hemiFill = new THREE.HemisphereLight(0x5276b8, 0x0e1422, 0.56);
+    const hemiFill = new THREE.HemisphereLight(0x5276b8, 0x05070c, 0.04);
     this.scene.add(hemiFill);
 
-    // Deep-space spectral starfield
-    const sf = buildBackgroundStarfield();
-    this.scene.add(sf.points);
+    // Deep-space spectral starfield + Milky Way galactic band
+    const sf = buildBackgroundStarfield(this.isSoftwareGl);
+    this.scene.add(sf.group);
+    this.setStarGlare = sf.setBrightGlare;
     this.starfieldCleanup = sf.dispose;
+
+    // Subtle selective HDR bloom (hardware WebGL only; cleanly skipped on software WebGL)
+    if (!this.isSoftwareGl) {
+      const rt = new THREE.WebGLRenderTarget(
+        Math.max(1, Math.floor(width * pixelRatio)),
+        Math.max(1, Math.floor(height * pixelRatio)),
+        { type: THREE.HalfFloatType, samples: 0 }
+      );
+      this.composer = new EffectComposer(this.renderer, rt);
+      this.composer.addPass(new RenderPass(this.scene, this.camera));
+      this.bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(width, height),
+        0.34,
+        0.38,
+        0.88
+      );
+      this.composer.addPass(this.bloomPass);
+      this.composer.addPass(new OutputPass());
+    }
 
     // Dedicated raycast layer
     this.raycaster.layers.set(1);
@@ -666,6 +697,14 @@ export class OrreryEngine {
           colArr,
           frostPosArr
         );
+        paintDamageFreeze(
+          crust.damageMask,
+          _localEntryDir.x,
+          _localEntryDir.y,
+          _localEntryDir.z,
+          0.36,
+          0.78
+        );
         didDeform = res.affectedCount > 0;
         if (didDeform) {
           crust.frostShellMesh.visible = true;
@@ -699,6 +738,24 @@ export class OrreryEngine {
           colArr,
           frostPosArr
         );
+        paintDamageCrater(
+          crust.damageMask,
+          _localEntryDir.x,
+          _localEntryDir.y,
+          _localEntryDir.z,
+          0.25,
+          0.95,
+          1.0
+        );
+        paintDamageCrater(
+          crust.damageMask,
+          _localExitDir.x,
+          _localExitDir.y,
+          _localExitDir.z,
+          0.32,
+          1.0,
+          1.0
+        );
         didDeform = res.affectedCount > 0;
         coreExposed = res.coreExposed;
         maxDepth = res.maxDepth;
@@ -722,7 +779,9 @@ export class OrreryEngine {
           _worldExitPos,
           target.data.radiusVisual * 0.44,
           '#FF7A2F',
-          0.92
+          0.92,
+          target.rootGroup.position,
+          target.data.radiusVisual
         );
         this.weaponFx.spawnImpactEjecta(
           _worldExitPos,
@@ -791,6 +850,15 @@ export class OrreryEngine {
           colArr,
           frostPosArr
         );
+        paintDamageCrater(
+          crust.damageMask,
+          _localEntryDir.x,
+          _localEntryDir.y,
+          _localEntryDir.z,
+          angRadius,
+          scorch,
+          weaponId === 'black-hole' ? 0.45 : 1.0
+        );
         didDeform = res.affectedCount > 0;
         coreExposed = res.coreExposed;
         maxDepth = res.maxDepth;
@@ -806,6 +874,11 @@ export class OrreryEngine {
             ejectaSpeed
           );
         }
+      }
+
+      if (crust.damageMask.dirty) {
+        crust.damageTexture.needsUpdate = true;
+        crust.damageMask.dirty = false;
       }
 
       if (didDeform) {
@@ -872,14 +945,21 @@ export class OrreryEngine {
       this.updateOrbitalColliders();
     } else if (result.newlyDamaged) {
       if (damage >= 10) {
-        this.weaponFx.spawnShockwaveAt(impactPos, target.data.radiusVisual * 0.38, accentHex, 0.72);
+        this.weaponFx.spawnShockwaveAt(
+          impactPos,
+          target.data.radiusVisual * 0.38,
+          accentHex,
+          0.72,
+          target.rootGroup.position,
+          target.data.radiusVisual
+        );
         playWeaponSfx('planet-hit');
       }
-      // Show subtle seismic wireframe crack halo only when planet is critically fractured (>65% structural loss) or non-spherical
-      if (!crust || result.state.crackLevel > 0.65) {
+      // Drive Voronoi tectonic lava fissure shader seamlessly as structural fracture grows
+      if (result.state.crackLevel > 0.14) {
         this.weaponFx.setPlanetCrackGlow(
           target,
-          crust ? (result.state.crackLevel - 0.65) / 0.35 : result.state.crackLevel
+          (result.state.crackLevel - 0.14) / 0.86
         );
       }
       this.cameraTrauma = Math.min(1, this.cameraTrauma + Math.min(0.28, damage * 0.0022));
@@ -996,6 +1076,12 @@ export class OrreryEngine {
       colAttr.array as Float32Array,
       frostPosAttr.array as Float32Array
     );
+    resetDamageMask(crust.damageMask);
+    crust.damageTexture.needsUpdate = true;
+    crust.damageMask.dirty = false;
+    if (planet.surfaceUniforms) {
+      planet.surfaceUniforms.uCrackLevel.value = 0;
+    }
     posAttr.needsUpdate = true;
     colAttr.needsUpdate = true;
     frostPosAttr.needsUpdate = true;
@@ -1162,6 +1248,12 @@ export class OrreryEngine {
     }
 
     const physDt = Math.min(deltaSec, 0.06);
+    const nowMs = performance.now();
+    const canUploadThermal = nowMs - this.lastDamageUploadMs >= 40;
+    let uploadedAnyThermal = false;
+    let nearestDaylitGlare = 0;
+    let maxCloseApproach = 0;
+
     for (const built of this.builtSystem.planets) {
       evaluateKeplerOrbit(built.data, this.simDays, _scratchPos);
       // Integrate physical weapon recoil & Black Hole gravitational displacement with gentle orbital spring recovery
@@ -1197,10 +1289,52 @@ export class OrreryEngine {
         0,
         1
       );
+      const closeDistFade = THREE.MathUtils.clamp(
+        (built.data.radiusVisual * 16.0 - camDistToPlanet) /
+          Math.max(0.01, built.data.radiusVisual * 13.0),
+        0,
+        1
+      );
+      if (closeDistFade > maxCloseApproach) maxCloseApproach = closeDistFade;
+
+      if (camDistToPlanet < built.data.radiusVisual * 8.5) {
+        _worldNormal.subVectors(this.camera.position, built.rootGroup.position).normalize();
+        _radialDir.copy(built.rootGroup.position).normalize(); // direction from star to planet
+        // Camera sees bright dayside when vector planet->cam opposes star->planet
+        const sunFacing = THREE.MathUtils.clamp(-_worldNormal.dot(_radialDir) * 0.5 + 0.5, 0, 1);
+        const proxGlare = THREE.MathUtils.clamp(
+          (built.data.radiusVisual * 8.5 - camDistToPlanet) /
+            Math.max(0.01, built.data.radiusVisual * 6.5),
+          0,
+          1
+        );
+        nearestDaylitGlare = Math.max(nearestDaylitGlare, proxGlare * sunFacing * 0.85);
+      }
+
       if (built.surfaceUniforms) {
         built.surfaceUniforms.uTime.value = this.shaderElapsed;
         built.surfaceUniforms.uPlanetCenter.value.copy(built.rootGroup.position);
+        if (built.cloudMesh) {
+          built.surfaceUniforms.uCloudRotDelta.value =
+            built.cloudMesh.rotation.y - built.surfaceMesh.rotation.y;
+        }
+        if (built.data.rings) {
+          _worldNormal.set(0, 1, 0).applyQuaternion(built.tiltGroup.quaternion).normalize();
+          built.surfaceUniforms.uRingNormal.value.copy(_worldNormal);
+        }
       }
+      if (built.ringHandle) {
+        built.ringHandle.uniforms.uPlanetCenter.value.copy(built.rootGroup.position);
+      }
+      if (built.crustDamage) {
+        stepDamageThermalCooling(built.crustDamage.damageMask, physDt);
+        if (built.crustDamage.damageMask.dirty && canUploadThermal) {
+          built.crustDamage.damageTexture.needsUpdate = true;
+          built.crustDamage.damageMask.dirty = false;
+          uploadedAnyThermal = true;
+        }
+      }
+
       if (built.cloudUniforms) {
         for (const cu of built.cloudUniforms) {
           cu.uTime.value = this.shaderElapsed;
@@ -1279,6 +1413,27 @@ export class OrreryEngine {
       }
       const targetOpacity = hideDuringDive ? 0.0 : isFocused ? 0.58 : isHovered ? 0.36 : 0.0;
       ringMat.opacity += (targetOpacity - ringMat.opacity) * Math.min(1, deltaSec * 12);
+    }
+
+    if (uploadedAnyThermal) {
+      this.lastDamageUploadMs = nowMs;
+    }
+
+    this.setStarGlare?.(nearestDaylitGlare);
+
+    // Smoothly fade brass solar gimbal & ecliptic grid out when zooming closely toward any planet
+    const instrumentFade = 1.0 - maxCloseApproach * 0.92;
+    for (const item of this.builtSystem.star.gimbalMaterials) {
+      if ('opacity' in item.mat) {
+        (item.mat as { opacity: number; transparent: boolean }).transparent = true;
+        (item.mat as { opacity: number }).opacity = item.baseOpacity * instrumentFade;
+      }
+    }
+    for (const item of this.builtSystem.eclipticMaterials) {
+      if ('opacity' in item.mat) {
+        (item.mat as { opacity: number; transparent: boolean }).transparent = true;
+        (item.mat as { opacity: number }).opacity = item.baseOpacity * instrumentFade;
+      }
     }
 
     // Co-orbit smoothly with focused planet so it stays framed while spinning
@@ -1822,7 +1977,11 @@ export class OrreryEngine {
     this.checkPlanetProximity();
     if (this.pausedForSurface) return;
 
-    this.renderer.render(this.scene, this.camera);
+    if (this.composer) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
     this.projectLabels();
     this.pushTelemetrySnapshot(false);
 
@@ -1856,12 +2015,18 @@ export class OrreryEngine {
     if (!this.renderer || !this.camera) return;
     const width = this.container.clientWidth || window.innerWidth;
     const height = this.container.clientHeight || window.innerHeight;
+    const pixelRatio = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5)
-    );
+    this.renderer.setPixelRatio(pixelRatio);
+    if (this.composer) {
+      this.composer.setPixelRatio(pixelRatio);
+      this.composer.setSize(width, height);
+    }
+    if (this.bloomPass) {
+      this.bloomPass.resolution.set(width, height);
+    }
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
@@ -2172,6 +2337,7 @@ export class OrreryEngine {
         item.dispose();
       }
     }
+    this.composer?.dispose();
     this.starfieldCleanup?.();
     this.envTexture?.dispose();
     if (this.renderer) {

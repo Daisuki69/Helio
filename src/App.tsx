@@ -385,21 +385,37 @@ export default function App() {
         </Suspense>
       )}
 
-      {/* Luminous Volumetric Cloud Mist Veil during Final Cumulus Break */}
+      {/* Luminous Volumetric Cloud Mist Veil + Rushing Reentry Streaks during Atmospheric Descent */}
       {activeVeilOpacity > 0.005 && (
         <div
           aria-hidden="true"
-          className="fixed inset-0 z-50 pointer-events-none transition-opacity duration-300 ease-out"
+          className="fixed inset-0 z-50 pointer-events-none overflow-hidden transition-opacity duration-300 ease-out"
           style={{
             opacity: activeVeilOpacity,
-            backgroundImage: [
-              'radial-gradient(ellipse 68% 54% at 24% 38%, rgba(255,255,255,0.96) 0%, rgba(248,250,252,0.72) 52%, transparent 82%)',
-              'radial-gradient(ellipse 74% 58% at 74% 46%, rgba(255,255,255,0.95) 0%, rgba(241,245,249,0.76) 48%, transparent 80%)',
-              'radial-gradient(ellipse 88% 66% at 50% 72%, rgba(255,255,255,0.98) 0%, rgba(248,250,252,0.88) 54%, transparent 86%)',
-              `linear-gradient(180deg, ${veilTint}55 0%, rgba(248,250,252,0.90) 68%, rgba(255,255,255,0.96) 100%)`,
-            ].join(', '),
           }}
-        />
+        >
+          <div
+            className="absolute inset-[-8%] animate-reentry-turbulence"
+            style={{
+              backgroundImage: [
+                'radial-gradient(ellipse 68% 54% at 24% 38%, rgba(255,255,255,0.96) 0%, rgba(248,250,252,0.72) 52%, transparent 82%)',
+                'radial-gradient(ellipse 74% 58% at 74% 46%, rgba(255,255,255,0.95) 0%, rgba(241,245,249,0.76) 48%, transparent 80%)',
+                'radial-gradient(ellipse 88% 66% at 50% 72%, rgba(255,255,255,0.98) 0%, rgba(248,250,252,0.88) 54%, transparent 86%)',
+                `linear-gradient(180deg, ${veilTint}55 0%, rgba(248,250,252,0.90) 68%, rgba(255,255,255,0.96) 100%)`,
+              ].join(', '),
+            }}
+          />
+          <div
+            className="absolute inset-[-12%] animate-reentry-rush"
+            style={{
+              backgroundImage: [
+                `radial-gradient(circle at 50% 50%, transparent 18%, ${veilTint}44 68%, rgba(255,255,255,0.68) 100%)`,
+                'repeating-linear-gradient(108deg, rgba(255,255,255,0.0) 0px, rgba(255,255,255,0.0) 34px, rgba(255,255,255,0.22) 48px, rgba(255,255,255,0.0) 64px)',
+                'repeating-linear-gradient(72deg, rgba(255,255,255,0.0) 0px, rgba(255,255,255,0.0) 42px, rgba(255,255,255,0.18) 56px, rgba(255,255,255,0.0) 76px)',
+              ].join(', '),
+            }}
+          />
+        </div>
       )}
     </main>
   );

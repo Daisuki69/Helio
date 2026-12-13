@@ -82,6 +82,38 @@ function playFilteredNoise(
   src.start(now, Math.random() * 0.2, duration + 0.02);
 }
 
+function playSubPunch(
+  ctx: AudioContext,
+  dest: AudioNode,
+  now: number,
+  startFreq: number,
+  endFreq: number,
+  duration: number,
+  peakGain: number
+): void {
+  const sub = ctx.createOscillator();
+  const g = ctx.createGain();
+  sub.type = 'sine';
+  sub.frequency.setValueAtTime(startFreq, now);
+  sub.frequency.exponentialRampToValueAtTime(Math.max(18, endFreq), now + duration);
+  g.gain.setValueAtTime(0.001, now);
+  g.gain.linearRampToValueAtTime(peakGain, now + 0.008);
+  g.gain.exponentialRampToValueAtTime(0.0005, now + duration);
+  sub.connect(g).connect(dest);
+  sub.start(now);
+  sub.stop(now + duration + 0.02);
+}
+
+function createStereoBranch(ctx: AudioContext, dest: AudioNode, pan: number): AudioNode {
+  if (typeof ctx.createStereoPanner === 'function') {
+    const panner = ctx.createStereoPanner();
+    panner.pan.setValueAtTime(Math.max(-1, Math.min(1, pan)), ctx.currentTime);
+    panner.connect(dest);
+    return panner;
+  }
+  return dest;
+}
+
 export function playWeaponSfx(kind: WeaponSfxKind): void {
   if (audioEngine.isMuted()) return;
   const out = audioEngine.getSfxOutput();
@@ -128,6 +160,8 @@ export function playWeaponSfx(kind: WeaponSfxKind): void {
     osc.stop(now + 0.14);
     playFilteredNoise(ctx, master, now, 0.06, 'highpass', 2600, 1100, 0.12);
   } else if (kind === 'scatter-shot') {
+    const left = createStereoBranch(ctx, master, -0.28);
+    const right = createStereoBranch(ctx, master, 0.28);
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = 'sawtooth';
@@ -138,7 +172,9 @@ export function playWeaponSfx(kind: WeaponSfxKind): void {
     osc.connect(g).connect(master);
     osc.start(now);
     osc.stop(now + 0.25);
-    playFilteredNoise(ctx, master, now, 0.22, 'bandpass', 1650, 290, 0.56, 0.9);
+    playSubPunch(ctx, master, now, 130, 36, 0.22, 0.65);
+    playFilteredNoise(ctx, left, now, 0.22, 'bandpass', 1650, 290, 0.48, 0.9);
+    playFilteredNoise(ctx, right, now + 0.012, 0.2, 'bandpass', 2100, 360, 0.44, 1.1);
   } else if (kind === 'homing-swarm') {
     for (let k = 0; k < 4; k++) {
       const t = now + k * 0.045;
@@ -192,15 +228,26 @@ export function playWeaponSfx(kind: WeaponSfxKind): void {
     });
   } else if (kind === 'railgun') {
     const osc = ctx.createOscillator();
+    const transient = ctx.createOscillator();
     const g = ctx.createGain();
+    const tg = ctx.createGain();
     osc.type = 'sawtooth';
     osc.frequency.setValueAtTime(1240, now);
     osc.frequency.exponentialRampToValueAtTime(82, now + 0.24);
     g.gain.setValueAtTime(0.5, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+    transient.type = 'square';
+    transient.frequency.setValueAtTime(2900, now);
+    transient.frequency.exponentialRampToValueAtTime(420, now + 0.045);
+    tg.gain.setValueAtTime(0.28, now);
+    tg.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
     osc.connect(g).connect(master);
+    transient.connect(tg).connect(master);
     osc.start(now);
+    transient.start(now);
     osc.stop(now + 0.27);
+    transient.stop(now + 0.06);
+    playSubPunch(ctx, master, now, 165, 34, 0.28, 0.58);
     playFilteredNoise(ctx, master, now, 0.18, 'bandpass', 3200, 480, 0.34, 1.5);
   } else if (kind === 'meteor-barrage' || kind === 'meteor-strike') {
     const osc = ctx.createOscillator();
@@ -213,8 +260,11 @@ export function playWeaponSfx(kind: WeaponSfxKind): void {
     osc.connect(g).connect(master);
     osc.start(now);
     osc.stop(now + 0.39);
+    playSubPunch(ctx, master, now, 140, 38, 0.32, 0.42);
     playFilteredNoise(ctx, master, now, 0.36, 'bandpass', 1400, 240, 0.32, 1.4);
   } else if (kind === 'nova-bomb' || kind === 'black-hole' || kind === 'vortex-gun') {
+    const left = createStereoBranch(ctx, master, -0.35);
+    const right = createStereoBranch(ctx, master, 0.35);
     const osc = ctx.createOscillator();
     const harmonic = ctx.createOscillator();
     const g = ctx.createGain();
@@ -226,13 +276,13 @@ export function playWeaponSfx(kind: WeaponSfxKind): void {
     harmonic.frequency.exponentialRampToValueAtTime(68, now + 0.52);
     g.gain.setValueAtTime(0.52, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
-    osc.connect(g);
-    harmonic.connect(g);
-    g.connect(master);
+    osc.connect(g).connect(left);
+    harmonic.connect(g).connect(right);
     osc.start(now);
     harmonic.start(now);
     osc.stop(now + 0.6);
     harmonic.stop(now + 0.6);
+    playSubPunch(ctx, master, now, 110, 26, 0.62, 0.6);
     playFilteredNoise(ctx, master, now, 0.48, 'lowpass', 920, 120, 0.25);
   } else if (kind === 'vortex-detonate' || kind === 'meteor-impact') {
     const osc = ctx.createOscillator();
@@ -285,6 +335,8 @@ export function playWeaponSfx(kind: WeaponSfxKind): void {
     osc.stop(now + 0.25);
     playFilteredNoise(ctx, master, now, 0.18, 'lowpass', 760, 140, 0.32);
   } else if (kind === 'planet-shatter') {
+    const left = createStereoBranch(ctx, master, -0.45);
+    const right = createStereoBranch(ctx, master, 0.45);
     const osc = ctx.createOscillator();
     const og = ctx.createGain();
     osc.type = 'sine';
@@ -295,7 +347,9 @@ export function playWeaponSfx(kind: WeaponSfxKind): void {
     osc.connect(og).connect(master);
     osc.start(now);
     osc.stop(now + 1.12);
-    playFilteredNoise(ctx, master, now, 0.85, 'lowpass', 880, 95, 0.65);
+    playSubPunch(ctx, master, now, 72, 20, 1.15, 0.72);
+    playFilteredNoise(ctx, left, now, 0.85, 'lowpass', 880, 95, 0.58);
+    playFilteredNoise(ctx, right, now + 0.04, 0.92, 'bandpass', 1400, 160, 0.42, 0.9);
   } else if (kind === 'planet-restore') {
     const notes = [392, 493.88, 587.33, 783.99];
     notes.forEach((f, idx) => {
@@ -322,6 +376,7 @@ export function playWeaponSfx(kind: WeaponSfxKind): void {
     osc.connect(g).connect(master);
     osc.start(now);
     osc.stop(now + 0.4);
+    playSubPunch(ctx, master, now, 115, 30, 0.35, 0.54);
     playFilteredNoise(ctx, master, now, 0.28, 'bandpass', 620, 180, 0.28, 1.3);
   } else if (kind === 'npc-bump' || kind === 'npc-ragdoll') {
     const pitch = 0.9 + Math.random() * 0.2;
@@ -376,7 +431,11 @@ export function playWeaponSfx(kind: WeaponSfxKind): void {
     osc.stop(now + 0.15);
     playFilteredNoise(ctx, master, now, 0.1, 'lowpass', 480, 140, 0.22);
   } else if (kind === 'enter-atmosphere') {
-    playFilteredNoise(ctx, master, now, 0.85, 'bandpass', 1800, 240, 0.42, 1.6);
+    const left = createStereoBranch(ctx, master, -0.35);
+    const right = createStereoBranch(ctx, master, 0.35);
+    playFilteredNoise(ctx, left, now, 0.85, 'bandpass', 1800, 240, 0.38, 1.6);
+    playFilteredNoise(ctx, right, now + 0.03, 0.82, 'bandpass', 1500, 200, 0.34, 1.5);
+    playSubPunch(ctx, master, now, 110, 32, 0.82, 0.42);
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = 'sine';
@@ -388,7 +447,11 @@ export function playWeaponSfx(kind: WeaponSfxKind): void {
     osc.start(now);
     osc.stop(now + 0.78);
   } else if (kind === 'launch-orbit') {
-    playFilteredNoise(ctx, master, now, 0.85, 'bandpass', 220, 2200, 0.44, 1.5);
+    const left = createStereoBranch(ctx, master, -0.32);
+    const right = createStereoBranch(ctx, master, 0.32);
+    playFilteredNoise(ctx, left, now, 0.85, 'bandpass', 220, 2200, 0.38, 1.5);
+    playFilteredNoise(ctx, right, now + 0.025, 0.82, 'bandpass', 260, 2450, 0.36, 1.4);
+    playSubPunch(ctx, master, now, 54, 125, 0.65, 0.42);
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = 'sawtooth';

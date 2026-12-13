@@ -73,3 +73,42 @@ input[type="range"].orrery-slider::-moz-range-thumb {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+@keyframes reentry-rush {
+  0% {
+    transform: translate3d(0, 6%, 0) scale(1);
+    opacity: 0.45;
+  }
+  50% {
+    transform: translate3d(0, -4%, 0) scale(1.16);
+    opacity: 0.92;
+  }
+  100% {
+    transform: translate3d(0, -14%, 0) scale(1.32);
+    opacity: 0.45;
+  }
+}
+
+@keyframes reentry-turbulence {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1.04);
+  }
+  25% {
+    transform: translate3d(-0.6%, 0.4%, 0) scale(1.07);
+  }
+  50% {
+    transform: translate3d(0.5%, -0.5%, 0) scale(1.05);
+  }
+  75% {
+    transform: translate3d(-0.3%, -0.3%, 0) scale(1.08);
+  }
+}
+
+.animate-reentry-rush {
+  animation: reentry-rush 1.35s linear infinite;
+}
+
+.animate-reentry-turbulence {
+  animation: reentry-turbulence 0.48s ease-in-out infinite;
+}
+

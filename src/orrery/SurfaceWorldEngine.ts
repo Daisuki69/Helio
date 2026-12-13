@@ -152,7 +152,7 @@ function createTerrainTextures(
   maxAnisotropy: number
 ): {
   map: THREE.CanvasTexture;
-  bumpMap: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
   roughnessMap: THREE.CanvasTexture;
 } {
   const size = 256;
@@ -165,17 +165,19 @@ function createTerrainTextures(
   const ctx = canvas.getContext('2d')!;
   const img = ctx.createImageData(size, size);
 
-  const bumpCanvas = document.createElement('canvas');
-  bumpCanvas.width = size;
-  bumpCanvas.height = size;
-  const bCtx = bumpCanvas.getContext('2d')!;
-  const bImg = bCtx.createImageData(size, size);
+  const normalCanvas = document.createElement('canvas');
+  normalCanvas.width = size;
+  normalCanvas.height = size;
+  const nCtx = normalCanvas.getContext('2d')!;
+  const nImg = nCtx.createImageData(size, size);
 
   const roughCanvas = document.createElement('canvas');
   roughCanvas.width = size;
   roughCanvas.height = size;
   const rCtx = roughCanvas.getContext('2d')!;
   const rImg = rCtx.createImageData(size, size);
+
+  const heightField = new Float32Array(size * size);
 
   const isLush = planet.surfaceStyle === 'earth' || planet.surfaceStyle === 'temperate';
   const isIce = planet.surfaceStyle === 'ice';
@@ -189,7 +191,8 @@ function createTerrainTextures(
     const v = py / size;
     for (let px = 0; px < size; px++) {
       const u = px / size;
-      const idx = (py * size + px) * 4;
+      const pIdx = py * size + px;
+      const idx = pIdx * 4;
 
       // Domain-warped tileable FBM + ridged rock strata + high-freq mineral grain
       const wx = fbm(u + 0.13, v + 0.29, 3, 4) * 0.14;
@@ -204,6 +207,7 @@ function createTerrainTextures(
       if (crack < 0.09) {
         height -= (0.09 - crack) * 2.2;
       }
+      heightField[pIdx] = height;
 
       let r: number;
       let g: number;
@@ -267,12 +271,6 @@ function createTerrainTextures(
       img.data[idx + 2] = THREE.MathUtils.clamp(b + grain, 0, 255);
       img.data[idx + 3] = 255;
 
-      const bVal = THREE.MathUtils.clamp(height * 245, 0, 255);
-      bImg.data[idx] = bVal;
-      bImg.data[idx + 1] = bVal;
-      bImg.data[idx + 2] = bVal;
-      bImg.data[idx + 3] = 255;
-
       const rVal = THREE.MathUtils.clamp(rough, 40, 252);
       rImg.data[idx] = rVal;
       rImg.data[idx + 1] = rVal;
@@ -281,8 +279,41 @@ function createTerrainTextures(
     }
   }
 
+  // Sobel tangent-space normal map from tileable heightfield
+  const strength = 3.6;
+  const hAt = (x: number, y: number) =>
+    heightField[((y + size) % size) * size + ((x + size) % size)];
+  for (let py = 0; py < size; py++) {
+    for (let px = 0; px < size; px++) {
+      const tl = hAt(px - 1, py - 1);
+      const t = hAt(px, py - 1);
+      const tr = hAt(px + 1, py - 1);
+      const l = hAt(px - 1, py);
+      const r = hAt(px + 1, py);
+      const bl = hAt(px - 1, py + 1);
+      const b = hAt(px, py + 1);
+      const br = hAt(px + 1, py + 1);
+
+      const dX = tr + 2 * r + br - (tl + 2 * l + bl);
+      const dY = bl + 2 * b + br - (tl + 2 * t + tr);
+      let nx = -dX * strength;
+      let ny = -dY * strength;
+      let nz = 1.0;
+      const len = Math.hypot(nx, ny, nz);
+      nx /= len;
+      ny /= len;
+      nz /= len;
+
+      const idx = (py * size + px) * 4;
+      nImg.data[idx] = Math.round((nx * 0.5 + 0.5) * 255);
+      nImg.data[idx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      nImg.data[idx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      nImg.data[idx + 3] = 255;
+    }
+  }
+
   ctx.putImageData(img, 0, 0);
-  bCtx.putImageData(bImg, 0, 0);
+  nCtx.putImageData(nImg, 0, 0);
   rCtx.putImageData(rImg, 0, 0);
 
   const map = new THREE.CanvasTexture(canvas);
@@ -292,11 +323,12 @@ function createTerrainTextures(
   map.repeat.set(14, 14);
   map.anisotropy = maxAnisotropy;
 
-  const bumpMap = new THREE.CanvasTexture(bumpCanvas);
-  bumpMap.wrapS = THREE.RepeatWrapping;
-  bumpMap.wrapT = THREE.RepeatWrapping;
-  bumpMap.repeat.set(14, 14);
-  bumpMap.anisotropy = maxAnisotropy;
+  const normalMap = new THREE.CanvasTexture(normalCanvas);
+  normalMap.colorSpace = THREE.NoColorSpace;
+  normalMap.wrapS = THREE.RepeatWrapping;
+  normalMap.wrapT = THREE.RepeatWrapping;
+  normalMap.repeat.set(14, 14);
+  normalMap.anisotropy = maxAnisotropy;
 
   const roughnessMap = new THREE.CanvasTexture(roughCanvas);
   roughnessMap.wrapS = THREE.RepeatWrapping;
@@ -304,7 +336,7 @@ function createTerrainTextures(
   roughnessMap.repeat.set(14, 14);
   roughnessMap.anisotropy = maxAnisotropy;
 
-  return { map, bumpMap, roughnessMap };
+  return { map, normalMap, roughnessMap };
 }
 
 function createPlazaTextures(maxAnisotropy: number): {
@@ -694,81 +726,101 @@ function createSkyPalette(planet: PlanetData, star: StarData): {
   zenith: THREE.Color;
   horizon: THREE.Color;
   fog: THREE.Color;
+  scatterTint: THREE.Color;
+  atmosphereDensity: number;
   sunIntensity: number;
   needsEvaSuit: boolean;
 } {
   const s = planet.surfaceStyle;
   if (s === 'earth') {
     return {
-      zenith: new THREE.Color('#133c78'),
-      horizon: new THREE.Color('#8ec2eb'),
-      fog: new THREE.Color('#7eb3dd'),
-      sunIntensity: 2.35,
+      zenith: new THREE.Color('#0c2b5c'),
+      horizon: new THREE.Color('#95c8ee'),
+      fog: new THREE.Color('#95c8ee'),
+      scatterTint: new THREE.Color('#ffdcb0'),
+      atmosphereDensity: 1.0,
+      sunIntensity: 2.45,
       needsEvaSuit: false,
     };
   }
   if (s === 'temperate' || s === 'ocean') {
     const tint = new THREE.Color(planet.atmosphereColor ?? '#6ac0cf');
+    const horizon = tint.clone().lerp(new THREE.Color(star.surfaceColor), 0.22);
     return {
-      zenith: tint.clone().multiplyScalar(0.24),
-      horizon: tint.clone().lerp(new THREE.Color(star.surfaceColor), 0.25),
-      fog: tint.clone().lerp(new THREE.Color('#1c2a3a'), 0.35),
-      sunIntensity: 2.1,
+      zenith: tint.clone().multiplyScalar(0.2),
+      horizon,
+      fog: horizon.clone(),
+      scatterTint: new THREE.Color('#ffe2be'),
+      atmosphereDensity: 0.92,
+      sunIntensity: 2.15,
       needsEvaSuit: false,
     };
   }
   if (s === 'mars') {
     return {
-      zenith: new THREE.Color('#472118'),
-      horizon: new THREE.Color('#cc7a52'),
-      fog: new THREE.Color('#b06745'),
-      sunIntensity: 2.0,
+      zenith: new THREE.Color('#3b1b13'),
+      horizon: new THREE.Color('#cf7b50'),
+      fog: new THREE.Color('#cf7b50'),
+      scatterTint: new THREE.Color('#9cc4df'), // Cool blue Martian sunset aureole in dusty butterscotch sky
+      atmosphereDensity: 0.52,
+      sunIntensity: 2.05,
       needsEvaSuit: true,
     };
   }
   if (s === 'venus') {
     return {
-      zenith: new THREE.Color('#6b481c'),
-      horizon: new THREE.Color('#d9a44e'),
-      fog: new THREE.Color('#bf8b3b'),
+      zenith: new THREE.Color('#5c3c14'),
+      horizon: new THREE.Color('#dfaa52'),
+      fog: new THREE.Color('#dfaa52'),
+      scatterTint: new THREE.Color('#ffdf9e'),
+      atmosphereDensity: 1.0,
       sunIntensity: 1.9,
       needsEvaSuit: true,
     };
   }
   if (s === 'lava') {
     return {
-      zenith: new THREE.Color('#1a0a0b'),
+      zenith: new THREE.Color('#140708'),
       horizon: new THREE.Color('#7a2614'),
-      fog: new THREE.Color('#4a170e'),
+      fog: new THREE.Color('#7a2614'),
+      scatterTint: new THREE.Color('#ff7b3b'),
+      atmosphereDensity: 0.45,
       sunIntensity: 2.0,
       needsEvaSuit: true,
     };
   }
   if (s === 'ice') {
     return {
-      zenith: new THREE.Color('#0c1b30'),
-      horizon: new THREE.Color('#628cb3'),
-      fog: new THREE.Color('#486c8c'),
-      sunIntensity: 1.85,
+      zenith: new THREE.Color('#091528'),
+      horizon: new THREE.Color('#6490b8'),
+      fog: new THREE.Color('#6490b8'),
+      scatterTint: new THREE.Color('#c8ecff'),
+      atmosphereDensity: 0.65,
+      sunIntensity: 1.9,
       needsEvaSuit: true,
     };
   }
   if (s === 'jupiter' || s === 'saturn' || s === 'uranus' || s === 'neptune' || s === 'subneptune') {
     const base = new THREE.Color(planet.swatchColor);
+    const horizon = base.clone().multiplyScalar(0.84);
     return {
-      zenith: base.clone().multiplyScalar(0.22),
-      horizon: base.clone().multiplyScalar(0.82),
-      fog: base.clone().multiplyScalar(0.66),
+      zenith: base.clone().multiplyScalar(0.18),
+      horizon,
+      fog: horizon.clone(),
+      scatterTint: new THREE.Color(star.lightColor).lerp(horizon, 0.35),
+      atmosphereDensity: 0.95,
       sunIntensity: 1.95,
       needsEvaSuit: true,
     };
   }
   // Airless rocky bodies (Mercury, Dick Planet, rocky exoplanets)
   return {
-    zenith: new THREE.Color('#050810'),
-    horizon: new THREE.Color('#1c2233'),
-    fog: new THREE.Color('#141926'),
-    sunIntensity: 2.25,
+    zenith: new THREE.Color('#020408'),
+    horizon: new THREE.Color('#0c101b'),
+    fog: new THREE.Color('#0c101b'),
+    scatterTint: new THREE.Color('#ffd8aa'),
+    atmosphereDensity: 0.0,
+    sunIntensity: 2.35,
     needsEvaSuit: true,
   };
 }
@@ -901,6 +953,13 @@ export class SurfaceWorldEngine {
     dummy: THREE.Object3D;
   } | null = null;
 
+  // Physically based sky dome shader uniforms & drifting biome atmosphere particles
+  private skyUniforms: { uTime: { value: number } } | null = null;
+  private atmoParticles: THREE.Points | null = null;
+  private atmoPositions: Float32Array | null = null;
+  private atmoVelocities: Float32Array | null = null;
+  private atmoCount = 0;
+
   // Input state
   private pressedKeys = new Set<string>();
   private activePointers = new Map<number, { x: number; y: number }>();
@@ -1015,12 +1074,12 @@ export class SurfaceWorldEngine {
     this.pitch = -0.04;
     this.targetPitch = -0.04;
 
-    // Warm stellar directional key light with tight shadow frustum + cool Hemisphere fill
+    // Warm stellar directional key light aligned with sky Sun azimuth + tight shadow frustum
     const keyLight = new THREE.DirectionalLight(
       new THREE.Color(this.star.lightColor),
       sky.sunIntensity
     );
-    keyLight.position.set(36, 46, -28);
+    keyLight.position.set(110, 96, -125).normalize().multiplyScalar(68);
     keyLight.castShadow = !this.isSoftwareGl;
     if (!this.isSoftwareGl) {
       keyLight.shadow.mapSize.width = 1024;
@@ -1073,19 +1132,32 @@ export class SurfaceWorldEngine {
     // 5. Composite 3-12 Part Animated People strolling around the settlement!
     this.buildPeople(rand, sky.needsEvaSuit, shadowTex, maxAnisotropy);
 
+    // 6. Drifting Biome Atmosphere Particles (dust motes, pollen, snow, or volcanic embers)
+    this.buildAtmosphereParticles(rand, sky);
+
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
     }
   }
 
   private buildSkyAndCelestials(sky: ReturnType<typeof createSkyPalette>): void {
-    // Gradient sky dome
+    const sunPos = new THREE.Vector3(110, 96, -125);
+    const sunDir = sunPos.clone().normalize();
+
+    // Physically inspired Rayleigh + Mie biome sky dome
     const skyGeo = new THREE.SphereGeometry(260, 32, 24);
+    const skyUniforms = {
+      uZenith: { value: sky.zenith },
+      uHorizon: { value: sky.horizon },
+      uScatterTint: { value: sky.scatterTint },
+      uSunDir: { value: sunDir },
+      uAtmosphereDensity: { value: sky.atmosphereDensity },
+      uTime: { value: 0 },
+    };
+    this.skyUniforms = skyUniforms;
+
     const skyMat = new THREE.ShaderMaterial({
-      uniforms: {
-        uZenith: { value: sky.zenith },
-        uHorizon: { value: sky.horizon },
-      },
+      uniforms: skyUniforms,
       vertexShader: `
         varying vec3 vDir;
         void main() {
@@ -1096,10 +1168,54 @@ export class SurfaceWorldEngine {
       fragmentShader: `
         uniform vec3 uZenith;
         uniform vec3 uHorizon;
+        uniform vec3 uScatterTint;
+        uniform vec3 uSunDir;
+        uniform float uAtmosphereDensity;
+        uniform float uTime;
         varying vec3 vDir;
+
+        float skyHash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+
+        float skyNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(skyHash(i), skyHash(i + vec2(1.0, 0.0)), u.x),
+            mix(skyHash(i + vec2(0.0, 1.0)), skyHash(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
         void main() {
-          float h = clamp(vDir.y, 0.0, 1.0);
-          vec3 col = mix(uHorizon, uZenith, pow(h, 0.55));
+          vec3 dir = normalize(vDir);
+          float h = clamp(dir.y, 0.0, 1.0);
+          float mu = max(dot(dir, normalize(uSunDir)), 0.0);
+
+          // Rayleigh vertical falloff + horizon atmospheric limb glow
+          vec3 col = mix(uHorizon, uZenith, pow(h, 0.48));
+          float horizonBand = exp(-h * 7.5) * uAtmosphereDensity;
+          col += uScatterTint * horizonBand * 0.14;
+
+          // Mie forward scattering solar aureole (tight glare + wide atmospheric haze)
+          float mieWide = pow(mu, 10.0) * (0.14 + 0.24 * uAtmosphereDensity);
+          float mieTight = pow(mu, 96.0) * (0.28 + 0.42 * uAtmosphereDensity);
+          col += uScatterTint * (mieWide + mieTight);
+
+          // Subtle high-altitude wispy cirrus streaks on atmospheric worlds
+          if (uAtmosphereDensity > 0.35 && dir.y > 0.04) {
+            vec2 uv = dir.xz / (dir.y + 0.26);
+            uv += vec2(uTime * 0.0045, uTime * 0.002);
+            float n1 = skyNoise(uv * 1.8);
+            float n2 = skyNoise(uv * 3.9 + vec2(n1 * 0.65, -uTime * 0.0025));
+            float cirrus = smoothstep(0.56, 0.86, n1 * 0.6 + n2 * 0.4);
+            float altFade = smoothstep(0.04, 0.22, dir.y) * smoothstep(0.92, 0.35, dir.y);
+            vec3 cloudTint = mix(uHorizon * 1.12, uScatterTint * 1.25, pow(mu, 4.0) * 0.65);
+            col = mix(col, cloudTint, cirrus * altFade * 0.28 * uAtmosphereDensity);
+          }
+
           gl_FragColor = vec4(col, 1.0);
         }
       `,
@@ -1111,34 +1227,78 @@ export class SurfaceWorldEngine {
     this.scene.add(skyMesh);
     this.disposables.push(skyGeo, skyMat);
 
-    // Stars visible in thin/airless or twilight skies
+    // Circular soft-disc stars visible in thin/airless or twilight skies
     if (sky.needsEvaSuit || this.planet.surfaceStyle === 'temperate') {
-      const starCount = 400;
+      const starCount = 460;
       const pos = new Float32Array(starCount * 3);
+      const sizes = new Float32Array(starCount);
+      const tints = new Float32Array(starCount * 3);
       const r = mulberry32(hashString(this.planet.id + ':skystars'));
+      const palette = [
+        new THREE.Color('#dbeafe'),
+        new THREE.Color('#f8fafc'),
+        new THREE.Color('#fef3c7'),
+        new THREE.Color('#fed7aa'),
+      ];
       for (let i = 0; i < starCount; i++) {
         const theta = r() * Math.PI * 2;
-        const phi = Math.acos(0.08 + r() * 0.92);
+        const phi = Math.acos(0.06 + r() * 0.94);
         const rad = 225;
         pos[i * 3] = rad * Math.sin(phi) * Math.cos(theta);
         pos[i * 3 + 1] = rad * Math.cos(phi);
         pos[i * 3 + 2] = rad * Math.sin(phi) * Math.sin(theta);
+        sizes[i] = 1.6 + Math.pow(r(), 2.4) * 3.8;
+        const c = palette[Math.floor(r() * palette.length)];
+        tints[i * 3] = c.r;
+        tints[i * 3 + 1] = c.g;
+        tints[i * 3 + 2] = c.b;
       }
       const sGeo = new THREE.BufferGeometry();
       sGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-      const sMat = new THREE.PointsMaterial({
-        color: 0xe6eefc,
-        size: 1.1,
+      sGeo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+      sGeo.setAttribute('aColor', new THREE.BufferAttribute(tints, 3));
+      const baseOpacity =
+        this.planet.surfaceStyle === 'rocky' ||
+        this.planet.surfaceStyle === 'mercury' ||
+        this.planet.shapeVariant === 'phallic'
+          ? 0.94
+          : 0.42;
+      const sMat = new THREE.ShaderMaterial({
+        uniforms: {
+          uOpacity: { value: baseOpacity },
+          uPixelRatio: { value: this.renderer.getPixelRatio() },
+        },
+        vertexShader: `
+          attribute float aSize;
+          attribute vec3 aColor;
+          uniform float uPixelRatio;
+          varying vec3 vColor;
+          void main() {
+            vColor = aColor;
+            gl_PointSize = clamp(aSize * uPixelRatio, 1.5, 8.0);
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform float uOpacity;
+          varying vec3 vColor;
+          void main() {
+            float d = length(gl_PointCoord - vec2(0.5)) * 2.0;
+            if (d > 1.0) discard;
+            float a = exp(-d * d * 4.5) * uOpacity;
+            gl_FragColor = vec4(vColor, a);
+          }
+        `,
         transparent: true,
-        opacity: this.planet.surfaceStyle === 'rocky' || this.planet.surfaceStyle === 'mercury' ? 0.9 : 0.45,
         depthWrite: false,
         fog: false,
+        blending: THREE.AdditiveBlending,
       });
       this.scene.add(new THREE.Points(sGeo, sMat));
       this.disposables.push(sGeo, sMat);
     }
 
-    // Host Star shining in the planetary sky
+    // Host Star shining in the planetary sky + radiant additive corona halo
     const sunRadius = THREE.MathUtils.clamp(
       (10.5 * this.star.radiusSolar) / Math.max(0.2, Math.sqrt(this.planet.semiMajorAxisAU)),
       4.5,
@@ -1150,9 +1310,25 @@ export class SurfaceWorldEngine {
       fog: false,
     });
     const sunMesh = new THREE.Mesh(sunGeo, sunMat);
-    sunMesh.position.set(110, 96, -125);
+    sunMesh.position.copy(sunPos);
     this.scene.add(sunMesh);
     this.disposables.push(sunGeo, sunMat);
+
+    const coronaTex = this.createRadialGlowTexture(this.star.surfaceColor);
+    const coronaMat = new THREE.SpriteMaterial({
+      map: coronaTex,
+      color: new THREE.Color(this.star.surfaceColor),
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+    });
+    const coronaSprite = new THREE.Sprite(coronaMat);
+    coronaSprite.position.copy(sunPos);
+    coronaSprite.scale.setScalar(sunRadius * 4.4);
+    this.scene.add(coronaSprite);
+    this.disposables.push(coronaTex, coronaMat);
 
     // Giant planetary ring arch across the sky if planet has rings!
     if (this.planet.rings) {
@@ -1274,20 +1450,56 @@ export class SurfaceWorldEngine {
       terrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
       terrainGeo.computeVertexNormals();
 
-      const { map, bumpMap, roughnessMap } = createTerrainTextures(this.planet, maxAnisotropy);
+      const { map, normalMap, roughnessMap } = createTerrainTextures(this.planet, maxAnisotropy);
+      const cliffColor = new THREE.Color(this.planet.palette[2]).lerp(
+        new THREE.Color(this.planet.surfaceStyle === 'ice' ? '#7ea3c4' : '#5e5b56'),
+        this.planet.surfaceStyle === 'earth' || this.planet.surfaceStyle === 'temperate' ? 0.58 : 0.35
+      );
       const terrainMat = new THREE.MeshStandardMaterial({
         map,
-        bumpMap,
-        bumpScale: 0.68,
+        normalMap,
+        normalScale: new THREE.Vector2(1.15, 1.15),
         roughnessMap,
         roughness: 0.94,
         metalness: 0.05,
         vertexColors: true,
       });
+      terrainMat.onBeforeCompile = (shader) => {
+        shader.uniforms.uCliffColor = { value: cliffColor };
+        shader.uniforms.uStrataScale = { value: this.planet.surfaceStyle === 'mars' ? 4.4 : 3.2 };
+        shader.vertexShader =
+          'varying vec3 vTerrainWorldPos;\nvarying vec3 vTerrainWorldNormal;\n' +
+          shader.vertexShader.replace(
+            '#include <project_vertex>',
+            `#include <project_vertex>
+            vTerrainWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+            vTerrainWorldNormal = normalize(mat3(modelMatrix) * objectNormal);`
+          );
+        shader.fragmentShader =
+          'uniform vec3 uCliffColor;\nuniform float uStrataScale;\nvarying vec3 vTerrainWorldPos;\nvarying vec3 vTerrainWorldNormal;\n' +
+          shader.fragmentShader
+            .replace(
+              '#include <color_fragment>',
+              `#include <color_fragment>
+              float tSlope = clamp(1.0 - abs(normalize(vTerrainWorldNormal).y), 0.0, 1.0);
+              float tHeight = smoothstep(3.0, 11.5, vTerrainWorldPos.y);
+              float tStrataWave = sin(vTerrainWorldPos.y * uStrataScale + sin(vTerrainWorldPos.x * 0.24 + vTerrainWorldPos.z * 0.19) * 2.1) * 0.5 + 0.5;
+              float tCliffMix = clamp(smoothstep(0.08, 0.34, tSlope) * 0.85 + tHeight * 0.52, 0.0, 1.0);
+              vec3 tRockCol = mix(uCliffColor * 0.72, uCliffColor * 1.18, tStrataWave);
+              diffuseColor.rgb = mix(diffuseColor.rgb, tRockCol, tCliffMix * 0.68);`
+            )
+            .replace(
+              '#include <roughnessmap_fragment>',
+              `#include <roughnessmap_fragment>
+              float tSlopeRough = smoothstep(0.10, 0.36, clamp(1.0 - abs(normalize(vTerrainWorldNormal).y), 0.0, 1.0));
+              roughnessFactor = mix(roughnessFactor, 0.96, tSlopeRough * 0.55);`
+            );
+      };
+      terrainMat.customProgramCacheKey = () => `surface-terrain-strata-${this.planet.id}`;
       const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
       terrainMesh.receiveShadow = !this.isSoftwareGl;
       this.scene.add(terrainMesh);
-      this.disposables.push(terrainGeo, map, bumpMap, roughnessMap, terrainMat);
+      this.disposables.push(terrainGeo, map, normalMap, roughnessMap, terrainMat);
 
       // Optional shimmering ocean / lava plane in low basins
       if (this.planet.surfaceStyle === 'earth' || this.planet.surfaceStyle === 'ocean') {
@@ -2689,6 +2901,7 @@ export class SurfaceWorldEngine {
           0.8
         );
       }
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.06);
       this.syncDataset();
       return true;
     }
@@ -2714,6 +2927,7 @@ export class SurfaceWorldEngine {
         spec.impulse
       );
       this.weaponFx.spawnRing(targetX, targetY + 0.08, targetZ, 0xfb923c, 0.4, spec.radius * 0.55, 0.44, 0.72);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.16);
       playWeaponSfx('meteor-strike');
       this.syncDataset();
       return true;
@@ -3157,6 +3371,130 @@ export class SurfaceWorldEngine {
     }
   }
 
+  private createRadialGlowTexture(colorHex: string): THREE.CanvasTexture {
+    const size = 128;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    const [r, g, b] = hexToRgb(colorHex);
+    const half = size / 2;
+    const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
+    grad.addColorStop(0, 'rgba(255,255,255,0.95)');
+    grad.addColorStop(0.24, `rgba(${r},${g},${b},0.65)`);
+    grad.addColorStop(0.58, `rgba(${r},${g},${b},0.16)`);
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  private buildAtmosphereParticles(
+    rand: () => number,
+    sky: ReturnType<typeof createSkyPalette>
+  ): void {
+    const s = this.planet.surfaceStyle;
+    const count = this.isSoftwareGl ? 85 : 210;
+    const positions = new Float32Array(count * 3);
+    const velocities = new Float32Array(count * 3);
+
+    const isLava = s === 'lava';
+    const isIce = s === 'ice' || s === 'uranus' || s === 'neptune' || s === 'subneptune';
+    const isArid = s === 'mars' || s === 'venus';
+    const isAirless = sky.atmosphereDensity < 0.1;
+
+    for (let i = 0; i < count; i++) {
+      positions[i * 3] = (rand() - 0.5) * 34;
+      positions[i * 3 + 1] = rand() * 11;
+      positions[i * 3 + 2] = (rand() - 0.5) * 34;
+      if (isLava) {
+        velocities[i * 3] = (rand() - 0.5) * 0.6;
+        velocities[i * 3 + 1] = 0.75 + rand() * 1.1;
+        velocities[i * 3 + 2] = (rand() - 0.5) * 0.6;
+      } else if (isIce) {
+        velocities[i * 3] = 0.5 + rand() * 0.7;
+        velocities[i * 3 + 1] = -(0.45 + rand() * 0.65);
+        velocities[i * 3 + 2] = (rand() - 0.5) * 0.4;
+      } else if (isArid) {
+        velocities[i * 3] = 1.6 + rand() * 1.8;
+        velocities[i * 3 + 1] = (rand() - 0.48) * 0.25;
+        velocities[i * 3 + 2] = (rand() - 0.5) * 0.8;
+      } else {
+        velocities[i * 3] = 0.35 + rand() * 0.45;
+        velocities[i * 3 + 1] = (rand() - 0.45) * 0.22;
+        velocities[i * 3 + 2] = (rand() - 0.5) * 0.35;
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+    const particleHex = isLava
+      ? '#ff8438'
+      : isIce
+        ? '#e0f4ff'
+        : isArid
+          ? '#eab07c'
+          : isAirless
+            ? '#cbd5e1'
+            : '#fff5dc';
+    const spriteTex = this.createRadialGlowTexture(particleHex);
+    const mat = new THREE.PointsMaterial({
+      map: spriteTex,
+      color: new THREE.Color(particleHex),
+      size: isLava ? 0.26 : isIce ? 0.24 : 0.22,
+      transparent: true,
+      opacity: isAirless ? 0.2 : isLava ? 0.82 : 0.52,
+      depthWrite: false,
+      blending: isLava ? THREE.AdditiveBlending : THREE.NormalBlending,
+      sizeAttenuation: true,
+    });
+
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false;
+    this.scene.add(pts);
+    this.disposables.push(geo, spriteTex, mat);
+    this.atmoParticles = pts;
+    this.atmoPositions = positions;
+    this.atmoVelocities = velocities;
+    this.atmoCount = count;
+  }
+
+  private updateAtmosphereParticles(dt: number): void {
+    if (!this.atmoParticles || !this.atmoPositions || !this.atmoVelocities) return;
+    const pos = this.atmoPositions;
+    const vel = this.atmoVelocities;
+    const cx = this.playerPos.x;
+    const cy = this.playerPos.y - EYE_HEIGHT;
+    const cz = this.playerPos.z;
+    const halfSpan = 17;
+    const span = halfSpan * 2;
+    const t = this.elapsedTime;
+
+    for (let i = 0; i < this.atmoCount; i++) {
+      const idx = i * 3;
+      const sway = Math.sin(t * 1.4 + i * 0.7) * 0.16;
+      let px = pos[idx] + (vel[idx] + sway) * dt;
+      let py = pos[idx + 1] + vel[idx + 1] * dt;
+      let pz = pos[idx + 2] + (vel[idx + 2] + sway * 0.5) * dt;
+
+      if (px - cx > halfSpan) px -= span;
+      else if (px - cx < -halfSpan) px += span;
+      if (pz - cz > halfSpan) pz -= span;
+      else if (pz - cz < -halfSpan) pz += span;
+      if (py - cy > 11) py -= 11;
+      else if (py - cy < -0.5) py += 11;
+
+      pos[idx] = px;
+      pos[idx + 1] = py;
+      pos[idx + 2] = pz;
+    }
+    const attr = this.atmoParticles.geometry.attributes.position as THREE.BufferAttribute;
+    attr.needsUpdate = true;
+  }
+
   private tick = (): void => {
     if (this.disposed || !this.renderer) return;
     const now = performance.now();
@@ -3164,6 +3502,10 @@ export class SurfaceWorldEngine {
     this.lastFrameMs = now;
 
     this.updatePlayer(deltaSec);
+    if (this.skyUniforms) {
+      this.skyUniforms.uTime.value = this.elapsedTime;
+    }
+    this.updateAtmosphereParticles(Math.min(deltaSec, 0.05));
     if (this.activeWeapon !== 'none') {
       const pointerLocked =
         typeof document !== 'undefined' &&
