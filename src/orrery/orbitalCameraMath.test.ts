@@ -10,49 +10,48 @@ import {
 } from './orbitalCameraMath';
 
 describe('orbital camera scale, logarithmic zoom, and telephoto cloud-dive math', () => {
-  it('places landing threshold inside billowing cumulus deck above 3D mountain peaks', () => {
-    const earthR = 12.5;
+  it('places landing threshold inside surface-hugging cumulus deck above 3D mountain peaks', () => {
+    const earthR = 50.0;
     const threshold = getPlanetEntryThreshold(earthR, 'sphere');
-    // Must sit inside 1.028R cumulus deck while safely above 1.020R terrain collider boundary
-    assert.ok(threshold < earthR * 1.032, 'threshold should trigger inside billowing clouds');
-    assert.ok(threshold > earthR * 1.021, 'threshold must clear raised 3D terrain collider');
+    // Triggers cleanly inside hugging 1.0068R cumulus deck while safely clearing 1.0046R terrain collider
+    assert.ok(threshold < earthR * 1.007, 'threshold should trigger inside hugging clouds');
+    assert.ok(threshold > earthR * 1.0048, 'threshold must clear raised 3D terrain collider');
   });
 
-  it('narrows telephoto FOV and swells cloud mist during brief cloud fly-through', () => {
-    const r = 12.5;
-    const far = computeDescentMetrics(r * 3.4, r, 'sphere');
+  it('narrows telephoto FOV and keeps descent clear until grazing hugging cloud tops', () => {
+    const r = 50.0;
+    const far = computeDescentMetrics(r * 2.8, r, 'sphere');
     assert.equal(far.progress, 0);
     assert.equal(far.cloudVeilOpacity, 0);
     assert.equal(far.targetFovDeg, BASE_SPACE_FOV_DEG);
 
-    const midAtmo = computeDescentMetrics(r * 1.45, r, 'sphere');
-    assert.ok(midAtmo.progress > 0.7 && midAtmo.progress < 0.85);
-    assert.equal(midAtmo.cloudVeilOpacity, 0, 'mid-atmosphere approach must stay crystal clear');
-    assert.ok(midAtmo.targetFovDeg < BASE_SPACE_FOV_DEG);
-    assert.ok(midAtmo.targetFovDeg > MIN_DIVE_FOV_DEG);
+    const midApproach = computeDescentMetrics(r * 1.4, r, 'sphere');
+    assert.ok(midApproach.progress > 0.65 && midApproach.progress < 0.8);
+    assert.equal(midApproach.cloudVeilOpacity, 0, 'mid-descent must stay crystal clear');
+    assert.ok(midApproach.targetFovDeg < 18, 'telephoto FOV should narrow aggressively to flatten curvature');
 
-    const nearHorizon = computeDescentMetrics(r * 1.08, r, 'sphere');
-    assert.equal(nearHorizon.cloudVeilOpacity, 0, 'curved horizon & upper clouds stay unobstructed above 1.042R');
+    const nearHorizon = computeDescentMetrics(r * 1.02, r, 'sphere');
+    assert.equal(nearHorizon.cloudVeilOpacity, 0, 'low-orbit horizon stays completely unobstructed above 1.012R');
 
-    const inCumulus = computeDescentMetrics(r * 1.026, r, 'sphere');
+    const inCumulus = computeDescentMetrics(r * 1.006, r, 'sphere');
     assert.ok(inCumulus.progress > 0.99);
-    assert.ok(inCumulus.cloudVeilOpacity > 0.82);
-    assert.ok(Math.abs(inCumulus.targetFovDeg - MIN_DIVE_FOV_DEG) < 0.25);
+    assert.ok(inCumulus.cloudVeilOpacity > 0.85);
+    assert.ok(Math.abs(inCumulus.targetFovDeg - MIN_DIVE_FOV_DEG) < 0.05);
   });
 
-  it('scales mouse-wheel zoom logarithmically across 5x Solar System distances', () => {
-    const minDist = 12.75;
-    const maxDist = 2200;
+  it('scales mouse-wheel zoom logarithmically across 4x Solar System distances', () => {
+    const minDist = 50.24;
+    const maxDist = 8800;
 
-    const farNext = computeLogZoomDistance(600, minDist, maxDist, -100);
-    const farStep = 600 - farNext;
+    const farNext = computeLogZoomDistance(2400, minDist, maxDist, -100);
+    const farStep = 2400 - farNext;
 
-    const closeNext = computeLogZoomDistance(14.5, minDist, maxDist, -100);
-    const closeStep = 14.5 - closeNext;
+    const closeNext = computeLogZoomDistance(55, minDist, maxDist, -100);
+    const closeStep = 55 - closeNext;
 
-    assert.ok(farStep > 60, 'far scroll should cross deep space briskly');
-    assert.ok(closeStep < 2.2, 'close scroll should glide gently over cloud tops');
-    assert.equal(computeLogZoomDistance(12.8, minDist, maxDist, -200), minDist);
+    assert.ok(farStep > 240, 'far scroll should cross deep space briskly');
+    assert.ok(closeStep < 8, 'close scroll should glide gently over cloud tops');
+    assert.equal(computeLogZoomDistance(50.3, minDist, maxDist, -200), minDist);
   });
 
   it('places orbit camera on exact spherical shell around moving planet center', () => {

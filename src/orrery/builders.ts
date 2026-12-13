@@ -471,7 +471,7 @@ function buildPlanetAssembly(
     const surfaceMat = new THREE.MeshStandardMaterial({
       map: textures.albedoMap,
       bumpMap: textures.bumpMap,
-      bumpScale: isGasGiant ? 0.022 : 0.14,
+      bumpScale: isGasGiant ? 0.08 : 0.48,
       roughnessMap: textures.roughnessMap,
       roughness: 0.9,
       metalness: 0.06,
@@ -493,7 +493,7 @@ function buildPlanetAssembly(
       isGasGiant,
     });
 
-    const surfaceGeo = new THREE.SphereGeometry(planet.radiusVisual, 96, 68);
+    const surfaceGeo = new THREE.SphereGeometry(planet.radiusVisual, 128, 90);
     const posAttr = surfaceGeo.attributes.position as THREE.BufferAttribute;
     const uvAttr = surfaceGeo.attributes.uv as THREE.BufferAttribute;
     posAttr.setUsage(THREE.DynamicDrawUsage);
@@ -513,11 +513,11 @@ function buildPlanetAssembly(
 
         let scaleMult = 1.0;
         if (isWaterWorld) {
-          // Flat ocean sea level (h <= 0.50), rising mountain ridges & highlands (+0.017R max)
-          scaleMult = h > 0.5 ? 1.0 + Math.pow((h - 0.5) * 2.0, 1.15) * 0.017 : 1.0;
+          // Flat ocean sea level (h <= 0.50), crisp mountain ridges (+0.0042R max, well below 1.0068R clouds)
+          scaleMult = h > 0.5 ? 1.0 + Math.pow((h - 0.5) * 2.0, 1.15) * 0.0042 : 1.0;
         } else {
-          // Rocky/cratered/icy topography (-0.006R basins to +0.016R mountain & crater rims)
-          scaleMult = 1.0 + (h - 0.45) * 0.028;
+          // Rocky/cratered/icy topography (-0.002R basins to +0.0042R mountain & crater rims)
+          scaleMult = 1.0 + (h - 0.45) * 0.0075;
         }
         if (scaleMult > maxTerrainScale) {
           maxTerrainScale = scaleMult;
@@ -592,37 +592,37 @@ function buildPlanetAssembly(
     };
   }
 
-  // 2. Dual Parallax Cloud Strata (lower cumulus deck at 1.028R + upper cirrus shell at 1.055R)
+  // 2. Surface-Hugging Parallax Cloud Strata (lower cumulus at 1.0058R + upper cirrus at 1.0076R)
   let cloudMesh: THREE.Mesh | undefined;
   if (planet.hasClouds && cloudMap) {
-    const cloudGeo = new THREE.SphereGeometry(planet.radiusVisual * 1.028, 56, 38);
+    const cloudGeo = new THREE.SphereGeometry(planet.radiusVisual * 1.0058, 96, 64);
     const cloudMat = new THREE.MeshStandardMaterial({
       map: cloudMap,
       transparent: true,
-      opacity: planet.cloudOpacity ?? 0.56,
+      opacity: Math.min(0.52, planet.cloudOpacity ?? 0.46),
       emissive: new THREE.Color('#dbeafe'),
       emissiveMap: cloudMap,
       emissiveIntensity: 0.14,
       roughness: 0.88,
       metalness: 0.0,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
       depthWrite: false,
     });
     cloudUniforms.push(enhanceCloudLayerMaterial(cloudMat, planet.radiusVisual, 'lower'));
     cloudMesh = new THREE.Mesh(cloudGeo, cloudMat);
     cloudMesh.renderOrder = 2;
 
-    const upperCloudGeo = new THREE.SphereGeometry(planet.radiusVisual * 1.055, 48, 32);
+    const upperCloudGeo = new THREE.SphereGeometry(planet.radiusVisual * 1.0076, 84, 56);
     const upperCloudMat = new THREE.MeshStandardMaterial({
       map: cloudMap,
       transparent: true,
-      opacity: Math.min(0.76, (planet.cloudOpacity ?? 0.56) * 0.76),
+      opacity: Math.min(0.42, (planet.cloudOpacity ?? 0.46) * 0.58),
       emissive: new THREE.Color('#eef6ff'),
       emissiveMap: cloudMap,
       emissiveIntensity: 0.11,
       roughness: 0.9,
       metalness: 0.0,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
       depthWrite: false,
     });
     cloudUniforms.push(enhanceCloudLayerMaterial(upperCloudMat, planet.radiusVisual, 'upper'));
@@ -636,10 +636,10 @@ function buildPlanetAssembly(
     disposables.push(cloudGeo, cloudMat, upperCloudGeo, upperCloudMat);
   }
 
-  // 3. Physical Rayleigh + Mie Atmospheric Sky-Dome & Curved Horizon Scattering (1.18R BackSide)
+  // 3. Physical Rayleigh + Mie Atmospheric Sky-Dome & Curved Horizon Scattering (1.085R BackSide)
   if (planet.atmosphereColor) {
-    const atmoRadius = planet.radiusVisual * 1.18;
-    const atmoGeo = new THREE.SphereGeometry(atmoRadius, 48, 34);
+    const atmoRadius = planet.radiusVisual * 1.085;
+    const atmoGeo = new THREE.SphereGeometry(atmoRadius, 64, 44);
     atmoHandle = createAtmosphereMaterial(
       planet.atmosphereColor,
       planet.atmosphereIntensity ?? 0.72,
@@ -679,7 +679,7 @@ function buildPlanetAssembly(
   const axisGroup = new THREE.Group();
   const isElongated = planet.shapeVariant === 'phallic';
   const poleLen = planet.radiusVisual * (isElongated ? 3.85 : 2.8);
-  const poleGeo = new THREE.CylinderGeometry(0.04, 0.04, poleLen, 8);
+  const poleGeo = new THREE.CylinderGeometry(0.16, 0.16, poleLen, 8);
   const poleMat = new THREE.MeshStandardMaterial({
     color: 0xf59e0b,
     metalness: 0.7,
@@ -691,12 +691,12 @@ function buildPlanetAssembly(
   axisGroup.add(poleMesh);
 
   // North/South Pole Cap Finials
-  const capGeo = new THREE.ConeGeometry(0.15, 0.42, 8);
+  const capGeo = new THREE.ConeGeometry(0.6, 1.65, 8);
   const northCap = new THREE.Mesh(capGeo, poleMat);
-  northCap.position.y = poleLen * 0.5 + 0.19;
+  northCap.position.y = poleLen * 0.5 + 0.76;
   const southCap = new THREE.Mesh(capGeo, poleMat);
   southCap.rotation.x = Math.PI;
-  southCap.position.y = -poleLen * 0.5 - 0.19;
+  southCap.position.y = -poleLen * 0.5 - 0.76;
   axisGroup.add(northCap, southCap);
   axisGroup.visible = false;
   tiltGroup.add(axisGroup);
@@ -706,7 +706,7 @@ function buildPlanetAssembly(
   const selRadius = planet.rings
     ? planet.radiusVisual * (planet.rings.outerFactor + 0.28)
     : planet.radiusVisual * (isElongated ? 2.15 : 1.65);
-  const selGeo = new THREE.RingGeometry(selRadius, selRadius + 0.28, 72);
+  const selGeo = new THREE.RingGeometry(selRadius, selRadius + 1.1, 72);
   selGeo.rotateX(-Math.PI / 2);
   const selMat = new THREE.MeshBasicMaterial({
     color: 0xf59e0b,
@@ -932,30 +932,30 @@ function buildEclipticStage(
   });
   disposables.push(rimTitaniumMat, rimBrassMat);
 
-  const outerTorusGeo = new THREE.TorusGeometry(outerR + 4.5, 1.4, 12, 128);
+  const outerTorusGeo = new THREE.TorusGeometry(outerR + 18.0, 5.6, 12, 128);
   outerTorusGeo.rotateX(Math.PI / 2);
   const outerTorus = new THREE.Mesh(outerTorusGeo, rimTitaniumMat);
-  outerTorus.position.y = -0.3;
+  outerTorus.position.y = -1.2;
   eclipticGroup.add(outerTorus);
   disposables.push(outerTorusGeo);
 
-  const innerTrimGeo = new THREE.TorusGeometry(outerR + 0.8, 0.38, 10, 128);
+  const innerTrimGeo = new THREE.TorusGeometry(outerR + 3.2, 1.5, 10, 128);
   innerTrimGeo.rotateX(Math.PI / 2);
   const innerTrim = new THREE.Mesh(innerTrimGeo, rimBrassMat);
-  innerTrim.position.y = -0.1;
+  innerTrim.position.y = -0.4;
   eclipticGroup.add(innerTrim);
   disposables.push(innerTrimGeo);
 
   // 72 Instanced Brass Degree Indices around the Armillary Ring
-  const tickGeo = new THREE.BoxGeometry(3.6, 0.75, 0.65);
+  const tickGeo = new THREE.BoxGeometry(14.4, 3.0, 2.6);
   const tickCount = 72;
   const tickInst = new THREE.InstancedMesh(tickGeo, rimBrassMat, tickCount);
   const dummy = new THREE.Object3D();
   for (let i = 0; i < tickCount; i++) {
     const angle = (i / tickCount) * Math.PI * 2;
     const isMajor = i % 6 === 0;
-    const r = outerR + 4.5;
-    dummy.position.set(Math.cos(angle) * r, 0.2, Math.sin(angle) * r);
+    const r = outerR + 18.0;
+    dummy.position.set(Math.cos(angle) * r, 0.8, Math.sin(angle) * r);
     dummy.rotation.set(0, -angle, 0);
     dummy.scale.set(isMajor ? 1.85 : 0.9, isMajor ? 1.4 : 0.8, isMajor ? 1.4 : 0.85);
     dummy.updateMatrix();
@@ -967,15 +967,15 @@ function buildEclipticStage(
   disposables.push(tickGeo);
 
   // 4 Cardinal Sighting Brackets on the Armillary Ring
-  const bracketGeo = new THREE.BoxGeometry(9.0, 2.2, 3.4);
+  const bracketGeo = new THREE.BoxGeometry(36.0, 8.8, 13.6);
   disposables.push(bracketGeo);
   for (let i = 0; i < 4; i++) {
     const angle = (i * Math.PI) / 2;
     const bracket = new THREE.Mesh(bracketGeo, rimTitaniumMat);
     bracket.position.set(
-      Math.cos(angle) * (outerR + 6.6),
-      -0.1,
-      Math.sin(angle) * (outerR + 6.6)
+      Math.cos(angle) * (outerR + 26.4),
+      -0.4,
+      Math.sin(angle) * (outerR + 26.4)
     );
     bracket.rotation.y = -angle;
     eclipticGroup.add(bracket);
@@ -987,7 +987,7 @@ function buildEclipticStage(
   hzGeo.rotateX(-Math.PI / 2);
   const hzMat = createHabitableZoneMaterial();
   const habitableZoneMesh = new THREE.Mesh(hzGeo, hzMat);
-  habitableZoneMesh.position.y = -0.1;
+  habitableZoneMesh.position.y = -0.4;
   habitableZoneMesh.renderOrder = 1;
   disposables.push(hzGeo, hzMat);
 
@@ -1001,7 +1001,7 @@ function buildAsteroidBelt(
   belt: BeltConfig,
   disposables: { dispose: () => void }[]
 ): THREE.InstancedMesh {
-  const geo = new THREE.DodecahedronGeometry(0.65, 0);
+  const geo = new THREE.DodecahedronGeometry(2.6, 0);
   const mat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     roughness: 0.92,
@@ -1144,7 +1144,7 @@ export function buildBackgroundStarfield(): {
     const v = rand();
     const theta = u * Math.PI * 2;
     const phi = Math.acos(2 * v - 1);
-    const radius = 2200 + rand() * 2400;
+    const radius = 8800 + rand() * 9600;
 
     positions[i * 3] = radius * Math.sin(phi) * Math.cos(theta);
     positions[i * 3 + 1] = radius * Math.cos(phi);
@@ -1162,7 +1162,7 @@ export function buildBackgroundStarfield(): {
   geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
 
   const mat = new THREE.PointsMaterial({
-    size: 6.5,
+    size: 24.0,
     vertexColors: true,
     transparent: true,
     opacity: 0.85,

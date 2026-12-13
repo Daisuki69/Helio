@@ -264,7 +264,7 @@ export class OrreryEngine {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x05070c);
-    this.scene.fog = new THREE.FogExp2(0x05070c, 0.000095);
+    this.scene.fog = new THREE.FogExp2(0x05070c, 0.000024);
 
     // Mandatory studio environment reflection via RoomEnvironment + PMREMGenerator
     const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
@@ -274,7 +274,7 @@ export class OrreryEngine {
     pmremGenerator.dispose();
 
     // Telephoto free-roam camera with logarithmic depth buffer so diving through thick clouds never clips or z-fights
-    this.camera = new THREE.PerspectiveCamera(BASE_SPACE_FOV_DEG, width / height, 0.015, 16000);
+    this.camera = new THREE.PerspectiveCamera(BASE_SPACE_FOV_DEG, width / height, 0.04, 64000);
     this.camera.position.set(...this.currentSystemData.overviewCameraPos);
     this.orientCameraToward(0, 0, 0, true);
 
@@ -284,18 +284,18 @@ export class OrreryEngine {
     this.scene.add(this.starLight);
 
     this.keyDirLight = new THREE.DirectionalLight(0xffe9c7, 0.72);
-    this.keyDirLight.position.set(310, 475, 360);
+    this.keyDirLight.position.set(1240, 1900, 1440);
     this.keyDirLight.castShadow = !this.isSoftwareGl;
     if (!this.isSoftwareGl) {
       this.keyDirLight.shadow.mapSize.width = 1024;
       this.keyDirLight.shadow.mapSize.height = 1024;
-      const d = 620;
+      const d = 2480;
       this.keyDirLight.shadow.camera.left = -d;
       this.keyDirLight.shadow.camera.right = d;
       this.keyDirLight.shadow.camera.top = d;
       this.keyDirLight.shadow.camera.bottom = -d;
-      this.keyDirLight.shadow.camera.near = 2;
-      this.keyDirLight.shadow.camera.far = 1800;
+      this.keyDirLight.shadow.camera.near = 8;
+      this.keyDirLight.shadow.camera.far = 7200;
       this.keyDirLight.shadow.bias = -0.0005;
       this.keyDirLight.shadow.normalBias = 0.02;
     }
@@ -936,7 +936,7 @@ export class OrreryEngine {
     const rayDir = this.raycaster.ray.direction;
 
     // 2. Find exact surface intersection along cursor ray so orbital strikes hit pixel-accurately!
-    let bestHitDist = 1800;
+    let bestHitDist = 7200;
     for (const p of this.builtSystem.planets) {
       if (!this.isPlanetIntact(p.data.id)) continue;
       const r = p.data.radiusVisual * (p.data.shapeVariant === 'phallic' ? 1.45 : 1.01);
@@ -961,10 +961,10 @@ export class OrreryEngine {
     _camUp.crossVectors(_camRight, _camForward).normalize();
 
     const sideSign = this.armedWeaponId === 'cryo-ray' ? -1 : 1;
-    const offsetScale = Math.min(1.6, Math.max(0.18, bestHitDist * 0.035));
+    const offsetScale = Math.min(4.8, Math.max(0.24, bestHitDist * 0.025));
     _fireOrigin
       .copy(this.camera.position)
-      .addScaledVector(_camForward, Math.min(1.6, bestHitDist * 0.08))
+      .addScaledVector(_camForward, Math.min(4.8, bestHitDist * 0.08))
       .addScaledVector(_camRight, sideSign * offsetScale)
       .addScaledVector(_camUp, -offsetScale * 0.65);
 
@@ -1204,8 +1204,8 @@ export class OrreryEngine {
       }
 
       const camDistToPlanet = this.camera.position.distanceTo(built.rootGroup.position);
-      const warnR = built.data.radiusVisual * 2.85;
-      const entryR = built.data.radiusVisual * 1.024;
+      const warnR = built.data.radiusVisual * 2.65;
+      const entryR = built.data.radiusVisual * 1.0055;
       const approachNorm = THREE.MathUtils.clamp(
         (warnR - camDistToPlanet) / Math.max(0.01, warnR - entryR),
         0,
@@ -1287,7 +1287,11 @@ export class OrreryEngine {
       const isFocused = this.focusedBodyId === built.data.id;
       const isHovered = this.hoveredBodyId === built.data.id;
       const ringMat = built.focusRingMesh.material as THREE.MeshBasicMaterial;
-      const targetOpacity = isFocused ? 0.58 : isHovered ? 0.36 : 0.0;
+      const hideDuringDive = isFocused && this.currentDescentProgress > 0.08;
+      if (isFocused) {
+        built.axisGroup.visible = !hideDuringDive;
+      }
+      const targetOpacity = hideDuringDive ? 0.0 : isFocused ? 0.58 : isHovered ? 0.36 : 0.0;
       ringMat.opacity += (targetOpacity - ringMat.opacity) * Math.min(1, deltaSec * 12);
     }
 
@@ -1328,8 +1332,8 @@ export class OrreryEngine {
           { x: 0, y: 0, z: 0, radius: r * 0.84 }
         );
       } else {
-        // Solid planet collider clears raised 3D mountain peaks (maxTerrainScale + 0.001) while allowing cloud-deck fly-through at 1.024R
-        const solidScale = Math.max(1.004, built.maxTerrainScale + 0.001);
+        // Solid planet collider clears raised 3D mountain peaks (maxTerrainScale + 0.0004) while allowing hugging cloud-deck fly-through at 1.0055R
+        const solidScale = Math.max(1.001, built.maxTerrainScale + 0.0004);
         this.orbitalColliders.push({ x: 0, y: 0, z: 0, radius: r * solidScale });
       }
 
@@ -1454,12 +1458,12 @@ export class OrreryEngine {
         const minDist =
           this.focusedBodyId === this.builtSystem?.star.data.id
             ? bodyRadius * 1.25
-            : bodyRadius * 1.018;
+            : bodyRadius * 1.002;
         if (Math.abs(forward) > 0.02) {
           const boost =
             this.pressedKeys.has('ShiftLeft') || this.pressedKeys.has('ShiftRight') ? 2.2 : 1.0;
           const zoomStep = this.orbitDistance * 1.25 * boost * forward * dt;
-          this.orbitDistance = THREE.MathUtils.clamp(this.orbitDistance - zoomStep, minDist, 2200);
+          this.orbitDistance = THREE.MathUtils.clamp(this.orbitDistance - zoomStep, minDist, 8800);
         }
 
         const targetPos = computeOrbitFocusPosition(
@@ -1472,15 +1476,30 @@ export class OrreryEngine {
         );
         _desiredCamPos.set(targetPos.x, targetPos.y, targetPos.z);
         this.camera.position.lerp(_desiredCamPos, Math.min(1, 1 - Math.exp(-18 * dt)));
-        // Keep planet framed smoothly, lifting gaze toward the curved sunlit horizon as altitude drops close to clouds
+        // Smoothly pitch toward flattened atmospheric horizon (1.95R -> 1.30R) keeping sky in upper 30% & Earth wall-to-wall below
+        const curDist = Math.max(bodyRadius * 1.001, _desiredTarget.distanceTo(this.camera.position));
         const canHorizonPitch =
-          !this.armedWeaponId && this.focusedBodyId !== this.builtSystem?.star.data.id;
-        if (canHorizonPitch && this.currentDescentProgress > 0.22) {
-          const t = THREE.MathUtils.clamp((this.currentDescentProgress - 0.22) / 0.72, 0, 1);
+          !this.armedWeaponId &&
+          this.focusedBodyId !== this.builtSystem?.star.data.id &&
+          curDist < bodyRadius * 1.95;
+        if (canHorizonPitch) {
+          const t = THREE.MathUtils.clamp(
+            (bodyRadius * 1.95 - curDist) / Math.max(0.01, bodyRadius * 0.65),
+            0,
+            1
+          );
           const horizonT = t * t * (3 - 2 * t);
-          const curDist = Math.max(bodyRadius * 1.005, _desiredTarget.distanceTo(this.camera.position));
-          const limbAngle = Math.asin(Math.min(0.975, bodyRadius / curDist));
-          const horizonLift = Math.max(0, limbAngle - THREE.MathUtils.degToRad(3.8)) * horizonT;
+          const cloudPlungeDip = THREE.MathUtils.clamp(
+            (bodyRadius * 1.009 - curDist) / Math.max(0.004, bodyRadius * 0.0035),
+            0,
+            1
+          );
+          const halfFovDeg = this.currentFovDeg * 0.5;
+          const limbAngle = Math.asin(Math.min(0.992, bodyRadius / curDist));
+          const horizonLift =
+            Math.max(0, limbAngle - THREE.MathUtils.degToRad(halfFovDeg * 0.42)) *
+            horizonT *
+            (1 - cloudPlungeDip * 0.48);
 
           _lookDir
             .set(
@@ -1549,7 +1568,7 @@ export class OrreryEngine {
           const boost =
             this.pressedKeys.has('ShiftLeft') || this.pressedKeys.has('ShiftRight') ? 2.6 : 1.0;
           const clearance = this.getNearestSurfaceClearance();
-          const baseSpeed = THREE.MathUtils.clamp(clearance * 0.95, 0.35, 240);
+          const baseSpeed = THREE.MathUtils.clamp(clearance * 0.95, 0.5, 960);
           const flySpeed = baseSpeed * boost;
           const accel = 1 - Math.exp(-9.5 * dt);
           this.cameraVelocity.lerp(_moveInput.multiplyScalar(flySpeed), accel);
@@ -1585,7 +1604,7 @@ export class OrreryEngine {
     }
 
     // Soft outer boundary so user never accidentally flies beyond the starfield skybox
-    const maxRoamDist = 3600;
+    const maxRoamDist = 14400;
     if (this.camera.position.lengthSq() > maxRoamDist * maxRoamDist) {
       this.camera.position.setLength(maxRoamDist);
     }
@@ -1871,11 +1890,11 @@ export class OrreryEngine {
       const minDist =
         this.focusedBodyId === this.builtSystem?.star.data.id
           ? bodyRadius * 1.25
-          : bodyRadius * 1.018;
+          : bodyRadius * 1.002;
       this.orbitDistance = computeLogZoomDistance(
         this.orbitDistance,
         minDist,
-        2200,
+        8800,
         e.deltaY
       );
       return;
@@ -1884,8 +1903,8 @@ export class OrreryEngine {
     // Free-roam logarithmic proximity-scaled thrust toward look direction
     const dir = -Math.sign(e.deltaY);
     const clearance = this.getNearestSurfaceClearance();
-    const scaleFactor = THREE.MathUtils.clamp(clearance / 32, 0.035, 3.2);
-    const step = Math.min(Math.abs(e.deltaY), 180) * 0.32 * scaleFactor * dir;
+    const scaleFactor = THREE.MathUtils.clamp(clearance / 128, 0.035, 3.2);
+    const step = Math.min(Math.abs(e.deltaY), 180) * 1.15 * scaleFactor * dir;
     this.camera.getWorldDirection(_camForward).normalize();
     this.cameraVelocity.addScaledVector(_camForward, step * 2.35);
   };

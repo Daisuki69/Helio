@@ -12,8 +12,8 @@ export interface DescentMetrics {
   targetFovDeg: number; // 30 deg telephoto space lens -> 19 deg flattened horizon plunge
 }
 
-export const BASE_SPACE_FOV_DEG = 30;
-export const MIN_DIVE_FOV_DEG = 19;
+export const BASE_SPACE_FOV_DEG = 28;
+export const MIN_DIVE_FOV_DEG = 16;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -26,8 +26,8 @@ export function getPlanetEntryThreshold(
   if (shapeVariant === 'phallic') {
     return planetRadius * 1.38;
   }
-  // Triggers cleanly after briefly entering the billowing cumulus deck (1.028R), well above 3D peaks
-  return planetRadius * 1.024;
+  // Triggers inside the surface-hugging cumulus cloud deck (1.0068R), cleanly above 3D peaks
+  return planetRadius * 1.0055;
 }
 
 export function computeDescentMetrics(
@@ -36,17 +36,21 @@ export function computeDescentMetrics(
   shapeVariant?: 'sphere' | 'phallic' | 'vagina'
 ): DescentMetrics {
   const entryThreshold = getPlanetEntryThreshold(planetRadius, shapeVariant);
-  const warnRadius = planetRadius * (shapeVariant === 'phallic' ? 3.2 : 2.85);
+  const warnRadius = planetRadius * (shapeVariant === 'phallic' ? 3.2 : 2.65);
   const span = Math.max(0.01, warnRadius - entryThreshold);
   const progress = clamp((warnRadius - distanceFromCenter) / span, 0, 1);
 
-  // Keep horizon, ocean glint, and 3D cloud fly-through crystal-clear until plunging into dense cumulus (1.042R -> 1.024R)
-  const cloudStart = planetRadius * (shapeVariant === 'phallic' ? 1.48 : 1.042);
-  const cloudT = clamp((cloudStart - distanceFromCenter) / Math.max(0.01, cloudStart - entryThreshold), 0, 1);
-  const cloudVeilOpacity = Math.pow(cloudT, 1.15) * 0.95;
+  // Keep horizon, ocean glint, and 3D terrain crisp until flying directly into the hugging cloud deck (1.012R -> 1.0055R)
+  const cloudStart = planetRadius * (shapeVariant === 'phallic' ? 1.48 : 1.012);
+  const cloudT = clamp(
+    (cloudStart - distanceFromCenter) / Math.max(0.005, cloudStart - entryThreshold),
+    0,
+    1
+  );
+  const cloudVeilOpacity = Math.pow(cloudT, 1.15) * 0.94;
 
-  // Telephoto FOV narrows smoothly (30 -> 19 deg) so planets loom vast and horizons flatten naturally
-  const fovT = clamp((progress - 0.3) / 0.7, 0, 1);
+  // Telephoto FOV narrows rapidly (28 -> 16 deg) early in descent so planets fill the entire viewport edge-to-edge
+  const fovT = clamp((progress - 0.08) / 0.65, 0, 1);
   const smoothFovT = fovT * fovT * (3 - 2 * fovT);
   const targetFovDeg =
     BASE_SPACE_FOV_DEG - smoothFovT * (BASE_SPACE_FOV_DEG - MIN_DIVE_FOV_DEG);

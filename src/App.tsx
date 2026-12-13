@@ -1,5 +1,4 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDownToLine } from 'lucide-react';
 import { ControlDock } from './components/ControlDock';
 import { OrreryViewport, type OrbitalWeaponActions } from './components/OrreryViewport';
 import { ThumbMovePad } from './components/ThumbMovePad';
@@ -332,44 +331,6 @@ export default function App() {
                 : undefined
             }
           />
-
-          {/* Atmospheric Cloud-Dive Approach Meter (minimal, zero telemetry) */}
-          {proximityApproach && !planetIntegrity[proximityApproach.planet.id]?.destroyed && (
-            <div className="fixed top-14 left-1/2 -translate-x-1/2 z-20 w-[min(320px,90vw)] bg-[#090d16]/94 border border-amber-500/45 rounded-lg px-3.5 py-2 flex items-center justify-between gap-3 pointer-events-auto">
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span
-                    aria-hidden="true"
-                    className="w-2 h-2 rounded-full shrink-0"
-                    style={{ backgroundColor: proximityApproach.planet.swatchColor }}
-                  />
-                  <span className="text-xs font-medium text-white truncate">
-                    {proximityApproach.planet.name}
-                  </span>
-                </div>
-                <div className="mt-1.5 flex items-center gap-2">
-                  <div className="flex-1 h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-amber-400 rounded-full transition-none"
-                      style={{ width: `${Math.round(proximityApproach.progress * 100)}%` }}
-                    />
-                  </div>
-                  <span className="text-[11px] font-mono tabular-nums text-amber-300 shrink-0">
-                    {Math.round(proximityApproach.progress * 100)}%
-                  </span>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => handleEnterPlanetSurface(proximityApproach.planet)}
-                className="min-h-[44px] sm:min-h-0 flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-950 bg-amber-500 hover:bg-amber-400 rounded-md whitespace-nowrap shrink-0 transition-colors focus-visible:outline-2 focus-visible:outline-amber-300"
-              >
-                <ArrowDownToLine className="w-3.5 h-3.5 shrink-0" />
-                <span>Land</span>
-              </button>
-            </div>
-          )}
 
           {/* Mobile-Only Movement Pads & Hold-to-Fire Icon Trigger */}
           {isMobile && (

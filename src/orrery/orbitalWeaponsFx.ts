@@ -118,14 +118,14 @@ export class OrbitalWeaponSystem {
   private crackHalos = new Map<string, { mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial }>();
   private gatlingSide = 1;
 
-  private beamCoreGeo = new THREE.CylinderGeometry(0.055, 0.055, 1, 12, 1, true);
-  private beamSheathGeo = new THREE.CylinderGeometry(0.16, 0.16, 1, 14, 1, true);
-  private boltGeo = new THREE.CylinderGeometry(0.08, 0.12, 1.8, 8);
-  private missileGeo = new THREE.ConeGeometry(0.22, 1.3, 7);
-  private slugGeo = new THREE.CylinderGeometry(0.12, 0.22, 3.6, 8);
-  private meteorGeo = new THREE.DodecahedronGeometry(0.32, 0);
-  private warheadCoreGeo = new THREE.SphereGeometry(0.78, 14, 12);
-  private warheadRingGeo = new THREE.TorusGeometry(1.2, 0.11, 8, 20);
+  private beamCoreGeo = new THREE.CylinderGeometry(0.18, 0.18, 1, 12, 1, true);
+  private beamSheathGeo = new THREE.CylinderGeometry(0.52, 0.52, 1, 14, 1, true);
+  private boltGeo = new THREE.CylinderGeometry(0.28, 0.4, 5.6, 8);
+  private missileGeo = new THREE.ConeGeometry(0.75, 4.2, 7);
+  private slugGeo = new THREE.CylinderGeometry(0.4, 0.72, 12.0, 8);
+  private meteorGeo = new THREE.DodecahedronGeometry(1.1, 0);
+  private warheadCoreGeo = new THREE.SphereGeometry(2.6, 14, 12);
+  private warheadRingGeo = new THREE.TorusGeometry(4.0, 0.36, 8, 20);
   private vortexCoreGeo = new THREE.SphereGeometry(1, 20, 16);
   private vortexRingGeo = new THREE.TorusGeometry(1.9, 0.16, 10, 36);
   private vortexOuterGeo = new THREE.TorusGeometry(2.75, 0.08, 8, 36);
@@ -168,8 +168,8 @@ export class OrbitalWeaponSystem {
       const isCryo = weaponId === 'cryo-ray';
       const rayStart = cursorRayOrigin ?? origin;
       const rayVec = cursorRayDir ?? dir;
-      const hit = this.raycastIntactPlanet(rayStart, rayVec, 1900, planets, isPlanetIntact, 0.08);
-      const endPoint = hit ? hit.point : rayStart.clone().addScaledVector(rayVec, 1700);
+      const hit = this.raycastIntactPlanet(rayStart, rayVec, 7200, planets, isPlanetIntact, 0.3);
+      const endPoint = hit ? hit.point : rayStart.clone().addScaledVector(rayVec, 6400);
 
       const group = new THREE.Group();
       const coreMat = new THREE.MeshBasicMaterial({
@@ -245,12 +245,12 @@ export class OrbitalWeaponSystem {
         weaponId,
         mesh: group,
         pos: spawnPos,
-        vel: boltDir.multiplyScalar(520),
+        vel: boltDir.multiplyScalar(1550),
         age: 0,
-        maxAge: 2.4,
-        hitRadius: 2.2,
+        maxAge: 2.6,
+        hitRadius: 7.5,
         damage,
-        impulseStrength: 9,
+        impulseStrength: 28,
         splashRadius: 0,
         accentHex,
       });
@@ -285,12 +285,12 @@ export class OrbitalWeaponSystem {
         weaponId,
         mesh: group,
         pos: origin.clone(),
-        vel: dir.clone().multiplyScalar(780),
+        vel: dir.clone().multiplyScalar(2200),
         age: 0,
-        maxAge: 2.2,
-        hitRadius: 3.0,
+        maxAge: 2.4,
+        hitRadius: 10.0,
         damage,
-        impulseStrength: 22,
+        impulseStrength: 68,
         splashRadius: 0,
         accentHex,
         piercing: true,
@@ -328,12 +328,12 @@ export class OrbitalWeaponSystem {
           weaponId,
           mesh: group,
           pos: group.position.clone(),
-          vel: mDir.multiplyScalar(280 + Math.random() * 60),
+          vel: mDir.multiplyScalar(860 + Math.random() * 180),
           age: 0,
-          maxAge: 3.0,
-          hitRadius: 1.8,
+          maxAge: 3.2,
+          hitRadius: 6.5,
           damage,
-          impulseStrength: 6.5,
+          impulseStrength: 22,
           splashRadius: 0,
           accentHex,
         });
@@ -380,15 +380,15 @@ export class OrbitalWeaponSystem {
           weaponId,
           mesh: group,
           pos: spawnPos,
-          vel: launchDir.multiplyScalar(240),
+          vel: launchDir.multiplyScalar(760),
           age: 0,
-          maxAge: 3.4,
-          hitRadius: 1.8,
+          maxAge: 3.6,
+          hitRadius: 6.5,
           damage,
-          impulseStrength: 6,
+          impulseStrength: 20,
           splashRadius: 0,
           accentHex,
-          homingSpeed: 320,
+          homingSpeed: 980,
         });
       }
       return;
@@ -422,23 +422,23 @@ export class OrbitalWeaponSystem {
         weaponId,
         mesh: group,
         pos: origin.clone(),
-        vel: dir.clone().multiplyScalar(300),
+        vel: dir.clone().multiplyScalar(920),
         age: 0,
-        maxAge: 1.8,
-        hitRadius: 3.2,
+        maxAge: 2.0,
+        hitRadius: 11.0,
         damage,
-        impulseStrength: 26,
-        splashRadius: 120.0,
+        impulseStrength: 80,
+        splashRadius: 420.0,
         accentHex,
       });
       return;
     }
 
     // 7. Black Hole: spawns persistent gravitational singularity pulling planets & devouring debris
-    const hit = this.raycastIntactPlanet(origin, dir, 1100, planets, isPlanetIntact, 5.5);
+    const hit = this.raycastIntactPlanet(origin, dir, 4400, planets, isPlanetIntact, 20.0);
     const spawnPos = hit
-      ? hit.point.clone().addScaledVector(dir, -10.0)
-      : origin.clone().addScaledVector(dir, 160);
+      ? hit.point.clone().addScaledVector(dir, -38.0)
+      : origin.clone().addScaledVector(dir, 580);
 
     // Cap simultaneous black holes to 3 for crisp visuals & software WebGL budget
     if (this.blackHoles.length >= 3) {
@@ -484,12 +484,12 @@ export class OrbitalWeaponSystem {
       outerRingMesh,
       coreMesh,
       pos: spawnPos,
-      vel: hit ? new THREE.Vector3() : dir.clone().multiplyScalar(36),
+      vel: hit ? new THREE.Vector3() : dir.clone().multiplyScalar(120),
       age: 0,
       duration: 4.8,
-      eventHorizon: 16,
-      pullRange: 210,
-      pullStrength: 130,
+      eventHorizon: 52,
+      pullRange: 760,
+      pullStrength: 420,
       dps: damage,
     });
   }
