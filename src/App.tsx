@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ControlDock } from './components/ControlDock';
 import { OrreryViewport, type OrbitalWeaponActions } from './components/OrreryViewport';
+import { PerfOverlay } from './components/PerfOverlay';
 import { ThumbMovePad } from './components/ThumbMovePad';
 import { TopBar } from './components/TopBar';
 import { MobileFireButton, WeaponSidebar } from './components/WeaponSidebar';
@@ -45,6 +46,7 @@ export default function App() {
   const [returnedPlanetId, setReturnedPlanetId] = useState<string | null>(null);
   const [proximityApproach, setProximityApproach] = useState<ProximityApproach | null>(null);
   const [entryFlashOpacity, setEntryFlashOpacity] = useState(0);
+  const [showPerfOverlay, setShowPerfOverlay] = useState(false);
 
   const movePadHandlerRef = useRef<((f: number, r: number, v?: number) => void) | null>(null);
   const weaponActionsRef = useRef<OrbitalWeaponActions | null>(null);
@@ -170,6 +172,10 @@ export default function App() {
       }
       if (e.key === 'm' || e.key === 'M') {
         handleToggleAudioMute();
+        return;
+      }
+      if (e.key === 'p' || e.key === 'P') {
+        setShowPerfOverlay((prev) => !prev);
         return;
       }
       if (viewMode === 'surface') {
@@ -384,6 +390,9 @@ export default function App() {
           />
         </Suspense>
       )}
+
+      {/* Toggleable Renderer Performance Overlay (P key) */}
+      {showPerfOverlay && <PerfOverlay />}
 
       {/* Luminous Volumetric Cloud Mist Veil + Rushing Reentry Streaks during Atmospheric Descent */}
       {activeVeilOpacity > 0.005 && (

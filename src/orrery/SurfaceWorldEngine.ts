@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import type { PlanetData, StarData } from '../data/systems';
 import { buildVaginaMoonAssembly } from './builders';
 import {
@@ -12,13 +11,17 @@ import {
 import { advanceFootstepCadence } from './audioTheory';
 import { playWeaponSfx } from './sfx';
 import {
-  detectSoftwareWebGL,
   hashString,
   hexToRgb,
   mulberry32,
   scheduleAfterDraw,
   wrapAngleDelta,
 } from './shared';
+import {
+  attachRenderer,
+  beginRendererFrame,
+  detachRenderer,
+} from './sharedRenderer';
 import { SurfaceWeaponFx } from './surfaceWeaponsFx';
 import { FirstPersonWeaponViewmodel } from './weaponViewmodel';
 import {
@@ -147,6 +150,23 @@ function createTileableNoise(seed: number, gridSize = 48) {
   return { fbm, sample, rand };
 }
 
+const terrainTextureCache = new Map<
+  string,
+  { map: THREE.CanvasTexture; normalMap: THREE.CanvasTexture; roughnessMap: THREE.CanvasTexture }
+>();
+const plazaTextureCache = new Map<
+  string,
+  { map: THREE.CanvasTexture; bumpMap: THREE.CanvasTexture }
+>();
+const suitTextureCache = new Map<
+  string,
+  { map: THREE.CanvasTexture; bumpMap: THREE.CanvasTexture }
+>();
+const pantsTextureCache = new Map<string, THREE.CanvasTexture>();
+const faceTextureCache = new Map<string, THREE.CanvasTexture>();
+const visorTextureCache = new Map<number, THREE.CanvasTexture>();
+const packTextureCache = new Map<number, THREE.CanvasTexture>();
+
 function createTerrainTextures(
   planet: PlanetData,
   maxAnisotropy: number
@@ -155,6 +175,9 @@ function createTerrainTextures(
   normalMap: THREE.CanvasTexture;
   roughnessMap: THREE.CanvasTexture;
 } {
+  const cacheKey = `${planet.id}:${maxAnisotropy}`;
+  const cached = terrainTextureCache.get(cacheKey);
+  if (cached) return cached;
   const size = 256;
   const seed = hashString(planet.id + ':ground-v2');
   const { fbm, sample, rand } = createTileableNoise(seed, 48);
@@ -336,13 +359,18 @@ function createTerrainTextures(
   roughnessMap.repeat.set(14, 14);
   roughnessMap.anisotropy = maxAnisotropy;
 
-  return { map, normalMap, roughnessMap };
+  const result = { map, normalMap, roughnessMap };
+  terrainTextureCache.set(cacheKey, result);
+  return result;
 }
 
 function createPlazaTextures(maxAnisotropy: number): {
   map: THREE.CanvasTexture;
   bumpMap: THREE.CanvasTexture;
 } {
+  const cacheKey = `${maxAnisotropy}`;
+  const cached = plazaTextureCache.get(cacheKey);
+  if (cached) return cached;
   const size = 256;
   const rand = mulberry32(4207);
 
@@ -417,7 +445,9 @@ function createPlazaTextures(maxAnisotropy: number): {
   const bumpMap = new THREE.CanvasTexture(bCanvas);
   bumpMap.anisotropy = maxAnisotropy;
 
-  return { map, bumpMap };
+  const result = { map, bumpMap };
+  plazaTextureCache.set(cacheKey, result);
+  return result;
 }
 
 function createSuitTextures(
@@ -425,6 +455,9 @@ function createSuitTextures(
   isEva: boolean,
   maxAnisotropy: number
 ): { map: THREE.CanvasTexture; bumpMap: THREE.CanvasTexture } {
+  const cacheKey = `${baseHex}:${isEva}:${maxAnisotropy}`;
+  const cached = suitTextureCache.get(cacheKey);
+  if (cached) return cached;
   const w = 256;
   const h = 256;
   const canvas = document.createElement('canvas');
@@ -522,7 +555,9 @@ function createSuitTextures(
   map.anisotropy = maxAnisotropy;
   const bumpMap = new THREE.CanvasTexture(bCanvas);
   bumpMap.anisotropy = maxAnisotropy;
-  return { map, bumpMap };
+  const result = { map, bumpMap };
+  suitTextureCache.set(cacheKey, result);
+  return result;
 }
 
 function createPantsTexture(
@@ -530,6 +565,9 @@ function createPantsTexture(
   isEva: boolean,
   maxAnisotropy: number
 ): THREE.CanvasTexture {
+  const cacheKey = `${baseHex}:${isEva}:${maxAnisotropy}`;
+  const cached = pantsTextureCache.get(cacheKey);
+  if (cached) return cached;
   const w = 128;
   const h = 128;
   const canvas = document.createElement('canvas');
@@ -558,6 +596,7 @@ function createPantsTexture(
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = maxAnisotropy;
+  pantsTextureCache.set(cacheKey, tex);
   return tex;
 }
 
@@ -566,6 +605,9 @@ function createFaceTexture(
   seedIdx: number,
   maxAnisotropy: number
 ): THREE.CanvasTexture {
+  const cacheKey = `${skinHex}:${seedIdx}:${maxAnisotropy}`;
+  const cached = faceTextureCache.get(cacheKey);
+  if (cached) return cached;
   const w = 256;
   const h = 128;
   const canvas = document.createElement('canvas');
@@ -646,10 +688,13 @@ function createFaceTexture(
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = maxAnisotropy;
+  faceTextureCache.set(cacheKey, tex);
   return tex;
 }
 
 function createVisorTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const cached = visorTextureCache.get(maxAnisotropy);
+  if (cached) return cached;
   const w = 128;
   const h = 128;
   const canvas = document.createElement('canvas');
@@ -681,10 +726,13 @@ function createVisorTexture(maxAnisotropy: number): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = maxAnisotropy;
+  visorTextureCache.set(maxAnisotropy, tex);
   return tex;
 }
 
 function createPackTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const cached = packTextureCache.get(maxAnisotropy);
+  if (cached) return cached;
   const w = 128;
   const h = 128;
   const canvas = document.createElement('canvas');
@@ -719,6 +767,7 @@ function createPackTexture(maxAnisotropy: number): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = maxAnisotropy;
+  packTextureCache.set(maxAnisotropy, tex);
   return tex;
 }
 
@@ -987,7 +1036,7 @@ export class SurfaceWorldEngine {
     this.planet = planet;
     this.star = star;
     this.callbacks = callbacks;
-    this.isSoftwareGl = detectSoftwareWebGL();
+    this.isSoftwareGl = false;
     this.seedOffset = (hashString(planet.id) % 1000) * 0.13;
     this.isGasGiant =
       planet.surfaceStyle === 'jupiter' ||
@@ -1031,27 +1080,21 @@ export class SurfaceWorldEngine {
     const width = this.container.clientWidth || window.innerWidth;
     const height = this.container.clientHeight || window.innerHeight;
 
-    try {
-      this.renderer = new THREE.WebGLRenderer({
-        antialias: !this.isSoftwareGl,
-        powerPreference: 'high-performance',
-      });
-    } catch {
+    const attached = attachRenderer(this.container, {
+      mode: 'Surface',
+      shadows: true,
+      exposure: 1.08,
+      onContextLost: this.handleContextLost,
+      onContextRestored: this.handleContextRestored,
+    });
+    if (!attached) {
       this.callbacks.onWebGLStatusChange?.('unsupported');
       return;
     }
-
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5)
-    );
-    this.renderer.setSize(width, height);
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.domElement.style.touchAction = 'none';
-    this.container.appendChild(this.renderer.domElement);
+    this.renderer = attached.renderer;
+    this.envTexture = attached.envTexture;
+    this.isSoftwareGl = attached.isSoftwareGl;
+    this.renderer.domElement.style.cursor = 'grab';
 
     const sky = createSkyPalette(this.planet, this.star);
 
@@ -1059,11 +1102,8 @@ export class SurfaceWorldEngine {
     this.scene.background = sky.fog.clone();
     this.scene.fog = new THREE.FogExp2(sky.fog.getHex(), 0.0115);
 
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.envTexture = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     this.scene.environment = this.envTexture;
     this.scene.environmentIntensity = 0.52;
-    pmrem.dispose();
 
     this.camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 450);
     const startY = this.groundHeightAt(0, 18) + EYE_HEIGHT;
@@ -1499,7 +1539,7 @@ export class SurfaceWorldEngine {
       const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
       terrainMesh.receiveShadow = !this.isSoftwareGl;
       this.scene.add(terrainMesh);
-      this.disposables.push(terrainGeo, map, normalMap, roughnessMap, terrainMat);
+      this.disposables.push(terrainGeo, terrainMat);
 
       // Optional shimmering ocean / lava plane in low basins
       if (this.planet.surfaceStyle === 'earth' || this.planet.surfaceStyle === 'ocean') {
@@ -1563,8 +1603,6 @@ export class SurfaceWorldEngine {
     this.scene.add(plazaRing);
     this.disposables.push(
       plazaGeo,
-      plazaTex.map,
-      plazaTex.bumpMap,
       plazaMat,
       plazaRingGeo,
       plazaRingMat
@@ -1659,69 +1697,74 @@ export class SurfaceWorldEngine {
       shadowPlaneGeo
     );
 
-    for (const spec of domeSpecs) {
-      const group = new THREE.Group();
+    const domeCount = domeSpecs.length;
+    const shadowsInst = new THREE.InstancedMesh(shadowPlaneGeo, shadowMat, domeCount);
+    const plinthsInst = new THREE.InstancedMesh(plinthGeo, darkMetalMat, domeCount);
+    plinthsInst.castShadow = !this.isSoftwareGl;
+    plinthsInst.receiveShadow = !this.isSoftwareGl;
+    const coresInst = new THREE.InstancedMesh(coreGeo, warmGlowMat, domeCount);
+    const domesInst = new THREE.InstancedMesh(domeShellGeo, glassMat, domeCount);
+    domesInst.renderOrder = 3;
+    const ribsInst = new THREE.InstancedMesh(ribGeo, hullMat, domeCount * 3);
+    ribsInst.castShadow = !this.isSoftwareGl;
+    const airlocksInst = new THREE.InstancedMesh(airlockGeo, hullMat, domeCount);
+    airlocksInst.castShadow = !this.isSoftwareGl;
+    const doorsInst = new THREE.InstancedMesh(doorGlowGeo, warmGlowMat, domeCount);
+    const mastsInst = new THREE.InstancedMesh(mastGeo, brassAccentMat, domeCount);
+
+    const parentHelper = new THREE.Object3D();
+    const childHelper = new THREE.Object3D();
+    const worldMat = new THREE.Matrix4();
+
+    const setPartMatrix = (
+      inst: THREE.InstancedMesh,
+      index: number,
+      px: number,
+      py: number,
+      pz: number,
+      ry = 0
+    ) => {
+      childHelper.position.set(px, py, pz);
+      childHelper.rotation.set(0, ry, 0);
+      childHelper.scale.setScalar(1);
+      childHelper.updateMatrix();
+      worldMat.multiplyMatrices(parentHelper.matrix, childHelper.matrix);
+      inst.setMatrixAt(index, worldMat);
+    };
+
+    for (let dIdx = 0; dIdx < domeCount; dIdx++) {
+      const spec = domeSpecs[dIdx];
       const gy = this.groundHeightAt(spec.x, spec.z);
-      group.position.set(spec.x, gy, spec.z);
-      group.rotation.y = spec.rotY;
-      group.scale.setScalar(spec.scale);
+      parentHelper.position.set(spec.x, gy, spec.z);
+      parentHelper.rotation.set(0, spec.rotY, 0);
+      parentHelper.scale.setScalar(spec.scale);
+      parentHelper.updateMatrix();
 
-      // Contact shadow
-      const sh = new THREE.Mesh(shadowPlaneGeo, shadowMat);
-      sh.position.y = 0.04;
-      group.add(sh);
-
-      // 1. Foundation plinth (bottom-center flush with ground)
-      const plinth = new THREE.Mesh(plinthGeo, darkMetalMat);
-      plinth.position.y = 0.45;
-      plinth.castShadow = !this.isSoftwareGl;
-      plinth.receiveShadow = !this.isSoftwareGl;
-      group.add(plinth);
-
-      // 2. Interior warm illuminated core floor (shared geometry)
-      const core = new THREE.Mesh(coreGeo, warmGlowMat);
-      core.position.y = 0.95;
-      group.add(core);
-
-      // 3. Glass biodome canopy
-      const dome = new THREE.Mesh(domeShellGeo, glassMat);
-      dome.position.y = 0.9;
-      dome.renderOrder = 3;
-      group.add(dome);
-
-      // 4. Crossed structural ribs
+      // Contact shadow, foundation plinth, core floor, glass dome canopy, airlock, doorway, mast
+      setPartMatrix(shadowsInst, dIdx, 0, 0.04, 0);
+      setPartMatrix(plinthsInst, dIdx, 0, 0.45, 0);
+      setPartMatrix(coresInst, dIdx, 0, 0.95, 0);
+      setPartMatrix(domesInst, dIdx, 0, 0.9, 0);
       for (let rIdx = 0; rIdx < 3; rIdx++) {
-        const rib = new THREE.Mesh(ribGeo, hullMat);
-        rib.position.y = 0.9;
-        rib.rotation.y = (rIdx * Math.PI) / 3;
-        rib.castShadow = !this.isSoftwareGl;
-        group.add(rib);
+        setPartMatrix(ribsInst, dIdx * 3 + rIdx, 0, 0.9, 0, (rIdx * Math.PI) / 3);
       }
+      setPartMatrix(airlocksInst, dIdx, 0, 1.1, 4.1);
+      setPartMatrix(doorsInst, dIdx, 0, 1.05, 5.42);
+      setPartMatrix(mastsInst, dIdx, 0, 5.6, 0);
 
-      // 5. Airlock entrance tunnel + glowing doorway
-      const airlock = new THREE.Mesh(airlockGeo, hullMat);
-      airlock.position.set(0, 1.1, 4.1);
-      airlock.castShadow = !this.isSoftwareGl;
-      group.add(airlock);
-
-      const door = new THREE.Mesh(doorGlowGeo, warmGlowMat);
-      door.position.set(0, 1.05, 5.42);
-      group.add(door);
-
-      // 6. Roof telemetry antenna + rotating dish
-      const mast = new THREE.Mesh(mastGeo, brassAccentMat);
-      mast.position.set(0, 5.6, 0);
-      group.add(mast);
-
+      // Rotating telemetry dish stays as an individual animated pivot
+      const dishMount = new THREE.Group();
+      dishMount.position.set(spec.x, gy, spec.z);
+      dishMount.rotation.y = spec.rotY;
+      dishMount.scale.setScalar(spec.scale);
       const dishPivot = new THREE.Group();
       dishPivot.position.set(0, 6.65, 0);
       const dish = new THREE.Mesh(dishGeo, hullMat);
       dish.rotation.x = Math.PI * 0.35;
       dishPivot.add(dish);
-      group.add(dishPivot);
+      dishMount.add(dishPivot);
       this.radarMeshes.push(dishPivot);
-
-      this.scene.add(group);
+      this.scene.add(dishMount);
 
       // Register solid colliders for habitat dome plinth/shell and protruding airlock tunnel
       this.staticColliders.push({
@@ -1741,6 +1784,23 @@ export class SurfaceWorldEngine {
         topY: gy + 2.35 * spec.scale,
         standable: false,
       });
+    }
+
+    const domeInstancedMeshes = [
+      shadowsInst,
+      plinthsInst,
+      coresInst,
+      domesInst,
+      ribsInst,
+      airlocksInst,
+      doorsInst,
+      mastsInst,
+    ];
+    for (const inst of domeInstancedMeshes) {
+      inst.instanceMatrix.needsUpdate = true;
+      inst.computeBoundingSphere();
+      this.scene.add(inst);
+      this.disposables.push(inst);
     }
 
     // Central Observatory Beacon Monument (composite 5-part spire at center of plaza)
@@ -2054,7 +2114,6 @@ export class SurfaceWorldEngine {
     const pantsTex = createPantsTexture(pantsColor, needsEvaSuit, maxAnisotropy);
     const visorTex = createVisorTexture(maxAnisotropy);
     const packTex = createPackTexture(maxAnisotropy);
-    this.disposables.push(pantsTex, visorTex, packTex);
 
     const pantsMat = new THREE.MeshStandardMaterial({
       map: pantsTex,
@@ -2107,7 +2166,7 @@ export class SurfaceWorldEngine {
         roughness: needsEvaSuit ? 0.54 : 0.76,
         metalness: needsEvaSuit ? 0.14 : 0.04,
       });
-      this.disposables.push(map, bumpMap, sleeveMat, torsoMat);
+      this.disposables.push(sleeveMat, torsoMat);
       return { torsoMat, sleeveMat };
     });
 
@@ -2122,7 +2181,7 @@ export class SurfaceWorldEngine {
         color: new THREE.Color(needsEvaSuit ? '#475569' : hex),
         roughness: 0.66,
       });
-      this.disposables.push(faceTex, faceMat, handMat);
+      this.disposables.push(faceMat, handMat);
       return { faceMat, handMat };
     });
 
@@ -3541,6 +3600,7 @@ export class SurfaceWorldEngine {
       this.aimPointerNdc.y
     );
 
+    beginRendererFrame();
     this.renderer.render(this.scene, this.camera);
     this.weaponViewmodel.render(this.renderer);
     if (this.activeWeapon !== 'none') {
@@ -3595,8 +3655,6 @@ export class SurfaceWorldEngine {
     dom.addEventListener('pointercancel', this.handlePointerUp);
     dom.addEventListener('wheel', this.handleWheel, { passive: false });
     dom.addEventListener('contextmenu', this.handleContextMenu);
-    dom.addEventListener('webglcontextlost', this.handleContextLost);
-    dom.addEventListener('webglcontextrestored', this.handleContextRestored);
   }
 
   private handlePointerLockChange = (): void => {
@@ -3922,8 +3980,6 @@ export class SurfaceWorldEngine {
       dom.removeEventListener('pointercancel', this.handlePointerUp);
       dom.removeEventListener('wheel', this.handleWheel);
       dom.removeEventListener('contextmenu', this.handleContextMenu);
-      dom.removeEventListener('webglcontextlost', this.handleContextLost);
-      dom.removeEventListener('webglcontextrestored', this.handleContextRestored);
     }
 
     this.weaponFx?.dispose();
@@ -3931,12 +3987,7 @@ export class SurfaceWorldEngine {
     for (const item of this.disposables) {
       item.dispose();
     }
-    this.envTexture?.dispose();
-    if (this.renderer) {
-      this.renderer.dispose();
-      if (this.renderer.domElement.parentNode === this.container) {
-        this.container.removeChild(this.renderer.domElement);
-      }
-    }
+    this.disposables.length = 0;
+    detachRenderer(this.container);
   }
 }

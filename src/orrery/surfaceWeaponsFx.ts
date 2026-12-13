@@ -1,77 +1,27 @@
 import * as THREE from 'three';
-
-interface SurfaceBolt {
-  mesh: THREE.Mesh;
-  mat: THREE.MeshBasicMaterial;
-  pos: THREE.Vector3;
-  vel: THREE.Vector3;
-  age: number;
-  maxAge: number;
-  impulse: number;
-  splashRadius: number;
-}
-
-interface SurfaceRingFx {
-  mesh: THREE.Mesh;
-  mat: THREE.MeshBasicMaterial;
-  age: number;
-  duration: number;
-  startScale: number;
-  endScale: number;
-  maxOpacity: number;
-}
-
-interface SurfaceBeamFx {
-  mesh: THREE.Group;
-  coreMat: THREE.MeshBasicMaterial;
-  sheathMat: THREE.MeshBasicMaterial;
-  age: number;
-  duration: number;
-}
-
-interface SurfaceVortexOrb {
-  mesh: THREE.Group;
-  ringMesh: THREE.Mesh;
-  pos: THREE.Vector3;
-  vel: THREE.Vector3;
-  age: number;
-  duration: number;
-  radius: number;
-  impulse: number;
-}
-
-interface SurfaceSkyMeteor {
-  mesh: THREE.Group;
-  pos: THREE.Vector3;
-  vel: THREE.Vector3;
-  age: number;
-  maxAge: number;
-  radius: number;
-  impulse: number;
-}
-
-interface SurfaceAntiGravField {
-  mesh: THREE.Group;
-  domeMat: THREE.MeshBasicMaterial;
-  ringMesh: THREE.Mesh;
-  pos: THREE.Vector3;
-  age: number;
-  duration: number;
-  radius: number;
-}
+import {
+  createSurfaceFxPools,
+  type PooledSurfaceAntiGravField,
+  type PooledSurfaceBeam,
+  type PooledSurfaceBolt,
+  type PooledSurfaceRing,
+  type PooledSurfaceSkyMeteor,
+  type PooledSurfaceVortexOrb,
+} from './fxPool';
 
 const _up = new THREE.Vector3(0, 1, 0);
 const _dir = new THREE.Vector3();
 const _mid = new THREE.Vector3();
+const _startPos = new THREE.Vector3();
 
 export class SurfaceWeaponFx {
   private scene: THREE.Scene;
-  private bolts: SurfaceBolt[] = [];
-  private rings: SurfaceRingFx[] = [];
-  private beams: SurfaceBeamFx[] = [];
-  private vortexOrbs: SurfaceVortexOrb[] = [];
-  private antiGravFields: SurfaceAntiGravField[] = [];
-  private meteors: SurfaceSkyMeteor[] = [];
+  private bolts: PooledSurfaceBolt[] = [];
+  private rings: PooledSurfaceRing[] = [];
+  private beams: PooledSurfaceBeam[] = [];
+  private vortexOrbs: PooledSurfaceVortexOrb[] = [];
+  private antiGravFields: PooledSurfaceAntiGravField[] = [];
+  private meteors: PooledSurfaceSkyMeteor[] = [];
 
   private boltGeo = new THREE.CylinderGeometry(0.045, 0.09, 0.95, 8);
   private ringGeo = new THREE.RingGeometry(0.76, 1.0, 32);
@@ -83,9 +33,22 @@ export class SurfaceWeaponFx {
   private meteorRockGeo = new THREE.DodecahedronGeometry(0.68, 0);
   private meteorGlowGeo = new THREE.SphereGeometry(0.95, 12, 10);
 
+  private pools: ReturnType<typeof createSurfaceFxPools>;
+
   constructor(scene: THREE.Scene) {
     this.scene = scene;
     this.ringGeo.rotateX(-Math.PI / 2);
+    this.pools = createSurfaceFxPools({
+      boltGeo: this.boltGeo,
+      ringGeo: this.ringGeo,
+      beamCoreGeo: this.beamCoreGeo,
+      beamSheathGeo: this.beamSheathGeo,
+      vortexCoreGeo: this.vortexCoreGeo,
+      vortexRingGeo: this.vortexRingGeo,
+      antiGravDomeGeo: this.antiGravDomeGeo,
+      meteorRockGeo: this.meteorRockGeo,
+      meteorGlowGeo: this.meteorGlowGeo,
+    });
   }
 
   public spawnPulseBolt(
@@ -96,112 +59,51 @@ export class SurfaceWeaponFx {
     colorHex = 0x38bdf8,
     speed = 48
   ): void {
-    const mat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      transparent: true,
-      opacity: 0.96,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(this.boltGeo, mat);
-    mesh.position.copy(origin);
+    const b = this.pools.bolts.acquire();
+    b.mat.color.setHex(colorHex);
+    b.mat.opacity = 0.96;
+    b.mesh.position.copy(origin);
     _dir.copy(direction).normalize();
-    mesh.quaternion.setFromUnitVectors(_up, _dir);
-    this.scene.add(mesh);
-
-    this.bolts.push({
-      mesh,
-      mat,
-      pos: origin.clone(),
-      vel: _dir.clone().multiplyScalar(speed),
-      age: 0,
-      maxAge: 1.5,
-      impulse,
-      splashRadius,
-    });
+    b.mesh.quaternion.setFromUnitVectors(_up, _dir);
+    b.pos.copy(origin);
+    b.vel.copy(_dir).multiplyScalar(speed);
+    b.maxAge = 1.5;
+    b.impulse = impulse;
+    b.splashRadius = splashRadius;
+    this.scene.add(b.mesh);
+    this.bolts.push(b);
   }
 
   public spawnAntiGravField(center: THREE.Vector3, radius: number): void {
     if (this.antiGravFields.length >= 2) {
       const old = this.antiGravFields.shift()!;
-      this.disposeGroup(old.mesh);
+      this.pools.antiGravFields.release(old);
     }
 
-    const group = new THREE.Group();
-    const domeMat = new THREE.MeshBasicMaterial({
-      color: 0x34d399,
-      transparent: true,
-      opacity: 0.2,
-      wireframe: true,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const dome = new THREE.Mesh(this.antiGravDomeGeo, domeMat);
-    dome.scale.setScalar(radius * 0.62);
-
-    const ringMesh = new THREE.Mesh(
-      this.ringGeo,
-      new THREE.MeshBasicMaterial({
-        color: 0x6ee7b7,
-        transparent: true,
-        opacity: 0.72,
-        side: THREE.DoubleSide,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    ringMesh.scale.setScalar(radius * 0.62);
-    ringMesh.position.y = 0.14;
-
-    group.add(dome, ringMesh);
-    group.position.copy(center);
-    this.scene.add(group);
-
-    this.antiGravFields.push({
-      mesh: group,
-      domeMat,
-      ringMesh,
-      pos: center.clone(),
-      age: 0,
-      duration: 3.6,
-      radius,
-    });
+    const field = this.pools.antiGravFields.acquire();
+    field.domeMesh.scale.setScalar(radius * 0.62);
+    field.ringMesh.scale.setScalar(radius * 0.62);
+    field.ringMesh.position.y = 0.14;
+    field.mesh.position.copy(center);
+    field.pos.copy(center);
+    field.duration = 3.6;
+    field.radius = radius;
+    this.scene.add(field.mesh);
+    this.antiGravFields.push(field);
   }
 
   public spawnCryoBeam(origin: THREE.Vector3, endPoint: THREE.Vector3): void {
-    const group = new THREE.Group();
-    const coreMat = new THREE.MeshBasicMaterial({
-      color: 0xe0f2fe,
-      transparent: true,
-      opacity: 0.95,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const sheathMat = new THREE.MeshBasicMaterial({
-      color: 0x22d3ee,
-      transparent: true,
-      opacity: 0.55,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    group.add(new THREE.Mesh(this.beamCoreGeo, coreMat), new THREE.Mesh(this.beamSheathGeo, sheathMat));
-
+    const beam = this.pools.beams.acquire();
     _dir.subVectors(endPoint, origin);
     const len = Math.max(0.1, _dir.length());
     _mid.addVectors(origin, endPoint).multiplyScalar(0.5);
-    group.position.copy(_mid);
+    beam.mesh.position.copy(_mid);
     _dir.divideScalar(len);
-    group.quaternion.setFromUnitVectors(_up, _dir);
-    group.scale.set(1, len, 1);
-    this.scene.add(group);
-
-    this.beams.push({
-      mesh: group,
-      coreMat,
-      sheathMat,
-      age: 0,
-      duration: 0.19,
-    });
+    beam.mesh.quaternion.setFromUnitVectors(_up, _dir);
+    beam.mesh.scale.set(1, len, 1);
+    beam.duration = 0.19;
+    this.scene.add(beam.mesh);
+    this.beams.push(beam);
   }
 
   public spawnVortexOrb(
@@ -213,85 +115,38 @@ export class SurfaceWeaponFx {
     // Cap active vortex orbs at 2 for clarity and performance
     if (this.vortexOrbs.length >= 2) {
       const old = this.vortexOrbs.shift()!;
-      this.disposeGroup(old.mesh);
+      this.pools.vortexOrbs.release(old);
     }
 
-    const group = new THREE.Group();
-    const core = new THREE.Mesh(
-      this.vortexCoreGeo,
-      new THREE.MeshBasicMaterial({ color: 0x1e063a })
-    );
-    const ring = new THREE.Mesh(
-      this.vortexRingGeo,
-      new THREE.MeshBasicMaterial({
-        color: 0xc084fc,
-        transparent: true,
-        opacity: 0.92,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    ring.rotation.x = Math.PI * 0.35;
-    group.add(core, ring);
-    group.position.copy(origin);
-    this.scene.add(group);
-
+    const vo = this.pools.vortexOrbs.acquire();
+    vo.mesh.position.copy(origin);
     _dir.copy(direction).normalize();
-    this.vortexOrbs.push({
-      mesh: group,
-      ringMesh: ring,
-      pos: origin.clone(),
-      vel: _dir.clone().multiplyScalar(24),
-      age: 0,
-      duration: 2.6,
-      radius,
-      impulse,
-    });
+    vo.pos.copy(origin);
+    vo.vel.copy(_dir).multiplyScalar(24);
+    vo.duration = 2.6;
+    vo.radius = radius;
+    vo.impulse = impulse;
+    this.scene.add(vo.mesh);
+    this.vortexOrbs.push(vo);
   }
 
   public spawnSkyMeteor(targetPos: THREE.Vector3, radius: number, impulse: number): void {
-    const startPos = new THREE.Vector3(
+    _startPos.set(
       targetPos.x + (Math.random() - 0.5) * 9,
       targetPos.y + 26,
       targetPos.z + (Math.random() - 0.5) * 9
     );
 
-    const group = new THREE.Group();
-    const rock = new THREE.Mesh(
-      this.meteorRockGeo,
-      new THREE.MeshStandardMaterial({
-        color: 0x451a03,
-        roughness: 0.85,
-        emissive: 0xf97316,
-        emissiveIntensity: 2.1,
-      })
-    );
-    const glow = new THREE.Mesh(
-      this.meteorGlowGeo,
-      new THREE.MeshBasicMaterial({
-        color: 0xfb923c,
-        transparent: true,
-        opacity: 0.48,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    group.add(rock, glow);
-    group.position.copy(startPos);
-    this.scene.add(group);
-
+    const meteor = this.pools.meteors.acquire();
+    meteor.mesh.position.copy(_startPos);
+    meteor.pos.copy(_startPos);
     const travelTime = 0.44;
-    const vel = targetPos.clone().sub(startPos).divideScalar(travelTime);
-
-    this.meteors.push({
-      mesh: group,
-      pos: startPos,
-      vel,
-      age: 0,
-      maxAge: 1.2,
-      radius,
-      impulse,
-    });
+    meteor.vel.copy(targetPos).sub(_startPos).divideScalar(travelTime);
+    meteor.maxAge = 1.2;
+    meteor.radius = radius;
+    meteor.impulse = impulse;
+    this.scene.add(meteor.mesh);
+    this.meteors.push(meteor);
   }
 
   public spawnRing(
@@ -306,29 +161,18 @@ export class SurfaceWeaponFx {
     tiltX = 0,
     tiltZ = 0
   ): void {
-    const mat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      transparent: true,
-      opacity: maxOpacity,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(this.ringGeo, mat);
-    mesh.position.set(x, y, z);
-    mesh.rotation.set(tiltX, 0, tiltZ);
-    mesh.scale.setScalar(startScale);
-    this.scene.add(mesh);
-
-    this.rings.push({
-      mesh,
-      mat,
-      age: 0,
-      duration,
-      startScale,
-      endScale,
-      maxOpacity,
-    });
+    const r = this.pools.rings.acquire();
+    r.mat.color.setHex(colorHex);
+    r.mat.opacity = maxOpacity;
+    r.mesh.position.set(x, y, z);
+    r.mesh.rotation.set(tiltX, 0, tiltZ);
+    r.mesh.scale.setScalar(startScale);
+    r.duration = duration;
+    r.startScale = startScale;
+    r.endScale = endScale;
+    r.maxOpacity = maxOpacity;
+    this.scene.add(r.mesh);
+    this.rings.push(r);
   }
 
   public update(
@@ -369,8 +213,7 @@ export class SurfaceWeaponFx {
             0.9
           );
         }
-        this.scene.remove(b.mesh);
-        b.mat.dispose();
+        this.pools.bolts.release(b);
         this.bolts.splice(i, 1);
       }
     }
@@ -383,7 +226,7 @@ export class SurfaceWeaponFx {
       bm.coreMat.opacity = fade * 0.95;
       bm.sheathMat.opacity = fade * 0.55;
       if (bm.age >= bm.duration) {
-        this.disposeGroup(bm.mesh);
+        this.pools.beams.release(bm);
         this.beams.splice(i, 1);
       }
     }
@@ -410,7 +253,7 @@ export class SurfaceWeaponFx {
         this.spawnRing(vo.pos.x, gy + 0.25, vo.pos.z, 0xa855f7, 0.6, vo.radius * 0.85, 0.55, 0.95);
         this.spawnRing(vo.pos.x, vo.pos.y, vo.pos.z, 0xe9d5ff, 0.5, vo.radius * 0.65, 0.45, 0.85);
         onVortexDetonate(vo.pos, vo.radius, vo.impulse);
-        this.disposeGroup(vo.mesh);
+        this.pools.vortexOrbs.release(vo);
         this.vortexOrbs.splice(i, 1);
       }
     }
@@ -428,7 +271,7 @@ export class SurfaceWeaponFx {
 
       if (f.age >= f.duration) {
         this.spawnRing(f.pos.x, f.pos.y + 0.3, f.pos.z, 0x34d399, 0.6, f.radius * 0.8, 0.45, 0.78);
-        this.disposeGroup(f.mesh);
+        this.pools.antiGravFields.release(f);
         this.antiGravFields.splice(i, 1);
       }
     }
@@ -448,7 +291,7 @@ export class SurfaceWeaponFx {
         this.spawnRing(m.pos.x, gy + 0.16, m.pos.z, 0xf97316, 0.6, m.radius * 1.15, 0.62, 0.95);
         this.spawnRing(m.pos.x, gy + 0.72, m.pos.z, 0xfef08a, 0.4, m.radius * 0.85, 0.48, 0.85);
         onMeteorImpact(m.pos, m.radius, m.impulse);
-        this.disposeGroup(m.mesh);
+        this.pools.meteors.release(m);
         this.meteors.splice(i, 1);
       }
     }
@@ -462,43 +305,29 @@ export class SurfaceWeaponFx {
       r.mesh.scale.setScalar(r.startScale + (r.endScale - r.startScale) * ease);
       r.mat.opacity = (1 - t) * r.maxOpacity;
       if (t >= 1) {
-        this.scene.remove(r.mesh);
-        r.mat.dispose();
+        this.pools.rings.release(r);
         this.rings.splice(i, 1);
       }
     }
   }
 
-  private disposeGroup(group: THREE.Group): void {
-    this.scene.remove(group);
-    group.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
-        const mat = obj.material;
-        if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-        else mat.dispose();
-      }
-    });
-  }
-
   public dispose(): void {
-    for (const b of this.bolts) {
-      this.scene.remove(b.mesh);
-      b.mat.dispose();
-    }
+    for (let i = 0; i < this.bolts.length; i++) this.pools.bolts.release(this.bolts[i]);
     this.bolts.length = 0;
-    for (const bm of this.beams) this.disposeGroup(bm.mesh);
+    for (let i = 0; i < this.beams.length; i++) this.pools.beams.release(this.beams[i]);
     this.beams.length = 0;
-    for (const vo of this.vortexOrbs) this.disposeGroup(vo.mesh);
+    for (let i = 0; i < this.vortexOrbs.length; i++) this.pools.vortexOrbs.release(this.vortexOrbs[i]);
     this.vortexOrbs.length = 0;
-    for (const f of this.antiGravFields) this.disposeGroup(f.mesh);
-    this.antiGravFields.length = 0;
-    for (const m of this.meteors) this.disposeGroup(m.mesh);
-    this.meteors.length = 0;
-    for (const r of this.rings) {
-      this.scene.remove(r.mesh);
-      r.mat.dispose();
+    for (let i = 0; i < this.antiGravFields.length; i++) {
+      this.pools.antiGravFields.release(this.antiGravFields[i]);
     }
+    this.antiGravFields.length = 0;
+    for (let i = 0; i < this.meteors.length; i++) this.pools.meteors.release(this.meteors[i]);
+    this.meteors.length = 0;
+    for (let i = 0; i < this.rings.length; i++) this.pools.rings.release(this.rings[i]);
     this.rings.length = 0;
+
+    this.pools.dispose();
 
     this.boltGeo.dispose();
     this.ringGeo.dispose();

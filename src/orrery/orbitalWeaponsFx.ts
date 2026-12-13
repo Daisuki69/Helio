@@ -1,74 +1,15 @@
 import * as THREE from 'three';
 import type { BuiltPlanet } from './builders';
+import {
+  createOrbitalFxPools,
+  MAX_ORBITAL_EJECTA_COUNT,
+  type PooledEjectaBurst,
+  type PooledOrbitalBeam,
+  type PooledOrbitalBlackHole,
+  type PooledOrbitalProjectile,
+  type PooledOrbitalShockwave,
+} from './fxPool';
 import { computeBlackHolePull, type OrbitalWeaponId } from './weaponsAndRagdoll';
-
-interface ActiveBeam {
-  kind: 'beam';
-  mesh: THREE.Group;
-  coreMat: THREE.MeshBasicMaterial;
-  sheathMat: THREE.MeshBasicMaterial;
-  origin: THREE.Vector3;
-  endPoint: THREE.Vector3;
-  elapsed: number;
-  duration: number;
-}
-
-interface ActiveFreeProjectile {
-  kind: 'projectile';
-  weaponId: 'plasma-gatling' | 'railgun' | 'meteor-barrage' | 'homing-swarm' | 'nova-bomb';
-  mesh: THREE.Group;
-  pos: THREE.Vector3;
-  vel: THREE.Vector3;
-  age: number;
-  maxAge: number;
-  hitRadius: number;
-  damage: number;
-  impulseStrength: number;
-  splashRadius: number;
-  accentHex: string;
-  piercing?: boolean;
-  hitIds?: Set<string>;
-  homingSpeed?: number;
-}
-
-interface ImpactEjectaBurst {
-  instanced: THREE.InstancedMesh;
-  material: THREE.MeshBasicMaterial;
-  count: number;
-  pos: Float32Array;
-  vel: Float32Array;
-  scales: Float32Array;
-  age: number;
-  duration: number;
-}
-
-interface ActiveBlackHole {
-  mesh: THREE.Group;
-  ringMesh: THREE.Mesh;
-  outerRingMesh: THREE.Mesh;
-  coreMesh: THREE.Mesh;
-  pos: THREE.Vector3;
-  vel: THREE.Vector3;
-  age: number;
-  duration: number;
-  eventHorizon: number;
-  pullRange: number;
-  pullStrength: number;
-  dps: number;
-}
-
-interface ShockwaveFx {
-  mesh: THREE.Mesh;
-  mat: THREE.ShaderMaterial;
-  flashMesh: THREE.Mesh;
-  flashMat: THREE.MeshBasicMaterial;
-  pos: THREE.Vector3;
-  elapsed: number;
-  duration: number;
-  startRadius: number;
-  maxRadius: number;
-  isSphericalSurface: boolean;
-}
 
 interface ShatteredDebrisField {
   planetId: string;
@@ -101,6 +42,18 @@ const _impactPos = new THREE.Vector3();
 const _dummy = new THREE.Object3D();
 const _color = new THREE.Color();
 const _worldShard = new THREE.Vector3();
+const _boltDir = new THREE.Vector3();
+const _subDir = new THREE.Vector3();
+const _rayPoint = new THREE.Vector3();
+const _endFallback = new THREE.Vector3();
+const _impulseVec = new THREE.Vector3();
+const _zeroVec = new THREE.Vector3(0, 0, 0);
+const _normal = new THREE.Vector3();
+const _ejectDir = new THREE.Vector3();
+const _velDir = new THREE.Vector3();
+const _curDir = new THREE.Vector3();
+const _c1 = new THREE.Color();
+const _c2 = new THREE.Color();
 
 function createIrregularCrustShardGeometry(): THREE.BufferGeometry {
   const geo = new THREE.DodecahedronGeometry(1, 1);
@@ -160,11 +113,11 @@ export interface PlanetHitCallback {
 
 export class OrbitalWeaponSystem {
   private scene: THREE.Scene;
-  private beams: ActiveBeam[] = [];
-  private projectiles: ActiveFreeProjectile[] = [];
-  private ejectaBursts: ImpactEjectaBurst[] = [];
-  private blackHoles: ActiveBlackHole[] = [];
-  private shockwaves: ShockwaveFx[] = [];
+  private beams: PooledOrbitalBeam[] = [];
+  private projectiles: PooledOrbitalProjectile[] = [];
+  private ejectaBursts: PooledEjectaBurst[] = [];
+  private blackHoles: PooledOrbitalBlackHole[] = [];
+  private shockwaves: PooledOrbitalShockwave[] = [];
   private debrisByPlanet = new Map<string, ShatteredDebrisField>();
   private crackHalos = new Map<string, { mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial }>();
   private gatlingSide = 1;
@@ -186,8 +139,26 @@ export class OrbitalWeaponSystem {
   private dustSpriteTex = createSoftDustSpriteTexture();
   private fallbackCoreGlowGeo = new THREE.SphereGeometry(1.018, 20, 16);
 
+  private pools: ReturnType<typeof createOrbitalFxPools>;
+
   constructor(scene: THREE.Scene) {
     this.scene = scene;
+    this.pools = createOrbitalFxPools({
+      beamCoreGeo: this.beamCoreGeo,
+      beamSheathGeo: this.beamSheathGeo,
+      boltGeo: this.boltGeo,
+      missileGeo: this.missileGeo,
+      slugGeo: this.slugGeo,
+      meteorGeo: this.meteorGeo,
+      warheadCoreGeo: this.warheadCoreGeo,
+      warheadRingGeo: this.warheadRingGeo,
+      vortexCoreGeo: this.vortexCoreGeo,
+      vortexRingGeo: this.vortexRingGeo,
+      vortexOuterGeo: this.vortexOuterGeo,
+      shockSphereGeo: this.shockSphereGeo,
+      flashSphereGeo: this.flashSphereGeo,
+      shardGeo: this.shardGeo,
+    });
   }
 
   public getActiveBlackHoleCount(): number {
@@ -209,60 +180,46 @@ export class OrbitalWeaponSystem {
     cursorRayOrigin?: THREE.Vector3,
     cursorRayDir?: THREE.Vector3
   ): void {
-    const dir = direction.clone().normalize();
-    _right.crossVectors(dir, _up);
+    _dir.copy(direction).normalize();
+    _right.crossVectors(_dir, _up);
     if (_right.lengthSq() < 0.0001) _right.set(1, 0, 0);
     _right.normalize();
-    _orthoUp.crossVectors(_right, dir).normalize();
+    _orthoUp.crossVectors(_right, _dir).normalize();
 
     // 1. Solar Laser & Cryo Freeze Ray: precision continuous beams landing pixel-accurately under cursor!
     if (weaponId === 'solar-lance' || weaponId === 'cryo-ray') {
       const isCryo = weaponId === 'cryo-ray';
       const rayStart = cursorRayOrigin ?? origin;
-      const rayVec = cursorRayDir ?? dir;
+      const rayVec = cursorRayDir ?? _dir;
       const hit = this.raycastIntactPlanet(rayStart, rayVec, 7200, planets, isPlanetIntact, 0.3);
-      const endPoint = hit ? hit.point : rayStart.clone().addScaledVector(rayVec, 6400);
 
-      const group = new THREE.Group();
-      const coreMat = new THREE.MeshBasicMaterial({
-        color: isCryo ? 0xecfeff : 0xfff7cc,
-        transparent: true,
-        opacity: 0.96,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      });
-      const sheathMat = new THREE.MeshBasicMaterial({
-        color: isCryo ? 0x38bdf8 : 0xf97316,
-        transparent: true,
-        opacity: isCryo ? 0.68 : 0.65,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      });
-      group.add(new THREE.Mesh(this.beamCoreGeo, coreMat), new THREE.Mesh(this.beamSheathGeo, sheathMat));
-      this.scene.add(group);
-
-      const beam: ActiveBeam = {
-        kind: 'beam',
-        mesh: group,
-        coreMat,
-        sheathMat,
-        origin: origin.clone(),
-        endPoint,
-        elapsed: 0,
-        duration: 0.19,
-      };
+      const beam = this.pools.beams.acquire();
+      beam.coreMat.color.setHex(isCryo ? 0xecfeff : 0xfff7cc);
+      beam.coreMat.opacity = 0.96;
+      beam.sheathMat.color.setHex(isCryo ? 0x38bdf8 : 0xf97316);
+      beam.sheathMat.opacity = isCryo ? 0.68 : 0.65;
+      beam.origin.copy(origin);
+      if (hit) {
+        beam.endPoint.copy(hit.point);
+      } else {
+        _endFallback.copy(rayStart).addScaledVector(rayVec, 6400);
+        beam.endPoint.copy(_endFallback);
+      }
+      beam.duration = 0.19;
       this.alignBeam(beam);
+      this.scene.add(beam.mesh);
       this.beams.push(beam);
 
       if (hit) {
+        _impulseVec.copy(_dir).multiplyScalar(0.28);
         onHitPlanet(
           hit.planet,
           weaponId,
           damage,
           accentHex,
-          isCryo ? new THREE.Vector3() : dir.clone().multiplyScalar(0.28),
+          isCryo ? _zeroVec : _impulseVec,
           hit.point,
-          dir
+          _dir
         );
       }
       return;
@@ -273,81 +230,44 @@ export class OrbitalWeaponSystem {
       this.gatlingSide *= -1;
       const spreadX = (Math.random() - 0.5) * 0.028;
       const spreadY = (Math.random() - 0.5) * 0.028;
-      const boltDir = dir
-        .clone()
+      _boltDir
+        .copy(_dir)
         .addScaledVector(_right, spreadX)
         .addScaledVector(_orthoUp, spreadY)
         .normalize();
 
-      const spawnPos = origin.clone().addScaledVector(_right, this.gatlingSide * 0.95);
-      const group = new THREE.Group();
-      const mat = new THREE.MeshBasicMaterial({
-        color: 0x22d3ee,
-        transparent: true,
-        opacity: 0.98,
-        blending: THREE.AdditiveBlending,
-      });
-      group.add(new THREE.Mesh(this.boltGeo, mat));
-      group.position.copy(spawnPos);
-      group.quaternion.setFromUnitVectors(_up, boltDir);
-      this.scene.add(group);
-
-      this.projectiles.push({
-        kind: 'projectile',
-        weaponId,
-        mesh: group,
-        pos: spawnPos,
-        vel: boltDir.multiplyScalar(1550),
-        age: 0,
-        maxAge: 2.6,
-        hitRadius: 7.5,
-        damage,
-        impulseStrength: 28,
-        splashRadius: 0,
-        accentHex,
-      });
+      const pr = this.pools.projectiles['plasma-gatling'].acquire();
+      pr.pos.copy(origin).addScaledVector(_right, this.gatlingSide * 0.95);
+      pr.vel.copy(_boltDir).multiplyScalar(1550);
+      pr.mesh.position.copy(pr.pos);
+      pr.mesh.quaternion.setFromUnitVectors(_up, _boltDir);
+      pr.maxAge = 2.6;
+      pr.hitRadius = 7.5;
+      pr.damage = damage;
+      pr.impulseStrength = 28;
+      pr.splashRadius = 0;
+      pr.accentHex = accentHex;
+      this.scene.add(pr.mesh);
+      this.projectiles.push(pr);
       return;
     }
 
     // 3. Railgun: piercing hypervelocity lance that punches straight through multiple planets
     if (weaponId === 'railgun') {
-      const group = new THREE.Group();
-      const slugMat = new THREE.MeshBasicMaterial({
-        color: 0x7dd3fc,
-        transparent: true,
-        opacity: 0.98,
-        blending: THREE.AdditiveBlending,
-      });
-      const haloMat = new THREE.MeshBasicMaterial({
-        color: 0xe0f2fe,
-        transparent: true,
-        opacity: 0.9,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      });
-      const halo = new THREE.Mesh(this.warheadCoreGeo, haloMat);
-      halo.scale.setScalar(0.75);
-      group.add(new THREE.Mesh(this.slugGeo, slugMat), halo);
-      group.position.copy(origin);
-      group.quaternion.setFromUnitVectors(_up, dir);
-      this.scene.add(group);
-
-      this.projectiles.push({
-        kind: 'projectile',
-        weaponId,
-        mesh: group,
-        pos: origin.clone(),
-        vel: dir.clone().multiplyScalar(2200),
-        age: 0,
-        maxAge: 2.4,
-        hitRadius: 10.0,
-        damage,
-        impulseStrength: 68,
-        splashRadius: 0,
-        accentHex,
-        piercing: true,
-        hitIds: new Set<string>(),
-      });
+      const pr = this.pools.projectiles.railgun.acquire();
+      pr.pos.copy(origin);
+      pr.vel.copy(_dir).multiplyScalar(2200);
+      pr.mesh.position.copy(origin);
+      pr.mesh.quaternion.setFromUnitVectors(_up, _dir);
+      pr.maxAge = 2.4;
+      pr.hitRadius = 10.0;
+      pr.damage = damage;
+      pr.impulseStrength = 68;
+      pr.splashRadius = 0;
+      pr.accentHex = accentHex;
+      pr.piercing = true;
+      this.scene.add(pr.mesh);
+      this.projectiles.push(pr);
       return;
     }
 
@@ -356,39 +276,27 @@ export class OrbitalWeaponSystem {
       for (let k = 0; k < 5; k++) {
         const angle = (k / 5) * Math.PI * 2 + Math.random() * 0.4;
         const spread = k === 0 ? 0.006 : 0.036 + Math.random() * 0.03;
-        const mDir = dir
-          .clone()
+        _subDir
+          .copy(_dir)
           .addScaledVector(_right, Math.cos(angle) * spread)
           .addScaledVector(_orthoUp, Math.sin(angle) * spread)
           .normalize();
 
-        const group = new THREE.Group();
-        const rockMat = new THREE.MeshStandardMaterial({
-          color: 0x7c2d12,
-          roughness: 0.78,
-          emissive: 0xf97316,
-          emissiveIntensity: 2.1,
-        });
-        const rock = new THREE.Mesh(this.meteorGeo, rockMat);
-        rock.scale.setScalar(0.7 + Math.random() * 0.45);
-        group.add(rock);
-        group.position.copy(origin).addScaledVector(_right, (Math.random() - 0.5) * 0.8);
-        this.scene.add(group);
-
-        this.projectiles.push({
-          kind: 'projectile',
-          weaponId,
-          mesh: group,
-          pos: group.position.clone(),
-          vel: mDir.multiplyScalar(860 + Math.random() * 180),
-          age: 0,
-          maxAge: 3.2,
-          hitRadius: 6.5,
-          damage,
-          impulseStrength: 22,
-          splashRadius: 0,
-          accentHex,
-        });
+        const pr = this.pools.projectiles['meteor-barrage'].acquire();
+        if (pr.innerMesh) {
+          pr.innerMesh.scale.setScalar(0.7 + Math.random() * 0.45);
+        }
+        pr.pos.copy(origin).addScaledVector(_right, (Math.random() - 0.5) * 0.8);
+        pr.vel.copy(_subDir).multiplyScalar(860 + Math.random() * 180);
+        pr.mesh.position.copy(pr.pos);
+        pr.maxAge = 3.2;
+        pr.hitRadius = 6.5;
+        pr.damage = damage;
+        pr.impulseStrength = 22;
+        pr.splashRadius = 0;
+        pr.accentHex = accentHex;
+        this.scene.add(pr.mesh);
+        this.projectiles.push(pr);
       }
       return;
     }
@@ -398,152 +306,73 @@ export class OrbitalWeaponSystem {
       for (let k = 0; k < 4; k++) {
         const side = k % 2 === 0 ? -1 : 1;
         const vert = k < 2 ? 0.24 : -0.18;
-        const launchDir = dir
-          .clone()
+        _subDir
+          .copy(_dir)
           .addScaledVector(_right, side * (0.28 + Math.random() * 0.14))
           .addScaledVector(_orthoUp, vert + (Math.random() - 0.5) * 0.1)
           .normalize();
 
-        const group = new THREE.Group();
-        const bodyMat = new THREE.MeshBasicMaterial({
-          color: 0x34d399,
-          transparent: true,
-          opacity: 0.96,
-          blending: THREE.AdditiveBlending,
-        });
-        const tailMat = new THREE.MeshBasicMaterial({
-          color: 0xa7f3d0,
-          transparent: true,
-          opacity: 0.85,
-          blending: THREE.AdditiveBlending,
-        });
-        const cone = new THREE.Mesh(this.missileGeo, bodyMat);
-        const tail = new THREE.Mesh(this.warheadCoreGeo, tailMat);
-        tail.scale.setScalar(0.36);
-        tail.position.y = -1.05;
-        group.add(cone, tail);
-        const spawnPos = origin.clone().addScaledVector(_right, side * 1.5);
-        group.position.copy(spawnPos);
-        group.quaternion.setFromUnitVectors(_up, launchDir);
-        this.scene.add(group);
-
-        this.projectiles.push({
-          kind: 'projectile',
-          weaponId,
-          mesh: group,
-          pos: spawnPos,
-          vel: launchDir.multiplyScalar(760),
-          age: 0,
-          maxAge: 3.6,
-          hitRadius: 6.5,
-          damage,
-          impulseStrength: 20,
-          splashRadius: 0,
-          accentHex,
-          homingSpeed: 980,
-        });
+        const pr = this.pools.projectiles['homing-swarm'].acquire();
+        pr.pos.copy(origin).addScaledVector(_right, side * 1.5);
+        pr.vel.copy(_subDir).multiplyScalar(760);
+        pr.mesh.position.copy(pr.pos);
+        pr.mesh.quaternion.setFromUnitVectors(_up, _subDir);
+        pr.maxAge = 3.6;
+        pr.hitRadius = 6.5;
+        pr.damage = damage;
+        pr.impulseStrength = 20;
+        pr.splashRadius = 0;
+        pr.accentHex = accentHex;
+        pr.homingSpeed = 980;
+        this.scene.add(pr.mesh);
+        this.projectiles.push(pr);
       }
       return;
     }
 
     // 6. Antimatter Nova: crimson warhead with twin gyro rings and massive multi-planet blast
     if (weaponId === 'nova-bomb') {
-      const group = new THREE.Group();
-      const coreMat = new THREE.MeshBasicMaterial({
-        color: 0xfb7185,
-        transparent: true,
-        opacity: 0.96,
-        blending: THREE.AdditiveBlending,
-      });
-      const ringMat = new THREE.MeshBasicMaterial({
-        color: 0xfda4af,
-        transparent: true,
-        opacity: 0.86,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      });
-      const ring1 = new THREE.Mesh(this.warheadRingGeo, ringMat);
-      const ring2 = new THREE.Mesh(this.warheadRingGeo, ringMat);
-      ring2.rotation.x = Math.PI * 0.5;
-      group.add(new THREE.Mesh(this.warheadCoreGeo, coreMat), ring1, ring2);
-      group.position.copy(origin);
-      this.scene.add(group);
-
-      this.projectiles.push({
-        kind: 'projectile',
-        weaponId,
-        mesh: group,
-        pos: origin.clone(),
-        vel: dir.clone().multiplyScalar(920),
-        age: 0,
-        maxAge: 2.0,
-        hitRadius: 11.0,
-        damage,
-        impulseStrength: 80,
-        splashRadius: 420.0,
-        accentHex,
-      });
+      const pr = this.pools.projectiles['nova-bomb'].acquire();
+      pr.pos.copy(origin);
+      pr.vel.copy(_dir).multiplyScalar(920);
+      pr.mesh.position.copy(origin);
+      pr.maxAge = 2.0;
+      pr.hitRadius = 11.0;
+      pr.damage = damage;
+      pr.impulseStrength = 80;
+      pr.splashRadius = 420.0;
+      pr.accentHex = accentHex;
+      this.scene.add(pr.mesh);
+      this.projectiles.push(pr);
       return;
     }
 
     // 7. Black Hole: spawns persistent gravitational singularity pulling planets & devouring debris
-    const hit = this.raycastIntactPlanet(origin, dir, 4400, planets, isPlanetIntact, 20.0);
-    const spawnPos = hit
-      ? hit.point.clone().addScaledVector(dir, -38.0)
-      : origin.clone().addScaledVector(dir, 580);
+    const hit = this.raycastIntactPlanet(origin, _dir, 4400, planets, isPlanetIntact, 20.0);
 
     // Cap simultaneous black holes to 3 for crisp visuals & software WebGL budget
     if (this.blackHoles.length >= 3) {
       const oldest = this.blackHoles.shift()!;
-      this.disposeGroup(oldest.mesh);
+      this.pools.blackHoles.release(oldest);
     }
 
-    const group = new THREE.Group();
-    const coreMesh = new THREE.Mesh(
-      this.vortexCoreGeo,
-      new THREE.MeshBasicMaterial({ color: 0x05020a })
-    );
-    const ringMesh = new THREE.Mesh(
-      this.vortexRingGeo,
-      new THREE.MeshBasicMaterial({
-        color: 0xc084fc,
-        transparent: true,
-        opacity: 0.9,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    const outerRingMesh = new THREE.Mesh(
-      this.vortexOuterGeo,
-      new THREE.MeshBasicMaterial({
-        color: 0x7e22ce,
-        transparent: true,
-        opacity: 0.55,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      })
-    );
-    ringMesh.rotation.x = Math.PI * 0.36;
-    outerRingMesh.rotation.x = -Math.PI * 0.28;
-    group.add(coreMesh, ringMesh, outerRingMesh);
-    group.position.copy(spawnPos);
-    group.scale.setScalar(1.2);
-    this.scene.add(group);
-
-    this.blackHoles.push({
-      mesh: group,
-      ringMesh,
-      outerRingMesh,
-      coreMesh,
-      pos: spawnPos,
-      vel: hit ? new THREE.Vector3() : dir.clone().multiplyScalar(120),
-      age: 0,
-      duration: 4.8,
-      eventHorizon: 52,
-      pullRange: 760,
-      pullStrength: 420,
-      dps: damage,
-    });
+    const bh = this.pools.blackHoles.acquire();
+    if (hit) {
+      bh.pos.copy(hit.point).addScaledVector(_dir, -38.0);
+      bh.vel.set(0, 0, 0);
+    } else {
+      bh.pos.copy(origin).addScaledVector(_dir, 580);
+      bh.vel.copy(_dir).multiplyScalar(120);
+    }
+    bh.mesh.position.copy(bh.pos);
+    bh.mesh.scale.setScalar(1.2);
+    bh.duration = 4.8;
+    bh.eventHorizon = 52;
+    bh.pullRange = 760;
+    bh.pullStrength = 420;
+    bh.dps = damage;
+    this.scene.add(bh.mesh);
+    this.blackHoles.push(bh);
   }
 
   private raycastIntactPlanet(
@@ -581,7 +410,7 @@ export class OrbitalWeaponSystem {
     return {
       planet: bestPlanet,
       dist: bestDist,
-      point: origin.clone().addScaledVector(dir, bestDist),
+      point: _rayPoint.copy(origin).addScaledVector(dir, bestDist),
     };
   }
 
@@ -601,78 +430,60 @@ export class OrbitalWeaponSystem {
     // Cap concurrent ejecta plumes for crisp performance
     if (this.ejectaBursts.length >= 14) {
       const oldest = this.ejectaBursts.shift()!;
-      this.scene.remove(oldest.instanced);
-      oldest.material.dispose();
-      oldest.instanced.dispose();
+      this.pools.ejectaBursts.release(oldest);
     }
 
-    const material = new THREE.MeshBasicMaterial({
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0.95,
-    });
-    const instanced = new THREE.InstancedMesh(this.shardGeo, material, count);
-    instanced.frustumCulled = false;
+    const clampedCount = Math.min(MAX_ORBITAL_EJECTA_COUNT, Math.max(1, count));
+    const ej = this.pools.ejectaBursts.acquire();
+    ej.count = clampedCount;
+    ej.instanced.count = clampedCount;
+    ej.duration = 0.56;
 
-    const pos = new Float32Array(count * 3);
-    const vel = new Float32Array(count * 3);
-    const scales = new Float32Array(count);
-
-    const n = surfaceNormal.clone().normalize();
-    _right.crossVectors(n, _up);
+    _normal.copy(surfaceNormal).normalize();
+    _right.crossVectors(_normal, _up);
     if (_right.lengthSq() < 0.001) _right.set(1, 0, 0);
     _right.normalize();
-    _orthoUp.crossVectors(_right, n).normalize();
+    _orthoUp.crossVectors(_right, _normal).normalize();
 
-    const c1 = new THREE.Color(primaryHex);
-    const c2 = new THREE.Color(secondaryHex);
+    _c1.set(primaryHex);
+    _c2.set(secondaryHex);
 
-    for (let i = 0; i < count; i++) {
+    for (let i = 0; i < clampedCount; i++) {
       const i3 = i * 3;
       const spreadAngle = Math.random() * Math.PI * 2;
       const cone = 0.18 + Math.random() * 0.72;
-      const ejectDir = n
-        .clone()
+      _ejectDir
+        .copy(_normal)
         .addScaledVector(_right, Math.cos(spreadAngle) * cone)
         .addScaledVector(_orthoUp, Math.sin(spreadAngle) * cone)
         .normalize();
 
-      pos[i3] = impactPos.x + ejectDir.x * (planetRadius * 0.03);
-      pos[i3 + 1] = impactPos.y + ejectDir.y * (planetRadius * 0.03);
-      pos[i3 + 2] = impactPos.z + ejectDir.z * (planetRadius * 0.03);
+      ej.pos[i3] = impactPos.x + _ejectDir.x * (planetRadius * 0.03);
+      ej.pos[i3 + 1] = impactPos.y + _ejectDir.y * (planetRadius * 0.03);
+      ej.pos[i3 + 2] = impactPos.z + _ejectDir.z * (planetRadius * 0.03);
 
       const spd = planetRadius * (1.05 + Math.random() * 1.65) * speedScale;
-      vel[i3] = ejectDir.x * spd;
-      vel[i3 + 1] = ejectDir.y * spd;
-      vel[i3 + 2] = ejectDir.z * spd;
+      ej.vel[i3] = _ejectDir.x * spd;
+      ej.vel[i3 + 1] = _ejectDir.y * spd;
+      ej.vel[i3 + 2] = _ejectDir.z * spd;
 
       const s = planetRadius * (0.013 + Math.random() * 0.02);
-      scales[i] = s;
+      ej.scales[i] = s;
 
-      _color.copy(i % 2 === 0 ? c1 : c2);
-      instanced.setColorAt(i, _color);
+      _color.copy(i % 2 === 0 ? _c1 : _c2);
+      ej.instanced.setColorAt(i, _color);
 
-      _dummy.position.set(pos[i3], pos[i3 + 1], pos[i3 + 2]);
+      _dummy.position.set(ej.pos[i3], ej.pos[i3 + 1], ej.pos[i3 + 2]);
       _dummy.rotation.set(Math.random() * 6, Math.random() * 6, Math.random() * 6);
       _dummy.scale.setScalar(s);
       _dummy.updateMatrix();
-      instanced.setMatrixAt(i, _dummy.matrix);
+      ej.instanced.setMatrixAt(i, _dummy.matrix);
     }
 
-    instanced.instanceMatrix.needsUpdate = true;
-    if (instanced.instanceColor) instanced.instanceColor.needsUpdate = true;
-    this.scene.add(instanced);
-
-    this.ejectaBursts.push({
-      instanced,
-      material,
-      count,
-      pos,
-      vel,
-      scales,
-      age: 0,
-      duration: 0.56,
-    });
+    ej.instanced.instanceMatrix.needsUpdate = true;
+    if (ej.instanced.instanceColor) ej.instanced.instanceColor.needsUpdate = true;
+    this.scene.add(ej.instanced);
+    this.ejectaBursts.push(ej);
   }
 
   public spawnShockwaveAt(
@@ -685,116 +496,31 @@ export class OrbitalWeaponSystem {
   ): void {
     const r = Math.max(1.6, baseRadius);
     const isSphericalSurface = Boolean(planetCenter && planetRadius && planetRadius > 0.1);
-    const impactNormal = isSphericalSurface
-      ? _dir.copy(pos).sub(planetCenter!).normalize().clone()
-      : new THREE.Vector3(0, 1, 0);
+    const sw = isSphericalSurface
+      ? this.pools.sphericalShockwaves.acquire()
+      : this.pools.freeShockwaves.acquire();
 
-    const mat = isSphericalSurface
-      ? new THREE.ShaderMaterial({
-          uniforms: {
-            uImpactDir: { value: impactNormal },
-            uColor: { value: new THREE.Color(accentHex) },
-            uProgress: { value: 0 },
-            uOpacity: { value: 0.94 },
-          },
-          vertexShader: `
-            varying vec3 vObjNormal;
-            void main() {
-              vObjNormal = normalize(position);
-              gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-            }
-          `,
-          fragmentShader: `
-            uniform vec3 uImpactDir;
-            uniform vec3 uColor;
-            uniform float uProgress;
-            uniform float uOpacity;
-            varying vec3 vObjNormal;
-            void main() {
-              float ang = acos(clamp(dot(normalize(vObjNormal), normalize(uImpactDir)), -1.0, 1.0));
-              float waveCenter = mix(0.05, 1.85, uProgress);
-              float waveWidth = mix(0.11, 0.24, uProgress);
-              float d = abs(ang - waveCenter);
-              float ring = exp(-(d * d) / max(0.0004, waveWidth * waveWidth * 0.24));
-              float trailing = smoothstep(waveCenter + 0.04, waveCenter - 0.35, ang) * smoothstep(0.0, waveCenter, ang) * 0.28;
-              float alpha = (ring + trailing) * uOpacity;
-              if (alpha < 0.01) discard;
-              vec3 col = mix(uColor, vec3(1.0, 0.95, 0.85), ring * 0.55);
-              gl_FragColor = vec4(col, alpha);
-            }
-          `,
-          transparent: true,
-          side: THREE.DoubleSide,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-        })
-      : new THREE.ShaderMaterial({
-          uniforms: {
-            uColor: { value: new THREE.Color(accentHex) },
-            uOpacity: { value: 0.88 },
-          },
-          vertexShader: `
-            varying vec3 vNormalView;
-            varying vec3 vViewPos;
-            void main() {
-              vec4 mv = modelViewMatrix * vec4(position, 1.0);
-              vViewPos = -mv.xyz;
-              vNormalView = normalize(normalMatrix * normal);
-              gl_Position = projectionMatrix * mv;
-            }
-          `,
-          fragmentShader: `
-            uniform vec3 uColor;
-            uniform float uOpacity;
-            varying vec3 vNormalView;
-            varying vec3 vViewPos;
-            void main() {
-              float fres = 1.0 - abs(dot(normalize(vNormalView), normalize(vViewPos)));
-              float rim = pow(clamp(fres, 0.0, 1.0), 2.2);
-              vec3 col = mix(uColor, vec3(1.0, 0.96, 0.9), rim * 0.45);
-              gl_FragColor = vec4(col, rim * uOpacity);
-            }
-          `,
-          transparent: true,
-          side: THREE.DoubleSide,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-        });
+    sw.mat.uniforms.uColor.value.set(accentHex);
 
-    const mesh = new THREE.Mesh(this.shockSphereGeo, mat);
     if (isSphericalSurface && planetCenter && planetRadius) {
-      mesh.position.copy(planetCenter);
-      mesh.scale.setScalar(planetRadius * 1.032);
+      _dir.copy(pos).sub(planetCenter).normalize();
+      sw.mat.uniforms.uImpactDir.value.copy(_dir);
+      sw.mesh.position.copy(planetCenter);
+      sw.mesh.scale.setScalar(planetRadius * 1.032);
     } else {
-      mesh.position.copy(pos);
-      mesh.scale.setScalar(r * 0.7);
+      sw.mesh.position.copy(pos);
+      sw.mesh.scale.setScalar(r * 0.7);
     }
-    this.scene.add(mesh);
 
-    const flashMat = new THREE.MeshBasicMaterial({
-      color: 0xfff7ed,
-      transparent: true,
-      opacity: 0.72,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const flashMesh = new THREE.Mesh(this.flashSphereGeo, flashMat);
-    flashMesh.position.copy(pos);
-    flashMesh.scale.setScalar(r * 0.42);
-    this.scene.add(flashMesh);
+    sw.flashMesh.position.copy(pos);
+    sw.flashMesh.scale.setScalar(r * 0.42);
+    sw.pos.copy(pos);
+    sw.duration = isSphericalSurface ? 0.56 : 0.42;
+    sw.startRadius = r * 0.48;
+    sw.maxRadius = r * (2.15 * scaleBoost);
 
-    this.shockwaves.push({
-      mesh,
-      mat,
-      flashMesh,
-      flashMat,
-      pos: pos.clone(),
-      elapsed: 0,
-      duration: isSphericalSurface ? 0.56 : 0.42,
-      startRadius: r * 0.48,
-      maxRadius: r * (2.15 * scaleBoost),
-      isSphericalSurface,
-    });
+    this.scene.add(sw.mesh, sw.flashMesh);
+    this.shockwaves.push(sw);
   }
 
   public setPlanetCrackGlow(target: BuiltPlanet, crackLevel: number): void {
@@ -1021,26 +747,31 @@ export class OrbitalWeaponSystem {
   }
 
   public clearAll(): void {
-    for (const b of this.beams) this.disposeGroup(b.mesh);
+    for (let i = 0; i < this.beams.length; i++) {
+      this.pools.beams.release(this.beams[i]);
+    }
     this.beams.length = 0;
 
-    for (const p of this.projectiles) this.disposeGroup(p.mesh);
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const pr = this.projectiles[i];
+      this.pools.projectiles[pr.weaponId].release(pr);
+    }
     this.projectiles.length = 0;
 
-    for (const bh of this.blackHoles) this.disposeGroup(bh.mesh);
+    for (let i = 0; i < this.blackHoles.length; i++) {
+      this.pools.blackHoles.release(this.blackHoles[i]);
+    }
     this.blackHoles.length = 0;
 
-    for (const ej of this.ejectaBursts) {
-      this.scene.remove(ej.instanced);
-      ej.material.dispose();
-      ej.instanced.dispose();
+    for (let i = 0; i < this.ejectaBursts.length; i++) {
+      this.pools.ejectaBursts.release(this.ejectaBursts[i]);
     }
     this.ejectaBursts.length = 0;
 
-    for (const sw of this.shockwaves) {
-      this.scene.remove(sw.mesh, sw.flashMesh);
-      sw.mat.dispose();
-      sw.flashMat.dispose();
+    for (let i = 0; i < this.shockwaves.length; i++) {
+      const sw = this.shockwaves[i];
+      if (sw.isSphericalSurface) this.pools.sphericalShockwaves.release(sw);
+      else this.pools.freeShockwaves.release(sw);
     }
     this.shockwaves.length = 0;
 
@@ -1071,7 +802,7 @@ export class OrbitalWeaponSystem {
       b.coreMat.opacity = fade * 0.96;
       b.sheathMat.opacity = fade * 0.62;
       if (b.elapsed >= b.duration) {
-        this.disposeGroup(b.mesh);
+        this.pools.beams.release(b);
         this.beams.splice(i, 1);
       }
     }
@@ -1085,14 +816,14 @@ export class OrbitalWeaponSystem {
       if (pr.homingSpeed && pr.age > 0.08) {
         let bestTarget: BuiltPlanet | null = null;
         let bestScore = Infinity;
-        const forward = _dir.copy(pr.vel).normalize();
+        _dir.copy(pr.vel).normalize();
         for (let j = 0; j < planets.length; j++) {
           const pl = planets[j];
           if (!isPlanetIntact(pl.data.id)) continue;
           _toPlanet.subVectors(pl.rootGroup.position, pr.pos);
           const dist = _toPlanet.length();
           if (dist < 0.5 || dist > 450) continue;
-          const align = _toPlanet.dot(forward) / dist;
+          const align = _toPlanet.dot(_dir) / dist;
           if (align < -0.15) continue;
           const score = dist * (1.45 - align);
           if (score < bestScore) {
@@ -1102,10 +833,10 @@ export class OrbitalWeaponSystem {
         }
         if (bestTarget) {
           _toPlanet.subVectors(bestTarget.rootGroup.position, pr.pos).normalize();
-          const curDir = pr.vel.clone().normalize();
-          curDir.lerp(_toPlanet, Math.min(1, dt * 6.8)).normalize();
-          pr.vel.copy(curDir).multiplyScalar(pr.homingSpeed);
-          pr.mesh.quaternion.setFromUnitVectors(_up, curDir);
+          _curDir.copy(pr.vel).normalize();
+          _curDir.lerp(_toPlanet, Math.min(1, dt * 6.8)).normalize();
+          pr.vel.copy(_curDir).multiplyScalar(pr.homingSpeed);
+          pr.mesh.quaternion.setFromUnitVectors(_up, _curDir);
         }
       }
 
@@ -1121,7 +852,7 @@ export class OrbitalWeaponSystem {
       for (let j = 0; j < planets.length; j++) {
         const pl = planets[j];
         if (!isPlanetIntact(pl.data.id)) continue;
-        if (pr.hitIds?.has(pl.data.id)) continue;
+        if (pr.piercing && pr.hitIds.has(pl.data.id)) continue;
         const r =
           pl.data.radiusVisual * (pl.data.shapeVariant === 'phallic' ? 1.45 : 1.03) + pr.hitRadius;
         if (pr.pos.distanceToSquared(pl.rootGroup.position) <= r * r) {
@@ -1132,7 +863,7 @@ export class OrbitalWeaponSystem {
 
       const expired = pr.age >= pr.maxAge;
       if (hitPlanet || (expired && pr.weaponId === 'nova-bomb')) {
-        const velDir = pr.vel.clone().normalize();
+        _velDir.copy(pr.vel).normalize();
         if (pr.splashRadius > 0) {
           this.spawnShockwaveAt(pr.pos, pr.splashRadius * 0.34, pr.accentHex, 1.45);
           if (pr.weaponId === 'nova-bomb') {
@@ -1146,16 +877,17 @@ export class OrbitalWeaponSystem {
             if (d <= effR) {
               const falloff = pl === hitPlanet ? 1 : Math.max(0.35, 1 - d / effR);
               _impactPos.copy(pl.rootGroup.position).sub(pr.pos);
-              if (_impactPos.lengthSq() < 0.01) _impactPos.copy(velDir);
+              if (_impactPos.lengthSq() < 0.01) _impactPos.copy(_velDir);
               else _impactPos.normalize();
+              _impulseVec.copy(_impactPos).multiplyScalar(pr.impulseStrength * falloff);
               onHitPlanet(
                 pl,
                 pr.weaponId,
                 pr.damage * falloff,
                 pr.accentHex,
-                _impactPos.clone().multiplyScalar(pr.impulseStrength * falloff),
+                _impulseVec,
                 pr.pos,
-                velDir
+                _velDir
               );
             }
           }
@@ -1168,25 +900,26 @@ export class OrbitalWeaponSystem {
             hitPlanet.rootGroup.position,
             hitPlanet.data.radiusVisual
           );
+          _impulseVec.copy(_velDir).multiplyScalar(pr.impulseStrength);
           onHitPlanet(
             hitPlanet,
             pr.weaponId,
             pr.damage,
             pr.accentHex,
-            velDir.clone().multiplyScalar(pr.impulseStrength),
+            _impulseVec,
             pr.pos,
-            velDir
+            _velDir
           );
-          if (pr.piercing && pr.hitIds) {
+          if (pr.piercing) {
             pr.hitIds.add(hitPlanet.data.id);
             continue;
           }
         }
 
-        this.disposeGroup(pr.mesh);
+        this.pools.projectiles[pr.weaponId].release(pr);
         this.projectiles.splice(i, 1);
       } else if (expired) {
-        this.disposeGroup(pr.mesh);
+        this.pools.projectiles[pr.weaponId].release(pr);
         this.projectiles.splice(i, 1);
       }
     }
@@ -1217,9 +950,7 @@ export class OrbitalWeaponSystem {
       ej.instanced.instanceMatrix.needsUpdate = true;
 
       if (t >= 1) {
-        this.scene.remove(ej.instanced);
-        ej.material.dispose();
-        ej.instanced.dispose();
+        this.pools.ejectaBursts.release(ej);
         this.ejectaBursts.splice(i, 1);
       }
     }
@@ -1261,12 +992,13 @@ export class OrbitalWeaponSystem {
         }
         _dir.subVectors(pPos, bh.pos).normalize();
         if (pull.insideEventHorizon) {
+          _impulseVec.set(pull.ax * 0.05, pull.ay * 0.05, pull.az * 0.05);
           onHitPlanet(
             pl,
             'black-hole',
             bh.dps * dt * 3.8,
             '#A855F7',
-            new THREE.Vector3(pull.ax * 0.05, pull.ay * 0.05, pull.az * 0.05),
+            _impulseVec,
             bh.pos,
             _dir
           );
@@ -1276,7 +1008,7 @@ export class OrbitalWeaponSystem {
             'black-hole',
             bh.dps * dt * 0.85,
             '#A855F7',
-            new THREE.Vector3(),
+            _zeroVec,
             bh.pos,
             _dir
           );
@@ -1286,7 +1018,7 @@ export class OrbitalWeaponSystem {
       if (bh.age >= bh.duration) {
         this.spawnShockwaveAt(bh.pos, 10.0, '#A855F7', 1.4);
         this.spawnShockwaveAt(bh.pos, 6.0, '#F5F3FF', 1.85);
-        this.disposeGroup(bh.mesh);
+        this.pools.blackHoles.release(bh);
         this.blackHoles.splice(i, 1);
       }
     }
@@ -1312,9 +1044,8 @@ export class OrbitalWeaponSystem {
       sw.flashMat.opacity = Math.max(0, (1 - flashT) * 0.72);
 
       if (t >= 1) {
-        this.scene.remove(sw.mesh, sw.flashMesh);
-        sw.mat.dispose();
-        sw.flashMat.dispose();
+        if (sw.isSphericalSurface) this.pools.sphericalShockwaves.release(sw);
+        else this.pools.freeShockwaves.release(sw);
         this.shockwaves.splice(i, 1);
       }
     }
@@ -1414,7 +1145,7 @@ export class OrbitalWeaponSystem {
     }
   }
 
-  private alignBeam(shot: ActiveBeam): void {
+  private alignBeam(shot: PooledOrbitalBeam): void {
     _dir.subVectors(shot.endPoint, shot.origin);
     const len = Math.max(0.1, _dir.length());
     _mid.addVectors(shot.origin, shot.endPoint).multiplyScalar(0.5);
@@ -1424,22 +1155,9 @@ export class OrbitalWeaponSystem {
     shot.mesh.scale.set(1, len, 1);
   }
 
-  private disposeGroup(group: THREE.Group): void {
-    this.scene.remove(group);
-    group.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
-        const mat = obj.material;
-        if (Array.isArray(mat)) {
-          mat.forEach((m) => m.dispose());
-        } else {
-          mat.dispose();
-        }
-      }
-    });
-  }
-
   public dispose(): void {
     this.clearAll();
+    this.pools.dispose();
     this.beamCoreGeo.dispose();
     this.beamSheathGeo.dispose();
     this.boltGeo.dispose();

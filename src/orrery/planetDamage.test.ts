@@ -211,6 +211,7 @@ describe('Solar Smash planetary crust deformation engine', () => {
     const painted = paintDamageCrater(mask, 1, 0, 0, 0.35, 0.95, 1.0);
     assert.equal(painted, true);
     assert.equal(mask.hasActiveHeat, true);
+    assert.ok(mask.activeHeatCount > 0 && mask.activeHeatCount < mask.width * mask.height);
 
     let maxHeat = 0;
     let maxScorch = 0;
@@ -224,8 +225,10 @@ describe('Solar Smash planetary crust deformation engine', () => {
     // Step 2s -> should still glow orange/red, then by 10s cool completely while preserving scorch
     for (let s = 0; s < 20; s++) stepDamageThermalCooling(mask, 0.1);
     assert.equal(mask.hasActiveHeat, true);
+    assert.ok(mask.activeHeatCount > 0);
     for (let s = 0; s < 100; s++) stepDamageThermalCooling(mask, 0.1);
     assert.equal(mask.hasActiveHeat, false, 'heat should finish cooling to obsidian within ~10s');
+    assert.equal(mask.activeHeatCount, 0, 'cooled texels should be compacted out of activeHeatCount');
 
     let remainingScorch = 0;
     for (let i = 0; i < mask.width * mask.height; i++) {
@@ -240,8 +243,34 @@ describe('Solar Smash planetary crust deformation engine', () => {
     }
     assert.ok(maxFrost > 0.75);
 
+    paintDamageCrater(mask, 0, 1, 0, 0.35, 0.9, 1.0);
+    assert.ok(mask.activeHeatCount > 0);
     resetDamageMask(mask);
     assert.equal(mask.hasActiveHeat, false);
+    assert.equal(mask.activeHeatCount, 0);
     assert.equal(mask.rgba[0], 0);
   });
+
+  it('correctly includes polar vertices and mask texels under latitude culling', () => {
+    const radius = 1.6;
+    const positions = buildUnitSphereVertices(radius);
+    const colors = new Float32Array(positions.length).fill(1);
+    const crust = createPlanetCrustBuffer(radius, positions);
+
+    const northRes = applySurfaceCrater(crust, 0, 1, 0, 0.3, 0.2, 0.8, positions, colors);
+    assert.ok(northRes.affectedCount > 5);
+    assert.ok(northRes.maxDepth > 0.15);
+
+    const mask = createDamageMaskBuffer(64, 32);
+    const paintedNorth = paintDamageCrater(mask, 0, 1, 0, 0.3, 0.9, 1.0);
+    assert.equal(paintedNorth, true);
+    const frozeSouth = paintDamageFreeze(mask, 0, -1, 0, 0.35, 0.9);
+    assert.equal(frozeSouth, true);
+    // Top row (y = height - 1) is near North Pole (+Y), bottom row (y = 0) near South Pole (-Y)
+    const northRowHeat = mask.thermalHeat[(mask.height - 1) * mask.width];
+    const southRowFrost = mask.frost[0];
+    assert.ok(northRowHeat > 0.5, 'North Pole crater should hit top mask row');
+    assert.ok(southRowFrost > 0.5, 'South Pole freeze should hit bottom mask row');
+  });
 });
+

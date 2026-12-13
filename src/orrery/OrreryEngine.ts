@@ -1,5 +1,4 @@
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -27,7 +26,12 @@ import {
   stepDamageThermalCooling,
 } from './planetDamage';
 import { playWeaponSfx } from './sfx';
-import { detectSoftwareWebGL, scheduleAfterDraw, wrapAngleDelta } from './shared';
+import { scheduleAfterDraw, wrapAngleDelta } from './shared';
+import {
+  attachRenderer,
+  beginRendererFrame,
+  detachRenderer,
+} from './sharedRenderer';
 import type { VaginaMoonPose } from './vaginaOrbit';
 import {
   applyPlanetDamage,
@@ -238,7 +242,7 @@ export class OrreryEngine {
     this.currentSystemData = initialSystem;
     this.options = { ...initialOptions };
     this.callbacks = callbacks;
-    this.isSoftwareGl = detectSoftwareWebGL();
+    this.isSoftwareGl = false;
 
     this.initScene();
     this.loadSystem(initialSystem, true);
@@ -252,36 +256,29 @@ export class OrreryEngine {
     const width = this.container.clientWidth || window.innerWidth;
     const height = this.container.clientHeight || window.innerHeight;
 
-    try {
-      this.renderer = new THREE.WebGLRenderer({
-        antialias: !this.isSoftwareGl,
-        powerPreference: 'high-performance',
-      });
-    } catch {
+    const attached = attachRenderer(this.container, {
+      mode: 'Orbital',
+      shadows: false,
+      exposure: 1.06,
+      onContextLost: this.handleContextLost,
+      onContextRestored: this.handleContextRestored,
+    });
+    if (!attached) {
       this.callbacks.onWebGLStatusChange?.('unsupported');
       return;
     }
-
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.06;
-    const pixelRatio = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5);
-    this.renderer.setPixelRatio(pixelRatio);
-    this.renderer.setSize(width, height);
-    this.renderer.shadowMap.enabled = false;
-    this.renderer.domElement.style.touchAction = 'none';
-    this.container.appendChild(this.renderer.domElement);
+    this.renderer = attached.renderer;
+    this.envTexture = attached.envTexture;
+    this.isSoftwareGl = attached.isSoftwareGl;
+    const pixelRatio = this.renderer.getPixelRatio();
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x020408);
     this.scene.fog = new THREE.FogExp2(0x020408, 0.000016);
 
-    // Subtle specular environment reflection via RoomEnvironment + PMREMGenerator
-    const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
-    this.envTexture = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+    // Subtle specular environment reflection via shared RoomEnvironment PMREM
     this.scene.environment = this.envTexture;
     this.scene.environmentIntensity = 0.36;
-    pmremGenerator.dispose();
 
     // Adaptive depth tiers allow standard Early-Z hardware depth buffer with crisp close-up precision
     this.camera = new THREE.PerspectiveCamera(BASE_SPACE_FOV_DEG, width / height, 1.8, 28000);
@@ -386,7 +383,9 @@ export class OrreryEngine {
     this.cameraVelocity.set(0, 0, 0);
 
     const maxAnisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
-    this.builtSystem = buildStarSystem(system, maxAnisotropy, this.isSoftwareGl);
+    this.builtSystem = buildStarSystem(system, maxAnisotropy, this.isSoftwareGl, {
+      shouldDeferUpgrade: () => this.pausedForSurface || this.disposed,
+    });
     this.scene.add(this.builtSystem.systemGroup);
 
     // Sync lighting to host star spectral color
@@ -477,7 +476,19 @@ export class OrreryEngine {
       return;
     }
 
-    // Returning from planet surface back into orbit above cloud deck
+    // Returning from planet surface back into orbit above cloud deck: re-attach shared renderer
+    attachRenderer(this.container, {
+      mode: 'Orbital',
+      shadows: false,
+      exposure: 1.06,
+      onContextLost: this.handleContextLost,
+      onContextRestored: this.handleContextRestored,
+    });
+    if (this.renderer?.domElement) {
+      this.renderer.domElement.style.cursor = this.armedWeaponId ? 'crosshair' : 'grab';
+    }
+    this.handleResize();
+
     this.surfaceCooldownUntilMs = performance.now() + 2800;
     this.hadProximity = false;
     this.currentDescentProgress = 0;
@@ -518,6 +529,17 @@ export class OrreryEngine {
         this.cancelAutoApproach();
       }
     }
+
+    // Synchronously update & render frame 1 so launching back to orbit shows zero black flash
+    this.updateOrbits(0);
+    this.updateOrbitalColliders();
+    beginRendererFrame();
+    if (this.composer) {
+      this.composer.render();
+    } else if (this.renderer) {
+      this.renderer.render(this.scene, this.camera);
+    }
+    this.projectLabels();
 
     this.lastFrameMs = performance.now();
     this.tick();
@@ -706,6 +728,9 @@ export class OrreryEngine {
           0.78
         );
         didDeform = res.affectedCount > 0;
+        if (res.frostChanged) {
+          crust.frostDirty = true;
+        }
         if (didDeform) {
           crust.frostShellMesh.visible = true;
         }
@@ -757,6 +782,7 @@ export class OrreryEngine {
           1.0
         );
         didDeform = res.affectedCount > 0;
+        if (res.frostChanged) crust.frostDirty = true;
         coreExposed = res.coreExposed;
         maxDepth = res.maxDepth;
 
@@ -860,6 +886,7 @@ export class OrreryEngine {
           weaponId === 'black-hole' ? 0.45 : 1.0
         );
         didDeform = res.affectedCount > 0;
+        if (res.frostChanged) crust.frostDirty = true;
         coreExposed = res.coreExposed;
         maxDepth = res.maxDepth;
 
@@ -892,10 +919,11 @@ export class OrreryEngine {
           crust.moltenCoreMesh.visible = true;
         }
         const now = performance.now();
-        if (now - crust.lastNormalUpdateMs >= 45) {
+        if (now - crust.lastNormalUpdateMs >= 65) {
           crust.geometry.computeVertexNormals();
-          if (crust.frostShellMesh.visible) {
+          if (crust.frostShellMesh.visible && crust.frostDirty) {
             crust.frostGeometry.computeVertexNormals();
+            crust.frostDirty = false;
           }
           crust.lastNormalUpdateMs = now;
         }
@@ -1087,6 +1115,7 @@ export class OrreryEngine {
     frostPosAttr.needsUpdate = true;
     crust.geometry.computeVertexNormals();
     crust.frostGeometry.computeVertexNormals();
+    crust.frostDirty = false;
     crust.frostShellMesh.visible = false;
     crust.moltenMantleMesh.visible = false;
     crust.moltenCoreMesh.visible = false;
@@ -1977,6 +2006,7 @@ export class OrreryEngine {
     this.checkPlanetProximity();
     if (this.pausedForSurface) return;
 
+    beginRendererFrame();
     if (this.composer) {
       this.composer.render();
     } else {
@@ -2007,15 +2037,13 @@ export class OrreryEngine {
     dom.addEventListener('pointercancel', this.handlePointerUp);
     dom.addEventListener('wheel', this.handleWheel, { passive: false });
     dom.addEventListener('contextmenu', this.handleContextMenu);
-    dom.addEventListener('webglcontextlost', this.handleContextLost);
-    dom.addEventListener('webglcontextrestored', this.handleContextRestored);
   }
 
   private handleResize = (): void => {
-    if (!this.renderer || !this.camera) return;
+    if (!this.renderer || !this.camera || this.pausedForSurface || this.disposed) return;
     const width = this.container.clientWidth || window.innerWidth;
     const height = this.container.clientHeight || window.innerHeight;
-    const pixelRatio = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5);
+    const pixelRatio = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
@@ -2030,6 +2058,7 @@ export class OrreryEngine {
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
+    if (this.pausedForSurface || this.disposed) return;
     if (
       e.target instanceof HTMLInputElement ||
       e.target instanceof HTMLTextAreaElement
@@ -2040,6 +2069,7 @@ export class OrreryEngine {
   };
 
   private handleKeyUp = (e: KeyboardEvent): void => {
+    if (this.pausedForSurface || this.disposed) return;
     this.pressedKeys.delete(e.code);
   };
 
@@ -2056,10 +2086,12 @@ export class OrreryEngine {
   };
 
   private handleContextMenu = (e: MouseEvent): void => {
+    if (this.pausedForSurface || this.disposed) return;
     e.preventDefault();
   };
 
   private handleWheel = (e: WheelEvent): void => {
+    if (this.pausedForSurface || this.disposed) return;
     e.preventDefault();
     this.isApproaching = false;
     this.approachToOverview = false;
@@ -2106,6 +2138,7 @@ export class OrreryEngine {
   }
 
   private handlePointerDown = (e: PointerEvent): void => {
+    if (this.pausedForSurface || this.disposed) return;
     this.renderer.domElement.setPointerCapture(e.pointerId);
     this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
@@ -2145,6 +2178,7 @@ export class OrreryEngine {
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
+    if (this.pausedForSurface || this.disposed) return;
     if (this.armedWeaponId && e.pointerType === 'mouse') {
       this.updatePointerNdc(e);
       this.aimPointerNdc.copy(_pointerNdc);
@@ -2255,6 +2289,7 @@ export class OrreryEngine {
   };
 
   private handlePointerUp = (e: PointerEvent): void => {
+    if (this.pausedForSurface || this.disposed) return;
     const wasMouseFiring = this.isMouseFiring && e.pointerType === 'mouse';
     if (wasMouseFiring) {
       this.isMouseFiring = false;
@@ -2327,8 +2362,6 @@ export class OrreryEngine {
       dom.removeEventListener('pointercancel', this.handlePointerUp);
       dom.removeEventListener('wheel', this.handleWheel);
       dom.removeEventListener('contextmenu', this.handleContextMenu);
-      dom.removeEventListener('webglcontextlost', this.handleContextLost);
-      dom.removeEventListener('webglcontextrestored', this.handleContextRestored);
     }
 
     this.weaponFx?.dispose();
@@ -2339,12 +2372,6 @@ export class OrreryEngine {
     }
     this.composer?.dispose();
     this.starfieldCleanup?.();
-    this.envTexture?.dispose();
-    if (this.renderer) {
-      this.renderer.dispose();
-      if (this.renderer.domElement.parentNode === this.container) {
-        this.container.removeChild(this.renderer.domElement);
-      }
-    }
+    detachRenderer(this.container);
   }
 }

@@ -65,6 +65,7 @@ export interface PlanetCrustHandle {
   frostShellMesh: THREE.Mesh;
   moltenMantleMesh: THREE.Mesh;
   moltenCoreMesh: THREE.Mesh;
+  frostDirty: boolean;
   lastNormalUpdateMs: number;
 }
 
@@ -321,7 +322,8 @@ function buildPlanetAssembly(
   planet: PlanetData,
   maxAnisotropy: number,
   isSoftwareGl: boolean,
-  disposables: { dispose: () => void }[]
+  disposables: { dispose: () => void }[],
+  progressiveUpgrades?: (() => void)[]
 ): BuiltPlanet {
   const rootGroup = new THREE.Group();
   rootGroup.name = `planet-${planet.id}`;
@@ -335,6 +337,16 @@ function buildPlanetAssembly(
   let crustDamage: PlanetCrustHandle | undefined;
   let debrisPlume: DebrisPlumeSystem | undefined;
   let cloudMap: THREE.CanvasTexture | undefined;
+  let texSlot:
+    | {
+        albedo: THREE.CanvasTexture;
+        normal: THREE.CanvasTexture;
+        roughness: THREE.CanvasTexture;
+        emissive?: THREE.CanvasTexture;
+        cityLights?: THREE.CanvasTexture;
+        cloud?: THREE.CanvasTexture;
+      }
+    | undefined;
   let ringTex: THREE.CanvasTexture | undefined;
   let ringHandle: PlanetaryRingHandle | undefined;
   let surfaceUniforms: PlanetSurfaceShaderUniforms | undefined;
@@ -476,21 +488,38 @@ function buildPlanetAssembly(
     surfaceMesh = sculptedGroup;
     tiltGroup.add(surfaceMesh);
   } else {
-    // 1. Procedural Surface Textures & PBR Material (skipped for custom-sculpted planets)
+    // 1. Procedural Surface Textures & PBR Material (start at fast 0.35x, upgrade progressively)
+    const targetScale = isSoftwareGl ? 0.55 : 1.0;
+    const initialScale = Math.min(0.35, targetScale);
     const textures = generatePlanetTextures(
       planet.id,
       planet.surfaceStyle,
       planet.palette,
       Boolean(planet.hasClouds),
       maxAnisotropy,
-      isSoftwareGl ? 0.55 : 1.0
+      initialScale
     );
-    disposables.push(textures.albedoMap, textures.normalMap, textures.roughnessMap);
-    if (textures.emissiveMap) disposables.push(textures.emissiveMap);
-    if (textures.cityLightsMap) disposables.push(textures.cityLightsMap);
+    texSlot = {
+      albedo: textures.albedoMap,
+      normal: textures.normalMap,
+      roughness: textures.roughnessMap,
+      emissive: textures.emissiveMap,
+      cityLights: textures.cityLightsMap,
+      cloud: textures.cloudMap,
+    };
+    const slot = texSlot;
+    disposables.push({
+      dispose: () => {
+        slot.albedo.dispose();
+        slot.normal.dispose();
+        slot.roughness.dispose();
+        slot.emissive?.dispose();
+        slot.cityLights?.dispose();
+        slot.cloud?.dispose();
+      },
+    });
     if (textures.cloudMap) {
       cloudMap = textures.cloudMap;
-      disposables.push(textures.cloudMap);
     }
 
     const damageMask = createDamageMaskBuffer(
@@ -649,6 +678,7 @@ function buildPlanetAssembly(
       frostShellMesh,
       moltenMantleMesh,
       moltenCoreMesh,
+      frostDirty: false,
       lastNormalUpdateMs: 0,
     };
   }
@@ -688,6 +718,80 @@ function buildPlanetAssembly(
     atmoMesh.renderOrder = 3;
     tiltGroup.add(atmoMesh);
     disposables.push(atmoGeo, atmoHandle.material);
+  }
+
+  // Schedule non-blocking upgrade from 0.35x startup textures to full target resolution
+  if (
+    progressiveUpgrades &&
+    texSlot &&
+    surfaceMesh instanceof THREE.Mesh &&
+    surfaceMesh.material instanceof THREE.MeshStandardMaterial
+  ) {
+    const targetScale = isSoftwareGl ? 0.55 : 1.0;
+    const initialScale = Math.min(0.35, targetScale);
+    if (targetScale > initialScale) {
+      const targetSurfaceMat = surfaceMesh.material;
+      const targetSurfaceUniforms = surfaceUniforms;
+      const targetCloudMesh = cloudMesh;
+      const slot = texSlot;
+      progressiveUpgrades.push(() => {
+        const full = generatePlanetTextures(
+          planet.id,
+          planet.surfaceStyle,
+          planet.palette,
+          Boolean(planet.hasClouds),
+          maxAnisotropy,
+          targetScale
+        );
+
+        const oldAlbedo = slot.albedo;
+        const oldNormal = slot.normal;
+        const oldRoughness = slot.roughness;
+        const oldEmissive = slot.emissive;
+        const oldCityLights = slot.cityLights;
+        const oldCloud = slot.cloud;
+
+        slot.albedo = full.albedoMap;
+        slot.normal = full.normalMap;
+        slot.roughness = full.roughnessMap;
+        slot.emissive = full.emissiveMap;
+        slot.cityLights = full.cityLightsMap;
+        slot.cloud = full.cloudMap;
+
+        targetSurfaceMat.map = full.albedoMap;
+        targetSurfaceMat.normalMap = full.normalMap;
+        targetSurfaceMat.roughnessMap = full.roughnessMap;
+        if (full.emissiveMap) {
+          targetSurfaceMat.emissiveMap = full.emissiveMap;
+        }
+        full.albedoMap.needsUpdate = true;
+        full.normalMap.needsUpdate = true;
+        full.roughnessMap.needsUpdate = true;
+        if (full.emissiveMap) full.emissiveMap.needsUpdate = true;
+
+        if (targetSurfaceUniforms) {
+          if (full.cloudMap) {
+            full.cloudMap.needsUpdate = true;
+            targetSurfaceUniforms.uCloudMap.value = full.cloudMap;
+          }
+          if (full.cityLightsMap) {
+            full.cityLightsMap.needsUpdate = true;
+            targetSurfaceUniforms.uCityLightsMap.value = full.cityLightsMap;
+          }
+        }
+        if (targetCloudMesh && full.cloudMap) {
+          const cloudMat = targetCloudMesh.material as THREE.MeshStandardMaterial;
+          cloudMat.map = full.cloudMap;
+        }
+
+        oldAlbedo.dispose();
+        oldNormal.dispose();
+        oldRoughness.dispose();
+        oldEmissive?.dispose();
+        oldCityLights?.dispose();
+        oldCloud?.dispose();
+      });
+    }
   }
 
   // 4. Annular Planetary Rings (analytical ray-sphere planet eclipse shadow + phase scattering)
@@ -1099,12 +1203,14 @@ function buildAsteroidBelt(
 export function buildStarSystem(
   system: StarSystemData,
   maxAnisotropy: number,
-  isSoftwareGl: boolean
+  isSoftwareGl: boolean,
+  opts?: { shouldDeferUpgrade?: () => boolean }
 ): BuiltSystem {
   const systemGroup = new THREE.Group();
   systemGroup.name = `system-${system.id}`;
   const disposables: { dispose: () => void }[] = [];
   const raycastProxies: THREE.Object3D[] = [];
+  const progressiveUpgrades: (() => void)[] = [];
 
   // Host star
   const star = buildStarAssembly(system.star, disposables);
@@ -1118,11 +1224,72 @@ export function buildStarSystem(
   // Planets
   const planets: BuiltPlanet[] = [];
   for (const pData of system.planets) {
-    const built = buildPlanetAssembly(pData, maxAnisotropy, isSoftwareGl, disposables);
+    const built = buildPlanetAssembly(
+      pData,
+      maxAnisotropy,
+      isSoftwareGl,
+      disposables,
+      progressiveUpgrades
+    );
     systemGroup.add(built.rootGroup);
     orbitsGroup.add(built.orbitLine);
     raycastProxies.push(built.proxyMesh);
     planets.push(built);
+  }
+
+  // Schedule non-blocking progressive texture upgrades (1 planet per idle frame)
+  if (progressiveUpgrades.length > 0 && typeof window !== 'undefined') {
+    let cancelled = false;
+    let idleHandle: number | null = null;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    const rIC = (
+      window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        cancelIdleCallback?: (id: number) => void;
+      }
+    ).requestIdleCallback;
+    const cIC = (
+      window as Window & {
+        cancelIdleCallback?: (id: number) => void;
+      }
+    ).cancelIdleCallback;
+
+    const scheduleNext = () => {
+      if (cancelled || progressiveUpgrades.length === 0) return;
+      const runNext = () => {
+        idleHandle = null;
+        timeoutHandle = null;
+        if (cancelled || progressiveUpgrades.length === 0) return;
+        if (opts?.shouldDeferUpgrade?.()) {
+          timeoutHandle = setTimeout(scheduleNext, 200);
+          return;
+        }
+        const task = progressiveUpgrades.shift();
+        if (task) task();
+        scheduleNext();
+      };
+      if (typeof rIC === 'function') {
+        idleHandle = rIC(runNext, { timeout: 250 });
+      } else {
+        timeoutHandle = setTimeout(runNext, 16);
+      }
+    };
+
+    disposables.push({
+      dispose: () => {
+        cancelled = true;
+        progressiveUpgrades.length = 0;
+        if (idleHandle !== null && typeof cIC === 'function') {
+          cIC(idleHandle);
+          idleHandle = null;
+        }
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle);
+          timeoutHandle = null;
+        }
+      },
+    });
+    scheduleNext();
   }
 
   // Ecliptic plane, Armillary ring & Habitable Zone
