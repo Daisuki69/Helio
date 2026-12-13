@@ -51,6 +51,10 @@ const GLSL_NOISE_3D = /* glsl */ `
     );
   }
 
+  float oFbm2(vec3 p) {
+    return 0.62 * oNoise3(p) + 0.38 * oNoise3(p * 2.13 + vec3(0.19, -0.14, 0.11));
+  }
+
   float oFbm3(vec3 p) {
     float v = 0.0;
     float a = 0.5;
@@ -362,13 +366,18 @@ export function enhancePlanetSurfaceMaterial(
       )
       .replace(
         '#include <map_fragment>',
-        `#ifdef USE_MAP
-          float oMapAlt = length(cameraPosition - uPlanetCenter) / max(0.01, uPlanetRadius);
-          float oWarpAmt = smoothstep(3.2, 1.04, oMapAlt) * (1.0 - uIsGasGiant * 0.85) * 0.0034;
-          vec2 oUvJitter = vec2(
-            oFbm3(vObjDir * 85.0) - 0.5,
-            oFbm3(vObjDir * 85.0 + vec3(5.2, 1.3, 8.7)) - 0.5
-          ) * oWarpAmt;
+        `float oCamAlt = length(cameraPosition - uPlanetCenter) / max(0.01, uPlanetRadius);
+        float oSurfMed = 0.5;
+        float oSurfFine = 0.5;
+        #ifdef USE_MAP
+          vec2 oUvJitter = vec2(0.0);
+          if (oCamAlt < 3.2 && uIsGasGiant < 0.5) {
+            float oWarpAmt = smoothstep(3.2, 1.04, oCamAlt) * 0.0034;
+            oUvJitter = vec2(
+              oNoise3(vObjDir * 85.0) - 0.5,
+              oNoise3(vObjDir * 85.0 + vec3(5.2, 1.3, 8.7)) - 0.5
+            ) * oWarpAmt;
+          }
           vec4 sampledDiffuseColor = texture2D( map, vMapUv + oUvJitter );
           #ifdef DECODE_VIDEO_TEXTURE
             sampledDiffuseColor = sRGBTransferEOTF( sampledDiffuseColor );
@@ -379,59 +388,53 @@ export function enhancePlanetSurfaceMaterial(
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
-        float oCamAlt = length(cameraPosition - uPlanetCenter) / max(0.01, uPlanetRadius);
         float oNearDetail = smoothstep(2.6, 1.03, oCamAlt);
         vec3 oSampleP = uIsGasGiant > 0.5
           ? vec3(vObjDir.x * 0.55 + uTime * 0.008, vObjDir.y * 2.4, vObjDir.z * 0.55)
           : vObjDir;
 
-        // Smooth out equirectangular pole stretching only right at Arctic/Antarctic latitudes (>63 deg)
-        if (uIsWaterWorld > 0.5) {
-          float oPoleLat = abs(vObjDir.y) + (oFbm3(vObjDir * 16.0) - 0.5) * 0.09;
+        if (uIsWaterWorld > 0.5 && abs(vObjDir.y) > 0.76) {
+          float oPoleLat = abs(vObjDir.y) + (oNoise3(vObjDir * 16.0) - 0.5) * 0.09;
           float oPolarCap = smoothstep(0.88, 0.96, oPoleLat);
-          vec3 oIceCol = mix(vec3(0.84, 0.91, 0.97), vec3(0.96, 0.98, 1.0), oFbm3(vObjDir * 42.0));
+          vec3 oIceCol = mix(vec3(0.84, 0.91, 0.97), vec3(0.96, 0.98, 1.0), oNoise3(vObjDir * 42.0));
           diffuseColor.rgb = mix(diffuseColor.rgb, oIceCol, oPolarCap);
         }
 
-        float oMicro = oFbm3(oSampleP * 28.0);
-        float oMicroMed = oNoise3(oSampleP * 130.0);
-        float oMicroFine = oNoise3(oSampleP * 380.0);
-        float oMicroUltra = oNoise3(oSampleP * 920.0);
-        float oGrit = (oMicro - 0.5) * 0.28
-          + (oMicroMed - 0.5) * 0.32 * oNearDetail
-          + (oMicroFine - 0.5) * 0.26 * oNearDetail
-          + (oMicroUltra - 0.5) * 0.18 * oNearDetail;
+        float oMicro = oFbm2(oSampleP * 28.0);
+        float oGrit = (oMicro - 0.5) * 0.28;
+        if (oCamAlt < 2.65) {
+          oSurfMed = oNoise3(oSampleP * 130.0);
+          oSurfFine = oNoise3(oSampleP * 380.0);
+          oGrit += (oSurfMed - 0.5) * 0.32 * oNearDetail + (oSurfFine - 0.5) * 0.26 * oNearDetail;
+        }
         diffuseColor.rgb = clamp(diffuseColor.rgb * (1.0 + oGrit), 0.0, 1.38);`
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
         float oIsOcean = smoothstep(0.62, 0.36, roughnessFactor) * uIsWaterWorld;
-        float oWaveAlt = length(cameraPosition - uPlanetCenter) / max(0.01, uPlanetRadius);
-        float oWaveNear = smoothstep(2.6, 1.04, oWaveAlt);
-        float oWaveTime = uTime * 0.16;
-        float oRipple = mix(
-          0.5,
-          oNoise3(vObjDir * 95.0 + vec3(oWaveTime, 0.0, -oWaveTime * 0.7)),
-          0.25 + 0.75 * oWaveNear
-        );
-        roughnessFactor = clamp(
-          roughnessFactor + (1.0 - oIsOcean) * (oNoise3(vObjDir * 64.0) - 0.5) * 0.14 * (0.35 + 0.65 * oWaveNear) - oIsOcean * (0.08 - oRipple * 0.06),
-          0.14,
-          0.98
-        );`
+        if (oCamAlt < 2.65) {
+          float oWaveNear = smoothstep(2.6, 1.04, oCamAlt);
+          float oRipple = oIsOcean > 0.05
+            ? oNoise3(vObjDir * 95.0 + vec3(uTime * 0.16, 0.0, -uTime * 0.11))
+            : 0.5;
+          roughnessFactor = clamp(
+            roughnessFactor + (1.0 - oIsOcean) * (oSurfMed - 0.5) * 0.14 * oWaveNear - oIsOcean * (0.08 - oRipple * 0.06),
+            0.14,
+            0.98
+          );
+        }`
       )
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        {
-          float oDistR = length(cameraPosition - uPlanetCenter) / max(0.01, uPlanetRadius);
-          float oNearNorm = smoothstep(2.6, 1.03, oDistR);
-          float oDetailAmp = mix(0.014, 0.24, oNearNorm) * (1.0 - uIsGasGiant * 0.78);
+        if (oCamAlt < 2.65 && uIsGasGiant < 0.5) {
+          float oNearNorm = smoothstep(2.6, 1.03, oCamAlt);
+          float oDetailAmp = mix(0.018, 0.24, oNearNorm);
           float oOc = smoothstep(0.62, 0.36, roughnessFactor) * uIsWaterWorld;
           float oH = mix(
-            oFbm3(vObjDir * 44.0) * 0.48 + oNoise3(vObjDir * 155.0) * 0.26 * oNearNorm + oNoise3(vObjDir * 460.0) * 0.18 * oNearNorm + oNoise3(vObjDir * 960.0) * 0.08 * oNearNorm,
-            (oNoise3(vObjDir * 46.0 + vec3(uTime * 0.14, 0.0, -uTime * 0.10)) * 0.55 + oNoise3(vObjDir * 210.0 - vec3(uTime * 0.12)) * 0.45 * oNearNorm) * 0.42,
+            oSurfMed * 0.56 + oSurfFine * 0.44,
+            oNoise3(vObjDir * 52.0 + vec3(uTime * 0.14, 0.0, -uTime * 0.10)) * 0.42,
             oOc
           );
           vec3 dPosX = dFdx(vOrreryViewPos);
@@ -440,7 +443,7 @@ export function enhancePlanetSurfaceMaterial(
           float dHY = dFdy(oH);
           float det = max(1e-7, dot(cross(dPosX, dPosY), cross(dPosX, dPosY)));
           vec3 surfGrad = (dHX * cross(normal, dPosY) + dHY * cross(dPosX, normal)) * inversesqrt(det);
-          normal = normalize(normal - surfGrad * clamp(oDetailAmp * 1.45, 0.0, 0.32));
+          normal = normalize(normal - surfGrad * clamp(oDetailAmp * 1.4, 0.0, 0.32));
         }`
       )
       .replace(
@@ -451,8 +454,7 @@ export function enhancePlanetSurfaceMaterial(
           vec3 oSun = normalize(-vWorldPos);
           float oNdotV = max(0.0, dot(oWNorm, oView));
           float oNdotL = dot(oWNorm, oSun);
-          float oAlt = length(cameraPosition - uPlanetCenter) / max(0.01, uPlanetRadius);
-          float oNear = smoothstep(2.8, 1.05, oAlt);
+          float oNear = oCamAlt < 2.8 ? smoothstep(2.8, 1.05, oCamAlt) : 0.0;
 
           // Sunlit ocean specular glints on water regions
           if (uIsWaterWorld > 0.5) {
@@ -460,7 +462,9 @@ export function enhancePlanetSurfaceMaterial(
             if (oWaterAmt > 0.01) {
               vec3 oHalf = normalize(oSun + oView);
               float oSpec = pow(max(0.0, dot(oWNorm, oHalf)), mix(36.0, 82.0, oNear));
-              float oWaveMask = mix(0.82, 0.55 + 0.45 * oNoise3(vObjDir * 125.0 + vec3(uTime * 0.15, 0.0, 0.0)), oNear);
+              float oWaveMask = (oCamAlt < 2.65)
+                ? mix(0.82, 0.55 + 0.45 * oNoise3(vObjDir * 125.0 + vec3(uTime * 0.15, 0.0, 0.0)), oNear)
+                : 0.82;
               gl_FragColor.rgb += vec3(1.0, 0.94, 0.82) * oSpec * oWaveMask * oWaterAmt * 0.62 * smoothstep(-0.08, 0.35, oNdotL);
             }
           }
@@ -539,22 +543,18 @@ export function enhanceCloudLayerMaterial(
         `#include <map_fragment>
         {
           float cAlt = length(cameraPosition - uPlanetCenter) / max(0.01, uPlanetRadius);
-          float cNear = smoothstep(2.2, 1.015, cAlt);
+          float cNear = cAlt < 2.2 ? smoothstep(2.2, 1.015, cAlt) : 0.0;
           vec3 cP = vCloudObjDir * 28.0 + vec3(uTime * 0.025, 0.0, -uTime * 0.015);
-          float billow = oFbm3(cP);
-          float wisp = oNoise3(cP * 4.6 - vec3(uTime * 0.04, 0.0, 0.0));
-          float fineWisp = oNoise3(cP * 13.5 + vec3(0.0, uTime * 0.02, 0.0)) * cNear;
-          float microEdge = oNoise3(cP * 34.0) * cNear;
-          float cloudDensity = billow * 0.46 + wisp * 0.28 + fineWisp * 0.16 + microEdge * 0.10 + diffuseColor.a * 0.36;
-          float carvedAlpha = smoothstep(0.56, 0.88, cloudDensity);
-          float diveBoost = mix(1.0, 1.48, smoothstep(1.0085, 1.0055, cAlt));
+          float billow = oFbm2(cP);
+          float fineWisp = cAlt < 2.2 ? oNoise3(cP * 11.5 + vec3(0.0, uTime * 0.02, 0.0)) * cNear : 0.0;
+          float cloudDensity = billow * 0.66 + fineWisp * 0.24 + diffuseColor.a * 0.38;
+          float carvedAlpha = smoothstep(0.54, 0.86, cloudDensity);
+          float diveBoost = cAlt < 1.02 ? mix(1.0, 1.48, smoothstep(1.0085, 1.0055, cAlt)) : 1.0;
           vec3 cV = normalize(cameraPosition - vCloudWorldPos);
           vec3 cN = normalize(vCloudWorldNorm);
-          // Fade out grazing horizon edge so clouds melt smoothly into Rayleigh sky haze without a hard shelf line
-          float limbFeather = mix(1.0, smoothstep(0.05, 0.30, max(0.0, dot(cN, cV))), smoothstep(2.2, 1.04, cAlt));
-          diffuseColor.a = clamp(carvedAlpha * (0.42 + 0.58 * diffuseColor.a) * diveBoost * limbFeather, 0.0, 0.92);
+          float limbFeather = cAlt < 2.2 ? mix(1.0, smoothstep(0.05, 0.30, max(0.0, dot(cN, cV))), cNear) : 1.0;
+          diffuseColor.a = clamp(carvedAlpha * (0.45 + 0.55 * diffuseColor.a) * diveBoost * limbFeather, 0.0, 0.92);
 
-          // Crisp sunlit cumulus crests & luminous backlit silver lining
           vec3 cL = normalize(-vCloudWorldPos);
           float silver = pow(max(0.0, dot(cV, -cL)), 3.0) * 0.45;
           float dayCrest = smoothstep(-0.22, 0.48, dot(cN, cL));

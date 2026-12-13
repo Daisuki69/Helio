@@ -170,6 +170,7 @@ export class OrreryEngine {
   private currentDescentProgress = 0;
   private currentFovDeg = BASE_SPACE_FOV_DEG;
   private targetFovDeg = BASE_SPACE_FOV_DEG;
+  private depthTier: 'far' | 'mid' | 'near' = 'far';
 
   // Focus glide & spherical Orbit around focused planet (for standard PC wheel zoom-to-land!)
   private focusedBodyId: string | null = null;
@@ -243,7 +244,6 @@ export class OrreryEngine {
       this.renderer = new THREE.WebGLRenderer({
         antialias: !this.isSoftwareGl,
         powerPreference: 'high-performance',
-        logarithmicDepthBuffer: true,
       });
     } catch {
       this.callbacks.onWebGLStatusChange?.('unsupported');
@@ -254,11 +254,10 @@ export class OrreryEngine {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.12;
     this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2)
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5)
     );
     this.renderer.setSize(width, height);
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.enabled = false;
     this.renderer.domElement.style.touchAction = 'none';
     this.container.appendChild(this.renderer.domElement);
 
@@ -273,8 +272,8 @@ export class OrreryEngine {
     this.scene.environmentIntensity = 0.42;
     pmremGenerator.dispose();
 
-    // Telephoto free-roam camera with logarithmic depth buffer so diving through thick clouds never clips or z-fights
-    this.camera = new THREE.PerspectiveCamera(BASE_SPACE_FOV_DEG, width / height, 0.04, 64000);
+    // Adaptive depth tiers allow standard Early-Z hardware depth buffer with crisp close-up precision
+    this.camera = new THREE.PerspectiveCamera(BASE_SPACE_FOV_DEG, width / height, 1.8, 28000);
     this.camera.position.set(...this.currentSystemData.overviewCameraPos);
     this.orientCameraToward(0, 0, 0, true);
 
@@ -285,20 +284,7 @@ export class OrreryEngine {
 
     this.keyDirLight = new THREE.DirectionalLight(0xffe9c7, 0.72);
     this.keyDirLight.position.set(1240, 1900, 1440);
-    this.keyDirLight.castShadow = !this.isSoftwareGl;
-    if (!this.isSoftwareGl) {
-      this.keyDirLight.shadow.mapSize.width = 1024;
-      this.keyDirLight.shadow.mapSize.height = 1024;
-      const d = 2480;
-      this.keyDirLight.shadow.camera.left = -d;
-      this.keyDirLight.shadow.camera.right = d;
-      this.keyDirLight.shadow.camera.top = d;
-      this.keyDirLight.shadow.camera.bottom = -d;
-      this.keyDirLight.shadow.camera.near = 8;
-      this.keyDirLight.shadow.camera.far = 7200;
-      this.keyDirLight.shadow.bias = -0.0005;
-      this.keyDirLight.shadow.normalBias = 0.02;
-    }
+    this.keyDirLight.castShadow = false;
     this.scene.add(this.keyDirLight);
 
     const hemiFill = new THREE.HemisphereLight(0x5276b8, 0x0e1422, 0.56);
@@ -1287,7 +1273,7 @@ export class OrreryEngine {
       const isFocused = this.focusedBodyId === built.data.id;
       const isHovered = this.hoveredBodyId === built.data.id;
       const ringMat = built.focusRingMesh.material as THREE.MeshBasicMaterial;
-      const hideDuringDive = isFocused && this.currentDescentProgress > 0.08;
+      const hideDuringDive = isFocused && approachNorm > 0.05;
       if (isFocused) {
         built.axisGroup.visible = !hideDuringDive;
       }
@@ -1595,11 +1581,33 @@ export class OrreryEngine {
       );
     }
 
-    // Dynamic telephoto dive FOV interpolation (30 deg deep space -> 19 deg cloud descent)
+    // Dynamic telephoto dive FOV + adaptive depth-plane precision (keeps Early-Z enabled with zero clipping)
+    const clearance = this.getNearestSurfaceClearance();
+    const nextTier: 'far' | 'mid' | 'near' =
+      clearance < 4.5 ? 'near' : clearance < 40 ? 'mid' : 'far';
+    let projDirty = false;
+    if (nextTier !== this.depthTier) {
+      this.depthTier = nextTier;
+      if (nextTier === 'near') {
+        this.camera.near = 0.06;
+        this.camera.far = 14000;
+      } else if (nextTier === 'mid') {
+        this.camera.near = 0.35;
+        this.camera.far = 20000;
+      } else {
+        this.camera.near = 1.8;
+        this.camera.far = 28000;
+      }
+      projDirty = true;
+    }
+
     const fovDiff = this.targetFovDeg - this.currentFovDeg;
     if (Math.abs(fovDiff) > 0.02) {
       this.currentFovDeg += fovDiff * Math.min(1, dt * 8.5);
       this.camera.fov = this.currentFovDeg;
+      projDirty = true;
+    }
+    if (projDirty) {
       this.camera.updateProjectionMatrix();
     }
 
@@ -1759,16 +1767,22 @@ export class OrreryEngine {
     if (closestDist <= metrics.warnRadius) {
       this.currentDescentProgress = metrics.progress;
       this.syncVisibilityWithDescent();
-      if (now - this.lastProximityEmitMs >= 50 || !this.hadProximity) {
-        this.lastProximityEmitMs = now;
-        this.hadProximity = true;
-        this.callbacks.onProximityChange?.({
-          planet: closestPlanet,
-          distance: closestDist,
-          threshold: metrics.entryThreshold,
-          progress: metrics.progress,
-          cloudVeilOpacity: metrics.cloudVeilOpacity,
-        });
+      // Only trigger React veil re-renders inside the final cloud plunge (>0.005 veil opacity)
+      if (metrics.cloudVeilOpacity > 0.005) {
+        if (now - this.lastProximityEmitMs >= 50 || !this.hadProximity) {
+          this.lastProximityEmitMs = now;
+          this.hadProximity = true;
+          this.callbacks.onProximityChange?.({
+            planet: closestPlanet,
+            distance: closestDist,
+            threshold: metrics.entryThreshold,
+            progress: metrics.progress,
+            cloudVeilOpacity: metrics.cloudVeilOpacity,
+          });
+        }
+      } else if (this.hadProximity) {
+        this.hadProximity = false;
+        this.callbacks.onProximityChange?.(null);
       }
     } else if (this.hadProximity || this.currentDescentProgress > 0) {
       this.hadProximity = false;
@@ -1846,7 +1860,7 @@ export class OrreryEngine {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
     this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2)
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5)
     );
   };
 

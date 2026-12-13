@@ -493,7 +493,9 @@ function buildPlanetAssembly(
       isGasGiant,
     });
 
-    const surfaceGeo = new THREE.SphereGeometry(planet.radiusVisual, 128, 90);
+    const wSegs = isGasGiant || planet.surfaceStyle === 'venus' ? 56 : 84;
+    const hSegs = isGasGiant || planet.surfaceStyle === 'venus' ? 40 : 60;
+    const surfaceGeo = new THREE.SphereGeometry(planet.radiusVisual, wSegs, hSegs);
     const posAttr = surfaceGeo.attributes.position as THREE.BufferAttribute;
     const uvAttr = surfaceGeo.attributes.uv as THREE.BufferAttribute;
     posAttr.setUsage(THREE.DynamicDrawUsage);
@@ -544,8 +546,8 @@ function buildPlanetAssembly(
     );
 
     const sphereMesh = new THREE.Mesh(surfaceGeo, surfaceMat);
-    sphereMesh.castShadow = !isSoftwareGl;
-    sphereMesh.receiveShadow = !isSoftwareGl;
+    sphereMesh.castShadow = false;
+    sphereMesh.receiveShadow = false;
     surfaceMesh = sphereMesh;
     tiltGroup.add(surfaceMesh);
     disposables.push(surfaceGeo, surfaceMat);
@@ -592,14 +594,14 @@ function buildPlanetAssembly(
     };
   }
 
-  // 2. Surface-Hugging Parallax Cloud Strata (lower cumulus at 1.0058R + upper cirrus at 1.0076R)
+  // 2. Single Surface-Hugging Cumulus Cloud Stratum (1.0062R — zero multi-shell overdraw!)
   let cloudMesh: THREE.Mesh | undefined;
   if (planet.hasClouds && cloudMap) {
-    const cloudGeo = new THREE.SphereGeometry(planet.radiusVisual * 1.0058, 96, 64);
+    const cloudGeo = new THREE.SphereGeometry(planet.radiusVisual * 1.0062, 76, 54);
     const cloudMat = new THREE.MeshStandardMaterial({
       map: cloudMap,
       transparent: true,
-      opacity: Math.min(0.52, planet.cloudOpacity ?? 0.46),
+      opacity: Math.min(0.56, planet.cloudOpacity ?? 0.5),
       emissive: new THREE.Color('#dbeafe'),
       emissiveMap: cloudMap,
       emissiveIntensity: 0.14,
@@ -612,34 +614,14 @@ function buildPlanetAssembly(
     cloudMesh = new THREE.Mesh(cloudGeo, cloudMat);
     cloudMesh.renderOrder = 2;
 
-    const upperCloudGeo = new THREE.SphereGeometry(planet.radiusVisual * 1.0076, 84, 56);
-    const upperCloudMat = new THREE.MeshStandardMaterial({
-      map: cloudMap,
-      transparent: true,
-      opacity: Math.min(0.42, (planet.cloudOpacity ?? 0.46) * 0.58),
-      emissive: new THREE.Color('#eef6ff'),
-      emissiveMap: cloudMap,
-      emissiveIntensity: 0.11,
-      roughness: 0.9,
-      metalness: 0.0,
-      side: THREE.FrontSide,
-      depthWrite: false,
-    });
-    cloudUniforms.push(enhanceCloudLayerMaterial(upperCloudMat, planet.radiusVisual, 'upper'));
-    const upperCloudMesh = new THREE.Mesh(upperCloudGeo, upperCloudMat);
-    upperCloudMesh.rotation.y = 1.15;
-    upperCloudMesh.rotation.z = 0.08;
-    upperCloudMesh.renderOrder = 2;
-    cloudMesh.add(upperCloudMesh);
-
     tiltGroup.add(cloudMesh);
-    disposables.push(cloudGeo, cloudMat, upperCloudGeo, upperCloudMat);
+    disposables.push(cloudGeo, cloudMat);
   }
 
   // 3. Physical Rayleigh + Mie Atmospheric Sky-Dome & Curved Horizon Scattering (1.085R BackSide)
   if (planet.atmosphereColor) {
     const atmoRadius = planet.radiusVisual * 1.085;
-    const atmoGeo = new THREE.SphereGeometry(atmoRadius, 64, 44);
+    const atmoGeo = new THREE.SphereGeometry(atmoRadius, 48, 34);
     atmoHandle = createAtmosphereMaterial(
       planet.atmosphereColor,
       planet.atmosphereIntensity ?? 0.72,
@@ -1009,7 +991,7 @@ function buildAsteroidBelt(
     flatShading: true,
   });
 
-  const instanceCount = Math.min(belt.count, 420);
+  const instanceCount = Math.min(belt.count, 320);
   const mesh = new THREE.InstancedMesh(geo, mat, instanceCount);
   const dummy = new THREE.Object3D();
   const cA = new THREE.Color(belt.colorA);
