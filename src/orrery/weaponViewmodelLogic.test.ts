@@ -11,12 +11,12 @@ import {
 } from './weaponViewmodelLogic';
 
 describe('first-person weapon viewmodel kinematics', () => {
-  it('defines a unique archetype & recoil profile for all 8 orbital and 8 surface weapons', () => {
+  it('defines a unique archetype & recoil profile for all 16 orbital and 12 surface weapons', () => {
     const allIds: AnyActiveWeaponId[] = [
       ...ORBITAL_WEAPONS.map((w) => w.id),
       ...SURFACE_WEAPONS.map((w) => w.id as AnyActiveWeaponId),
     ];
-    assert.equal(allIds.length, 16);
+    assert.equal(allIds.length, 28);
     const archetypes = new Set<string>();
     for (const id of allIds) {
       const profile = getViewmodelProfile(id);
@@ -24,7 +24,7 @@ describe('first-person weapon viewmodel kinematics', () => {
       assert.match(profile.accentHex, /^#[0-9A-Fa-f]{6}$/);
       archetypes.add(profile.archetype);
     }
-    assert.equal(archetypes.size, 16, 'every weapon should have a distinct 3D silhouette archetype');
+    assert.equal(archetypes.size, 28, 'every weapon should have a distinct 3D silhouette archetype');
   });
 
   it('hides cleanly when unarmed and smoothly raises into view when equipping a weapon', () => {
@@ -70,7 +70,7 @@ describe('first-person weapon viewmodel kinematics', () => {
 
   it('applies recoil kickback, muzzle flash, barrel spin, and smooth spring recovery on fire', () => {
     const state = createViewmodelKinematicsState();
-    equipViewmodelWeapon(state, 'plasma-gatling');
+    equipViewmodelWeapon(state, 'bounce-cannon');
     for (let i = 0; i < 30; i++) {
       stepViewmodelKinematics(state, {
         dt: 0.016,

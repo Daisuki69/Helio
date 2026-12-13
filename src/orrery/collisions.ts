@@ -110,6 +110,7 @@ function resolveCylinderListPass(
 
   for (let i = 0; i < list.length; i++) {
     const c = list[i];
+    if (c.radius <= 0) continue;
     const minDist = playerRadius + c.radius;
     const ox = pos.x - c.x;
     const oz = pos.z - c.z;
@@ -182,6 +183,7 @@ export function resolveAgent2DCollisions(
     let passHit = false;
     for (let i = 0; i < colliders.length; i++) {
       const c = colliders[i];
+      if (c.radius <= 0) continue;
       const minDist = agentRadius + c.radius;
       const ox = pos.x - c.x;
       const oz = pos.y - c.z;
@@ -222,6 +224,7 @@ export function isSurfacePointClear(
 ): boolean {
   for (let i = 0; i < colliders.length; i++) {
     const c = colliders[i];
+    if (c.radius <= 0) continue;
     const minDist = clearanceRadius + c.radius;
     const ox = x - c.x;
     const oz = z - c.z;

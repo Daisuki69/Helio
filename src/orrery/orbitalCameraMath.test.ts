@@ -5,8 +5,11 @@ import {
   computeDescentMetrics,
   computeLogZoomDistance,
   computeOrbitFocusPosition,
+  computeStarApproachMetrics,
+  computeSunlitOrbitAzimuth,
   getPlanetEntryThreshold,
   MIN_DIVE_FOV_DEG,
+  MIN_SUN_SKIM_FOV_DEG,
 } from './orbitalCameraMath';
 
 describe('orbital camera scale, logarithmic zoom, and telephoto cloud-dive math', () => {
@@ -62,5 +65,44 @@ describe('orbital camera scale, logarithmic zoom, and telephoto cloud-dive math'
 
     const dist = Math.hypot(p.x - 50, p.y - 10, p.z - -25);
     assert.ok(Math.abs(dist - 40) < 1e-6);
+  });
+
+  it('points focus camera azimuth toward the sunlit face in every quadrant and handles star origin', () => {
+    const quadrants: [number, number][] = [
+      [500, 300],
+      [-500, 300],
+      [-500, -300],
+      [500, -300],
+    ];
+    for (const [px, pz] of quadrants) {
+      const az = computeSunlitOrbitAzimuth(px, pz, 0.16);
+      const cam = computeOrbitFocusPosition(px, 0, pz, az, 0, 120);
+      const toCamX = cam.x - px;
+      const toCamZ = cam.z - pz;
+      const toSunX = -px;
+      const toSunZ = -pz;
+      const dot =
+        (toCamX * toSunX + toCamZ * toSunZ) /
+        (Math.hypot(toCamX, toCamZ) * Math.hypot(toSunX, toSunZ));
+      assert.ok(dot > 0.95, `expected sunlit face dot > 0.95 for (${px},${pz}), got ${dot}`);
+    }
+    const starAz = computeSunlitOrbitAzimuth(0, 0);
+    assert.ok(Number.isFinite(starAz));
+  });
+
+  it('frames the host star at base FOV on focus and narrows telephoto FOV smoothly on close approach', () => {
+    const starR = 176.0;
+    const focused = computeStarApproachMetrics(starR * 6.4, starR);
+    assert.equal(focused.progress, 0);
+    assert.equal(focused.targetFovDeg, BASE_SPACE_FOV_DEG);
+
+    const mid = computeStarApproachMetrics(starR * 2.1, starR);
+    assert.ok(mid.progress > 0.45 && mid.progress < 0.75);
+    assert.ok(mid.targetFovDeg < BASE_SPACE_FOV_DEG - 4);
+    assert.ok(mid.targetFovDeg > MIN_SUN_SKIM_FOV_DEG);
+
+    const close = computeStarApproachMetrics(starR * 1.028, starR);
+    assert.equal(close.progress, 1);
+    assert.ok(Math.abs(close.targetFovDeg - MIN_SUN_SKIM_FOV_DEG) < 0.05);
   });
 });

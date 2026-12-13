@@ -4,25 +4,55 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import type { PlanetData, StarSystemData } from '../data/systems';
-import { buildBackgroundStarfield, buildStarSystem, type BuiltPlanet, type BuiltSystem } from './builders';
+import {
+  buildBackgroundStarfield,
+  buildStarSystem,
+  type BuiltMoon,
+  type BuiltPlanet,
+  type BuiltSystem,
+} from './builders';
 import { resolveOrbitalMovement, type OrbitalSphereCollider } from './collisions';
+import {
+  createGravitationalLensingPass,
+  type GravitationalLensingPassHandle,
+} from './dualKawaseBloom';
 import { evaluateKeplerOrbit, type LiveOrbitalState } from './kepler';
 import {
   BASE_SPACE_FOV_DEG,
   computeDescentMetrics,
   computeLogZoomDistance,
   computeOrbitFocusPosition,
+  computeStarApproachMetrics,
+  computeSunlitOrbitAzimuth,
   getPlanetEntryThreshold,
 } from './orbitalCameraMath';
-import { OrbitalWeaponSystem } from './orbitalWeaponsFx';
+import {
+  OrbitalWeaponSystem,
+  type PlanetHitMeta,
+  type SpaceEnvironmentHooks,
+  type SpaceRayHit,
+} from './orbitalWeaponsFx';
+import {
+  applyAxialWobbleImpulse,
+  computeRailgunCharge,
+  computeTrenchSamplePoints,
+  createAxialWobbleState,
+  evaluateCryoShatter,
+  stepAxialWobble,
+  type AxialWobbleState,
+} from './orbitalWeaponMechanics';
 import {
   applySurfaceCrater,
   applySurfaceFreeze,
   applyThroughBore,
+  applyTrenchSlice,
   paintDamageCrater,
   paintDamageFreeze,
+  paintThermalWave,
+  repairSurfacePatch,
   resetDamageMask,
   resetPlanetCrust,
+  sampleFrostAt,
   stepDamageThermalCooling,
 } from './planetDamage';
 import { playWeaponSfx } from './sfx';
@@ -32,6 +62,37 @@ import {
   beginRendererFrame,
   detachRenderer,
 } from './sharedRenderer';
+import {
+  computeEclipseFactor,
+  computeOrbitToSurfaceArrival,
+  type SurfaceArrivalState,
+} from './step4Mechanics';
+import {
+  applyMoonDamage,
+  applyStarDamage,
+  createMoonDestructionState,
+  createPlanetSplitState,
+  createStarDestructionState,
+  damageBeltAlongRay,
+  damageBeltInSphere,
+  evaluatePlanetSplitTrigger,
+  isGasGiantStyle,
+  knockMoonRogue,
+  paintRingImpact,
+  recordPlanetSliceArc,
+  resetBeltDestructionState,
+  resetMoonDestructionState,
+  resetPlanetSplitState,
+  resetRingDamageMask,
+  resetStarDestructionState,
+  stepPlanetSplit,
+  stepRingDamageCooling,
+  stepRogueMoon,
+  stepStarDestruction,
+  type MoonDestructionState,
+  type PlanetSplitState,
+  type StarDestructionState,
+} from './spaceDestruction';
 import type { VaginaMoonPose } from './vaginaOrbit';
 import {
   applyPlanetDamage,
@@ -78,8 +139,10 @@ export interface OrreryCallbacks {
   onTelemetryTick: (snapshot: TelemetrySnapshot) => void;
   onLabelsProject: (labels: LabelProjection[]) => void;
   onProximityChange?: (approach: ProximityApproach | null) => void;
-  onEnterPlanetSurface?: (planet: PlanetData) => void;
+  onEnterPlanetSurface?: (planet: PlanetData, arrival?: SurfaceArrivalState) => void;
+  onPrewarmPlanet?: (planet: PlanetData) => void;
   onPlanetIntegrityChange?: (integrity: Record<string, PlanetIntegrityState>) => void;
+  onWeaponChargeChange?: (charge: number) => void;
   onWebGLStatusChange?: (status: 'ready' | 'lost' | 'unsupported') => void;
 }
 
@@ -122,6 +185,14 @@ const _vaginaPose: VaginaMoonPose = {
 };
 
 const _moonWorldPos = new THREE.Vector3();
+const _shockCenters = [
+  new THREE.Vector3(),
+  new THREE.Vector3(),
+  new THREE.Vector3(),
+];
+const _bhViewPos = new THREE.Vector3();
+const _bhNdc = new THREE.Vector3();
+const _eclipseSamplePos = new THREE.Vector3();
 const _fireOrigin = new THREE.Vector3();
 const _aimTargetPoint = new THREE.Vector3();
 const _fireDir = new THREE.Vector3();
@@ -131,8 +202,18 @@ const _localExitDir = new THREE.Vector3();
 const _worldNormal = new THREE.Vector3();
 const _worldExitPos = new THREE.Vector3();
 const _worldExitDir = new THREE.Vector3();
+const _worldExitJetEnd = new THREE.Vector3();
 const _invMatrix = new THREE.Matrix4();
 const _normalMat = new THREE.Matrix3();
+const _zeroScaleMat = new THREE.Matrix4().makeScale(0, 0, 0);
+const _spaceHitPos = new THREE.Vector3();
+const _spaceHitDir = new THREE.Vector3();
+const _ringLocalOrigin = new THREE.Vector3();
+const _ringLocalDir = new THREE.Vector3();
+const _beltRockPos = new THREE.Vector3();
+const _starBaseColor = new THREE.Color(0xfff1d6);
+const _starNeutronColor = new THREE.Color(0x7dd3fc);
+const _moonTintColor = new THREE.Color();
 const MAX_PITCH = THREE.MathUtils.degToRad(88);
 const CAMERA_COLLISION_RADIUS = 0.025;
 
@@ -144,6 +225,8 @@ export class OrreryEngine {
   private renderer!: THREE.WebGLRenderer;
   private composer: EffectComposer | null = null;
   private bloomPass: UnrealBloomPass | null = null;
+  private lensingPass: GravitationalLensingPassHandle | null = null;
+  private lastPrewarmPlanetId: string | null = null;
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
   private starLight!: THREE.PointLight;
@@ -217,16 +300,35 @@ export class OrreryEngine {
   private labelProjections: LabelProjection[] = [];
   private orbitalColliders: OrbitalSphereCollider[] = [];
 
-  // Orbital Solar Smash weapons, planetary integrity & camera shake
   private weaponFx!: OrbitalWeaponSystem;
   private planetIntegrity = new Map<string, PlanetIntegrityState>();
   private planetDisplacement = new Map<
     string,
     { offset: THREE.Vector3; vel: THREE.Vector3 }
   >();
+  private planetIonCharge = new Map<string, number>();
+  private planetCloudBurn = new Map<string, number>();
+  private planetWobble = new Map<string, AxialWobbleState>();
+  private planetSplit = new Map<string, PlanetSplitState>();
+  private moonStates = new Map<string, MoonDestructionState>();
+  private moonRefs = new Map<string, { planet: BuiltPlanet; moon: BuiltMoon }>();
+  private starState: StarDestructionState = createStarDestructionState(2400);
+  private supernovaShellMesh: THREE.Mesh | null = null;
+  private supernovaShellMat: THREE.MeshBasicMaterial | null = null;
+  private supernovaShellGeo: THREE.SphereGeometry | null = null;
+  private anyRingDamaged = false;
+  private lastRingSfxMs = 0;
+  private lastStarFlareSfxMs = 0;
+  private lastTrenchPlanetId: string | null = null;
+  private lastTrenchDir = new THREE.Vector3();
+  private lastTrenchMs = 0;
   private armedWeaponId: OrbitalWeaponId | null = null;
   private isMouseFiring = false;
   private isButtonFiring = false;
+  private railgunCharging = false;
+  private railgunChargeSec = 0;
+  private railgunUseCursor = true;
+  private lastEmittedCharge = -1;
   private aimPointerNdc = new THREE.Vector2(0, 0);
   private lastWeaponFireMs = 0;
   private shotsFiredTotal = 0;
@@ -304,7 +406,6 @@ export class OrreryEngine {
     this.setStarGlare = sf.setBrightGlare;
     this.starfieldCleanup = sf.dispose;
 
-    // Subtle selective HDR bloom (hardware WebGL only; cleanly skipped on software WebGL)
     if (!this.isSoftwareGl) {
       const rt = new THREE.WebGLRenderTarget(
         Math.max(1, Math.floor(width * pixelRatio)),
@@ -320,14 +421,28 @@ export class OrreryEngine {
         0.88
       );
       this.composer.addPass(this.bloomPass);
+      this.lensingPass = createGravitationalLensingPass(width / Math.max(1, height));
+      this.composer.addPass(this.lensingPass.pass);
       this.composer.addPass(new OutputPass());
     }
 
     // Dedicated raycast layer
     this.raycaster.layers.set(1);
 
-    // Orbital Solar Smash VFX & shattered debris manager (no giant FPS hand gun in space!)
     this.weaponFx = new OrbitalWeaponSystem(this.scene);
+    this.supernovaShellGeo = new THREE.SphereGeometry(1, 32, 24);
+    this.supernovaShellMat = new THREE.MeshBasicMaterial({
+      color: 0xffe4a0,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.supernovaShellMesh = new THREE.Mesh(this.supernovaShellGeo, this.supernovaShellMat);
+    this.supernovaShellMesh.visible = false;
+    this.supernovaShellMesh.frustumCulled = false;
+    this.scene.add(this.supernovaShellMesh);
     this.container.dataset.orbitalFpsGun = 'none';
     this.container.dataset.scarsTotal = '0';
 
@@ -388,22 +503,45 @@ export class OrreryEngine {
     });
     this.scene.add(this.builtSystem.systemGroup);
 
-    // Sync lighting to host star spectral color
-    this.starLight.color.set(system.star.lightColor);
-    this.keyDirLight.color.set(system.star.lightColor);
+    _starBaseColor.set(system.star.lightColor);
+    this.starLight.color.copy(_starBaseColor);
+    this.starLight.intensity = 4.8;
+    this.keyDirLight.color.copy(_starBaseColor);
 
-    // Reset weapons FX, displacement physics & planetary integrity for the newly loaded system
     this.weaponFx?.clearAll();
     this.planetIntegrity.clear();
     this.planetDisplacement.clear();
+    this.planetIonCharge.clear();
+    this.planetCloudBurn.clear();
+    this.planetWobble.clear();
+    this.planetSplit.clear();
+    this.moonStates.clear();
+    this.moonRefs.clear();
+    this.starState = createStarDestructionState(2400);
+    this.anyRingDamaged = false;
+    if (this.supernovaShellMesh) this.supernovaShellMesh.visible = false;
+    this.lastTrenchPlanetId = null;
+    this.railgunCharging = false;
+    this.railgunChargeSec = 0;
+    this.emitRailgunCharge(0);
     this.isMouseFiring = false;
     this.isButtonFiring = false;
-    for (const p of system.planets) {
+    for (const built of this.builtSystem.planets) {
+      const p = built.data;
       this.planetIntegrity.set(p.id, createPlanetIntegrity(PLANET_DEFAULT_MAX_HP));
       this.planetDisplacement.set(p.id, {
         offset: new THREE.Vector3(),
         vel: new THREE.Vector3(),
       });
+      this.planetIonCharge.set(p.id, 0);
+      this.planetCloudBurn.set(p.id, 0);
+      this.planetWobble.set(p.id, createAxialWobbleState());
+      this.planetSplit.set(p.id, createPlanetSplitState());
+      for (const m of built.moons) {
+        const mKey = `${p.id}:${m.data.id}`;
+        this.moonStates.set(mKey, createMoonDestructionState(mKey, p.id, m.data.radiusVisual));
+        this.moonRefs.set(mKey, { planet: built, moon: m });
+      }
     }
     this.emitIntegritySnapshot();
 
@@ -514,8 +652,8 @@ export class OrreryEngine {
         this.trackFocusedBody = true;
         this.hasPrevTrackedPos = false;
         this.orbitDistance = safeDist;
-        this.orbitAzimuth = Math.atan2(_desiredTarget.x, _desiredTarget.z) + 0.85;
-        this.orbitElevation = 0.28;
+        this.orbitAzimuth = computeSunlitOrbitAzimuth(_desiredTarget.x, _desiredTarget.z);
+        this.orbitElevation = 0.24;
         const pos = computeOrbitFocusPosition(
           _desiredTarget.x,
           _desiredTarget.y,
@@ -530,9 +668,9 @@ export class OrreryEngine {
       }
     }
 
-    // Synchronously update & render frame 1 so launching back to orbit shows zero black flash
     this.updateOrbits(0);
     this.updateOrbitalColliders();
+    this.updateBlackHoleLensingUniforms();
     beginRendererFrame();
     if (this.composer) {
       this.composer.render();
@@ -553,7 +691,8 @@ export class OrreryEngine {
       this.options.showHabitableZone && this.currentDescentProgress < 0.22;
     this.builtSystem.eclipticGroup.visible =
       this.options.showEclipticGrid && this.currentDescentProgress < 0.36;
-    this.builtSystem.star.gimbalGroup.visible = this.options.showEclipticGrid;
+    this.builtSystem.star.gimbalGroup.visible =
+      this.options.showEclipticGrid && this.starState.phase === 'intact';
   }
 
   private applyVisibilityOptions(): void {
@@ -578,21 +717,22 @@ export class OrreryEngine {
     this.hasPrevTrackedPos = false;
     this.cameraVelocity.set(0, 0, 0);
 
-    // Seed orbit spherical coordinates nicely on the sunlit flank of the focused planet
-    if (this.getBodyWorldPosition(bodyId, _desiredTarget) && _desiredTarget.lengthSq() > 0.01) {
-      this.orbitAzimuth = Math.atan2(_desiredTarget.x, _desiredTarget.z) + 0.85;
+    if (this.getBodyWorldPosition(bodyId, _desiredTarget)) {
+      this.orbitAzimuth = computeSunlitOrbitAzimuth(_desiredTarget.x, _desiredTarget.z);
     } else {
       this.orbitAzimuth = 0.65;
     }
     this.orbitElevation = 0.16;
     this.orbitDistance = this.getIdealFocusDistance(bodyId);
 
-    // Highlight selected planet orbit & axis indicator
     for (const p of this.builtSystem.planets) {
       const isTarget = p.data.id === bodyId;
-      p.axisGroup.visible = isTarget;
+      p.axisGroup.visible = isTarget && this.isPlanetIntact(p.data.id);
       p.orbitMaterial.opacity = isTarget ? 0.85 : 0.28;
       (p.focusRingMesh.material as THREE.MeshBasicMaterial).opacity = isTarget ? 0.55 : 0.0;
+      if (isTarget) {
+        this.triggerPlanetPrewarm(p.data);
+      }
     }
 
     this.pushTelemetrySnapshot(true);
@@ -635,8 +775,46 @@ export class OrreryEngine {
     this.pushTelemetrySnapshot(true);
   }
 
+  private emitRailgunCharge(progress: number): void {
+    const clamped = THREE.MathUtils.clamp(progress, 0, 1);
+    if (
+      Math.abs(clamped - this.lastEmittedCharge) >= 0.015 ||
+      (clamped === 0 && this.lastEmittedCharge !== 0) ||
+      (clamped === 1 && this.lastEmittedCharge !== 1)
+    ) {
+      this.lastEmittedCharge = clamped;
+      this.callbacks.onWeaponChargeChange?.(clamped);
+    }
+  }
+
+  private beginRailgunCharge(useCursor: boolean): void {
+    if (this.railgunCharging) return;
+    const spec = getOrbitalWeapon('railgun');
+    if (performance.now() - this.lastWeaponFireMs < spec.cooldownSec * 1000) {
+      return;
+    }
+    this.railgunCharging = true;
+    this.railgunChargeSec = 0;
+    this.railgunUseCursor = useCursor;
+    playWeaponSfx('railgun-charge');
+    this.emitRailgunCharge(0.02);
+  }
+
+  private releaseRailgunCharge(): void {
+    if (!this.railgunCharging) return;
+    const progress = THREE.MathUtils.clamp(this.railgunChargeSec / 0.65, 0, 1);
+    this.railgunCharging = false;
+    this.railgunChargeSec = 0;
+    this.emitRailgunCharge(0);
+    this.tryFireArmedWeapon(this.railgunUseCursor, progress);
+  }
+
   public setArmedOrbitalWeapon(weaponId: OrbitalWeaponId | null): void {
     this.armedWeaponId = weaponId;
+    this.lastTrenchPlanetId = null;
+    this.railgunCharging = false;
+    this.railgunChargeSec = 0;
+    this.emitRailgunCharge(0);
     if (!weaponId) {
       this.isMouseFiring = false;
       this.isButtonFiring = false;
@@ -648,10 +826,808 @@ export class OrreryEngine {
 
   public setOrbitalFireHeld(held: boolean): void {
     this.isButtonFiring = held;
-    if (held && this.armedWeaponId) {
+    if (!held) {
+      this.lastTrenchPlanetId = null;
+      if (this.railgunCharging && !this.railgunUseCursor) {
+        this.releaseRailgunCharge();
+      }
+      return;
+    }
+    if (this.armedWeaponId === 'railgun') {
+      this.beginRailgunCharge(false);
+    } else if (this.armedWeaponId) {
       this.tryFireArmedWeapon(false);
     }
   }
+
+  private setPlanetShellVisible(planet: BuiltPlanet, visible: boolean): void {
+    planet.surfaceMesh.visible = visible;
+    if (planet.cloudMesh) planet.cloudMesh.visible = visible;
+    const keepPivots = new Set<THREE.Object3D>();
+    for (let i = 0; i < planet.moons.length; i++) {
+      keepPivots.add(planet.moons[i].orbitPivot);
+    }
+    for (let i = 0; i < planet.tiltGroup.children.length; i++) {
+      const child = planet.tiltGroup.children[i];
+      if (child === planet.ringMesh || keepPivots.has(child)) continue;
+      child.visible = visible;
+    }
+    if (!visible) {
+      planet.axisGroup.visible = false;
+      planet.focusRingMesh.visible = false;
+    }
+  }
+
+  private triggerPlanetSplitVisuals(target: BuiltPlanet, split: PlanetSplitState): void {
+    if (target.surfaceUniforms) {
+      target.surfaceUniforms.uSplitPlane.value.set(split.axisX, split.axisY, split.axisZ).normalize();
+      target.surfaceUniforms.uSplitGap.value = Math.max(0.04, split.gap);
+    }
+    if (target.crustDamage) {
+      target.crustDamage.moltenMantleMesh.visible = true;
+      target.crustDamage.moltenCoreMesh.visible = true;
+    }
+    this.weaponFx.spawnShockwaveAt(
+      target.rootGroup.position,
+      target.data.radiusVisual * 1.45,
+      '#FF6B2B',
+      1.35
+    );
+    this.weaponFx.spawnImpactEjecta(
+      target.rootGroup.position,
+      _worldNormal.set(split.axisX, split.axisY, split.axisZ).normalize(),
+      target.data.radiusVisual,
+      '#FEF08A',
+      '#F97316',
+      28,
+      1.85
+    );
+    playWeaponSfx('planet-split');
+    this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.58);
+    this.propagateSpaceShockwave(
+      target.rootGroup.position,
+      target.data.radiusVisual * 2.5,
+      90,
+      '#FF6B2B',
+      'solar-lance',
+      target.data.id,
+      1
+    );
+  }
+
+  private getMoonWorldPos(
+    mKey: string,
+    planet: BuiltPlanet,
+    moon: BuiltMoon,
+    out: THREE.Vector3
+  ): THREE.Vector3 {
+    const st = this.moonStates.get(mKey);
+    if (st?.rogue) {
+      out.set(st.worldX, st.worldY, st.worldZ);
+      return out;
+    }
+    moon.mesh.getWorldPosition(out);
+    if (out.lengthSq() < 1e-4 && planet.rootGroup.position.lengthSq() > 1) {
+      out.copy(planet.rootGroup.position);
+    }
+    return out;
+  }
+
+  private updateMoonMaterialVisuals(moon: BuiltMoon, state: MoonDestructionState): void {
+    if (!moon.material) return;
+    if (state.frost > 0.05) {
+      _moonTintColor.setRGB(
+        1 - state.frost * 0.22,
+        1 - state.frost * 0.04,
+        1
+      );
+      moon.material.color.copy(_moonTintColor);
+      moon.material.emissive.setHex(0x38bdf8);
+      moon.material.emissiveIntensity = state.frost * 0.35;
+    } else if (state.scorch > 0.05) {
+      const char = 1 - state.scorch * 0.65;
+      moon.material.color.setRGB(char, char * 0.85, char * 0.78);
+      moon.material.emissive.setHex(0xff5a1f);
+      moon.material.emissiveIntensity = state.scorch * 0.85;
+    } else {
+      moon.material.color.setHex(0xffffff);
+      moon.material.emissive.setHex(0x000000);
+      moon.material.emissiveIntensity = 0;
+    }
+  }
+
+  private damageMoon(
+    mKey: string,
+    damage: number,
+    weaponId: OrbitalWeaponId,
+    accentHex: string,
+    impactPos?: THREE.Vector3,
+    knockbackDir?: THREE.Vector3,
+    depth = 0
+  ): boolean {
+    const state = this.moonStates.get(mKey);
+    const ref = this.moonRefs.get(mKey);
+    if (!state || !ref || state.destroyed) return false;
+
+    const isCryo = weaponId === 'cryo-ray';
+    const isRepair = weaponId === 'terra-shield';
+    const res = applyMoonDamage(state, damage, isCryo, isRepair);
+    if (!res.applied) return false;
+
+    this.getMoonWorldPos(mKey, ref.planet, ref.moon, _moonWorldPos);
+    const hitPt = impactPos ?? _moonWorldPos;
+    const hitNorm = knockbackDir ?? _spaceHitDir.set(0, 1, 0);
+
+    if (res.destroyedNow) {
+      ref.moon.mesh.visible = false;
+      if (ref.moon.orbitLine) ref.moon.orbitLine.visible = false;
+      this.weaponFx.spawnShockwaveAt(
+        _moonWorldPos,
+        Math.max(4, ref.moon.data.radiusVisual * 1.9),
+        accentHex,
+        1.15
+      );
+      this.weaponFx.spawnImpactEjecta(
+        _moonWorldPos,
+        hitNorm,
+        Math.max(4, ref.moon.data.radiusVisual * 1.4),
+        ref.moon.data.color,
+        '#FF6B2B',
+        26,
+        1.85
+      );
+      playWeaponSfx('moon-shatter');
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.34);
+      this.rebuildOrbitalColliders();
+      this.updateOrbitalColliders();
+      if (depth < 2) {
+        this.propagateSpaceShockwave(
+          _moonWorldPos,
+          Math.max(36, ref.moon.data.radiusVisual * 4.2),
+          Math.max(40, ref.moon.data.radiusVisual * 8),
+          accentHex,
+          weaponId,
+          mKey,
+          depth + 1
+        );
+      }
+    } else {
+      this.updateMoonMaterialVisuals(ref.moon, state);
+      this.weaponFx.spawnImpactEjecta(
+        hitPt,
+        hitNorm,
+        Math.max(3, ref.moon.data.radiusVisual),
+        isCryo ? '#ECFEFF' : isRepair ? '#99F6E4' : accentHex,
+        isCryo ? '#38BDF8' : '#F97316',
+        10,
+        1.0
+      );
+      if (!isCryo && !isRepair && damage >= 10) {
+        this.weaponFx.spawnShockwaveAt(hitPt, Math.max(3, ref.moon.data.radiusVisual * 0.9), accentHex, 0.55);
+        playWeaponSfx('planet-hit');
+      }
+    }
+
+    this.emitIntegritySnapshot();
+    return true;
+  }
+
+  private knockMoonLoose(mKey: string, blastCenter: THREE.Vector3, impulseSpeed: number): void {
+    const state = this.moonStates.get(mKey);
+    const ref = this.moonRefs.get(mKey);
+    if (!state || !ref || state.destroyed || !this.builtSystem) return;
+    this.getMoonWorldPos(mKey, ref.planet, ref.moon, _moonWorldPos);
+    _spaceHitDir.subVectors(_moonWorldPos, blastCenter);
+    if (_spaceHitDir.lengthSq() < 1e-4) _spaceHitDir.set(1, 0.25, 0);
+    _spaceHitDir.normalize();
+    if (!state.rogue) {
+      this.builtSystem.systemGroup.add(ref.moon.mesh);
+      ref.moon.mesh.position.copy(_moonWorldPos);
+      if (ref.moon.orbitLine) ref.moon.orbitLine.visible = false;
+      knockMoonRogue(
+        state,
+        _moonWorldPos.x,
+        _moonWorldPos.y,
+        _moonWorldPos.z,
+        _spaceHitDir.x * impulseSpeed,
+        _spaceHitDir.y * impulseSpeed * 0.55 + 8,
+        _spaceHitDir.z * impulseSpeed
+      );
+    } else {
+      state.velX += _spaceHitDir.x * impulseSpeed * 0.6;
+      state.velY += _spaceHitDir.y * impulseSpeed * 0.4;
+      state.velZ += _spaceHitDir.z * impulseSpeed * 0.6;
+    }
+  }
+
+  private blastPlanetRingAtWorldPoint(
+    planet: BuiltPlanet,
+    worldPt: THREE.Vector3,
+    splashRadius: number,
+    accentHex: string,
+    playSfx = true
+  ): boolean {
+    if (
+      !planet.ringMesh ||
+      !planet.ringDamageMask ||
+      !planet.ringDamageTexture ||
+      planet.ringInnerRadius === undefined ||
+      planet.ringOuterRadius === undefined ||
+      planet.ringDamageMask.dispersal >= 0.9
+    ) {
+      return false;
+    }
+    planet.tiltGroup.updateMatrixWorld(true);
+    _invMatrix.copy(planet.tiltGroup.matrixWorld).invert();
+    _ringLocalOrigin.copy(worldPt).applyMatrix4(_invMatrix);
+    if (Math.abs(_ringLocalOrigin.y) > splashRadius + planet.data.radiusVisual * 0.22) {
+      return false;
+    }
+    const res = paintRingImpact(
+      planet.ringDamageMask,
+      _ringLocalOrigin.x,
+      _ringLocalOrigin.z,
+      planet.ringInnerRadius,
+      planet.ringOuterRadius,
+      splashRadius,
+      1.0
+    );
+    if (res.affected === 0) return false;
+    planet.ringDamageTexture.needsUpdate = true;
+    planet.ringDamageMask.dirty = false;
+    this.anyRingDamaged = true;
+    this.weaponFx.spawnImpactEjecta(
+      worldPt,
+      _spaceHitDir.set(0, 1, 0),
+      Math.max(5, splashRadius * 0.4),
+      '#E0F2FE',
+      accentHex,
+      12,
+      1.25
+    );
+    if (playSfx) {
+      const now = performance.now();
+      if (now - this.lastRingSfxMs >= 130) {
+        this.lastRingSfxMs = now;
+        playWeaponSfx('ring-shatter');
+      }
+    }
+    this.emitIntegritySnapshot();
+    return true;
+  }
+
+  private shatterBeltIndices(indices: number[], accentHex: string): void {
+    const beltData = this.builtSystem?.beltData;
+    if (!beltData || indices.length === 0) return;
+    const rotY = beltData.mesh.rotation.y;
+    const cosR = Math.cos(rotY);
+    const sinR = Math.sin(rotY);
+    let bursts = 0;
+
+    for (let i = 0; i < indices.length; i++) {
+      const idx = indices[i];
+      beltData.mesh.setMatrixAt(idx, _zeroScaleMat);
+      if (bursts < 4) {
+        bursts++;
+        const i3 = idx * 3;
+        const lx = beltData.state.localPos[i3];
+        const ly = beltData.state.localPos[i3 + 1];
+        const lz = beltData.state.localPos[i3 + 2];
+        _beltRockPos.set(lx * cosR + lz * sinR, ly, -lx * sinR + lz * cosR);
+        this.weaponFx.spawnImpactEjecta(
+          _beltRockPos,
+          _spaceHitDir.set(0, 1, 0),
+          10,
+          '#CBD5E1',
+          accentHex,
+          8,
+          1.45
+        );
+      }
+    }
+    beltData.mesh.instanceMatrix.needsUpdate = true;
+    const now = performance.now();
+    if (now - this.lastRingSfxMs >= 140) {
+      this.lastRingSfxMs = now;
+      playWeaponSfx('moon-shatter');
+    }
+    this.emitIntegritySnapshot();
+  }
+
+  private handleStarHit(
+    damage: number,
+    weaponId: OrbitalWeaponId,
+    impactPos: THREE.Vector3,
+    accentHex: string
+  ): void {
+    if (!this.builtSystem) return;
+    const star = this.builtSystem.star;
+    const res = applyStarDamage(
+      this.starState,
+      damage,
+      weaponId === 'cryo-ray',
+      weaponId === 'terra-shield'
+    );
+    star.surfaceMat.uniforms.uInstability.value = this.starState.instability;
+    star.coronaMat.uniforms.uInstability.value = this.starState.instability;
+
+    if (res.flareIntensity > 0) {
+      _spaceHitDir.copy(impactPos).normalize();
+      if (_spaceHitDir.lengthSq() < 1e-4) _spaceHitDir.set(0, 1, 0);
+      this.weaponFx.spawnShockwaveAt(
+        impactPos,
+        star.data.radiusVisual * (0.28 + res.flareIntensity * 0.35),
+        weaponId === 'cryo-ray' ? '#67E8F9' : '#FDE047',
+        0.85
+      );
+      this.weaponFx.spawnImpactEjecta(
+        impactPos,
+        _spaceHitDir,
+        star.data.radiusVisual * 0.4,
+        '#FEF08A',
+        accentHex,
+        16,
+        1.65
+      );
+      const now = performance.now();
+      if (now - this.lastStarFlareSfxMs >= 180) {
+        this.lastStarFlareSfxMs = now;
+        playWeaponSfx('star-flare');
+      }
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.16 * res.flareIntensity);
+    }
+
+    if (res.triggeredSupernova) {
+      playWeaponSfx('star-supernova');
+      this.cameraTrauma = 1.0;
+      this.weaponFx.spawnShockwaveAt(
+        star.rootGroup.position,
+        star.data.radiusVisual * 1.8,
+        '#FEF08A',
+        2.2
+      );
+    }
+
+    this.emitIntegritySnapshot();
+  }
+
+  private propagateSpaceShockwave(
+    center: THREE.Vector3,
+    radius: number,
+    baseDamage: number,
+    accentHex: string,
+    weaponId: OrbitalWeaponId,
+    sourceId?: string,
+    depth = 0
+  ): void {
+    if (!this.builtSystem || radius <= 0 || depth > 2) return;
+    const shockCenter = _shockCenters[Math.min(2, Math.max(0, depth))].copy(center);
+
+    for (let i = 0; i < this.builtSystem.planets.length; i++) {
+      const pl = this.builtSystem.planets[i];
+      if (pl.data.id !== sourceId && this.isPlanetIntact(pl.data.id)) {
+        const d = shockCenter.distanceTo(pl.rootGroup.position);
+        const effR = radius + pl.data.radiusVisual;
+        if (d <= effR) {
+          const falloff = Math.max(0.2, 1 - d / effR);
+          _spaceHitDir.subVectors(pl.rootGroup.position, shockCenter);
+          if (_spaceHitDir.lengthSq() < 1e-4) _spaceHitDir.set(1, 0, 0);
+          _spaceHitDir.normalize();
+          _spaceHitPos
+            .copy(pl.rootGroup.position)
+            .addScaledVector(_spaceHitDir, -pl.data.radiusVisual);
+          const impulse = _worldExitDir.copy(_spaceHitDir).multiplyScalar(68 * falloff);
+          this.handlePlanetHit(
+            pl,
+            weaponId,
+            Math.round(baseDamage * falloff),
+            accentHex,
+            impulse,
+            _spaceHitPos,
+            _spaceHitDir,
+            { bypassShield: false }
+          );
+        }
+      }
+
+      if (pl.ringMesh && pl.ringOuterRadius) {
+        const dRing = shockCenter.distanceTo(pl.rootGroup.position);
+        if (dRing <= radius + pl.ringOuterRadius) {
+          if (pl.data.id === sourceId) {
+            const pPos = pl.rootGroup.position;
+            for (let k = 0; k < 4; k++) {
+              const ang = (k / 4) * Math.PI * 2 + 0.4;
+              const rr = (pl.ringInnerRadius! + pl.ringOuterRadius) * 0.5;
+              _spaceHitPos.set(
+                pPos.x + Math.cos(ang) * rr,
+                pPos.y,
+                pPos.z + Math.sin(ang) * rr
+              );
+              this.blastPlanetRingAtWorldPoint(pl, _spaceHitPos, pl.ringOuterRadius * 0.42, accentHex, k === 0);
+            }
+          } else {
+            this.blastPlanetRingAtWorldPoint(pl, shockCenter, radius * 0.72, accentHex, true);
+          }
+        }
+      }
+
+      const parentDestroyed = !this.isPlanetIntact(pl.data.id);
+      for (let mIdx = 0; mIdx < pl.moons.length; mIdx++) {
+        const m = pl.moons[mIdx];
+        const mKey = `${pl.data.id}:${m.data.id}`;
+        if (mKey === sourceId) continue;
+        const mState = this.moonStates.get(mKey);
+        if (!mState || mState.destroyed) continue;
+        this.getMoonWorldPos(mKey, pl, m, _moonWorldPos);
+        const dist = shockCenter.distanceTo(_moonWorldPos);
+        const reach = radius + m.data.radiusVisual;
+        if (dist <= reach) {
+          const falloff = Math.max(0.25, 1 - dist / reach);
+          _spaceHitDir.subVectors(_moonWorldPos, shockCenter).normalize();
+          this.damageMoon(
+            mKey,
+            Math.round(baseDamage * falloff * 1.15),
+            weaponId,
+            accentHex,
+            _moonWorldPos,
+            _spaceHitDir,
+            depth + 1
+          );
+          if (!mState.destroyed && (parentDestroyed || baseDamage >= 110)) {
+            this.knockMoonLoose(mKey, shockCenter, 42 + falloff * 95);
+          }
+        } else if (pl.data.id === sourceId && parentDestroyed) {
+          this.knockMoonLoose(mKey, shockCenter, 54);
+        }
+      }
+    }
+
+    if (this.builtSystem.beltData) {
+      const beltHits = damageBeltInSphere(
+        this.builtSystem.beltData.state,
+        this.builtSystem.beltData.mesh.rotation.y,
+        shockCenter.x,
+        shockCenter.y,
+        shockCenter.z,
+        radius
+      );
+      if (beltHits.length > 0) {
+        this.shatterBeltIndices(beltHits, accentHex);
+      }
+    }
+
+    if (sourceId !== this.builtSystem.star.data.id && this.starState.phase === 'intact') {
+      const starR = this.builtSystem.star.data.radiusVisual;
+      const dStar = shockCenter.length();
+      if (dStar <= radius + starR) {
+        const falloff = Math.max(0.25, 1 - dStar / (radius + starR));
+        _spaceHitPos.copy(shockCenter).normalize().multiplyScalar(starR);
+        this.handleStarHit(Math.round(baseDamage * falloff), weaponId, _spaceHitPos, accentHex);
+      }
+    }
+  }
+
+  private raycastSpaceTargets = (
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+    maxDist: number,
+    beamRadius: number
+  ): SpaceRayHit | null => {
+    if (!this.builtSystem) return null;
+    let best: SpaceRayHit | null = null;
+    let bestDist = maxDist;
+
+    if (this.starState.phase === 'intact' || this.starState.phase === 'remnant') {
+      const starR =
+        this.builtSystem.star.data.radiusVisual *
+        (this.starState.phase === 'remnant' ? 0.24 : 1.02) +
+        beamRadius * 0.5;
+      _scratchPos.set(-origin.x, -origin.y, -origin.z);
+      const proj = _scratchPos.dot(dir);
+      if (proj > 0 && proj < bestDist + starR) {
+        const perpSq = _scratchPos.lengthSq() - proj * proj;
+        if (perpSq <= starR * starR) {
+          const hitDist = Math.max(1, proj - Math.sqrt(Math.max(0, starR * starR - perpSq)));
+          if (hitDist < bestDist) {
+            bestDist = hitDist;
+            best = {
+              kind: 'star',
+              dist: hitDist,
+              point: origin.clone().addScaledVector(dir, hitDist),
+              targetId: this.builtSystem.star.data.id,
+            };
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < this.builtSystem.planets.length; i++) {
+      const pl = this.builtSystem.planets[i];
+      for (let mIdx = 0; mIdx < pl.moons.length; mIdx++) {
+        const m = pl.moons[mIdx];
+        const mKey = `${pl.data.id}:${m.data.id}`;
+        const mState = this.moonStates.get(mKey);
+        if (!mState || mState.destroyed) continue;
+        this.getMoonWorldPos(mKey, pl, m, _moonWorldPos);
+        const r = m.data.radiusVisual * (m.data.shapeVariant === 'vagina' ? 1.25 : 1.15) + beamRadius;
+        _scratchPos.subVectors(_moonWorldPos, origin);
+        const proj = _scratchPos.dot(dir);
+        if (proj < 0 || proj > bestDist + r) continue;
+        const perpSq = _scratchPos.lengthSq() - proj * proj;
+        if (perpSq <= r * r) {
+          const hitDist = Math.max(0.5, proj - Math.sqrt(Math.max(0, r * r - perpSq)));
+          if (hitDist < bestDist) {
+            bestDist = hitDist;
+            best = {
+              kind: 'moon',
+              dist: hitDist,
+              point: origin.clone().addScaledVector(dir, hitDist),
+              targetId: mKey,
+            };
+          }
+        }
+      }
+
+      if (
+        pl.ringMesh &&
+        pl.ringDamageMask &&
+        pl.ringInnerRadius &&
+        pl.ringOuterRadius &&
+        pl.ringDamageMask.dispersal < 0.85
+      ) {
+        pl.tiltGroup.updateMatrixWorld(true);
+        _invMatrix.copy(pl.tiltGroup.matrixWorld).invert();
+        _ringLocalOrigin.copy(origin).applyMatrix4(_invMatrix);
+        _ringLocalDir.copy(dir).transformDirection(_invMatrix).normalize();
+        if (Math.abs(_ringLocalDir.y) > 1e-4) {
+          const tPlane = -_ringLocalOrigin.y / _ringLocalDir.y;
+          if (tPlane > 1 && tPlane < bestDist) {
+            const lx = _ringLocalOrigin.x + _ringLocalDir.x * tPlane;
+            const lz = _ringLocalOrigin.z + _ringLocalDir.z * tPlane;
+            const lr = Math.hypot(lx, lz);
+            if (lr >= pl.ringInnerRadius && lr <= pl.ringOuterRadius) {
+              const u = (lr - pl.ringInnerRadius) / Math.max(1e-4, pl.ringOuterRadius - pl.ringInnerRadius);
+              const v = (Math.atan2(-lz, lx) + Math.PI) / (Math.PI * 2);
+              const col = Math.min(
+                pl.ringDamageMask.radialRes - 1,
+                Math.max(0, Math.floor(u * pl.ringDamageMask.radialRes))
+              );
+              const row = Math.min(
+                pl.ringDamageMask.angularRes - 1,
+                Math.max(0, Math.floor(v * pl.ringDamageMask.angularRes))
+              );
+              const carvedVal = pl.ringDamageMask.data[(row * pl.ringDamageMask.radialRes + col) * 4];
+              if (carvedVal < 190) {
+                bestDist = tPlane;
+                best = {
+                  kind: 'ring',
+                  dist: tPlane,
+                  point: origin.clone().addScaledVector(dir, tPlane),
+                  targetId: pl.data.id,
+                };
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return best;
+  };
+
+  private readonly spaceHooks: SpaceEnvironmentHooks = {
+    raycastSpaceTargets: this.raycastSpaceTargets,
+    onRayHitSpace: (weaponId, origin, dir, maxDist, damage, accentHex) => {
+      if (!this.builtSystem) return;
+      const beamRad = weaponId === 'death-beam' ? 18 : weaponId === 'solar-flare' ? 28 : 5.5;
+
+      if (this.starState.phase === 'intact') {
+        const starR = this.builtSystem.star.data.radiusVisual * 1.03 + beamRad * 0.5;
+        _scratchPos.set(-origin.x, -origin.y, -origin.z);
+        const proj = _scratchPos.dot(dir);
+        if (proj > 0 && proj <= maxDist + starR) {
+          const perpSq = _scratchPos.lengthSq() - proj * proj;
+          if (perpSq <= starR * starR) {
+            const hitDist = Math.max(1, proj - Math.sqrt(Math.max(0, starR * starR - perpSq)));
+            if (hitDist <= maxDist) {
+              _spaceHitPos.copy(origin).addScaledVector(dir, hitDist);
+              this.handleStarHit(damage, weaponId, _spaceHitPos, accentHex);
+            }
+          }
+        }
+      }
+
+      for (let i = 0; i < this.builtSystem.planets.length; i++) {
+        const pl = this.builtSystem.planets[i];
+        for (let mIdx = 0; mIdx < pl.moons.length; mIdx++) {
+          const m = pl.moons[mIdx];
+          const mKey = `${pl.data.id}:${m.data.id}`;
+          const mState = this.moonStates.get(mKey);
+          if (!mState || mState.destroyed) continue;
+          this.getMoonWorldPos(mKey, pl, m, _moonWorldPos);
+          const r = m.data.radiusVisual * 1.2 + beamRad;
+          _scratchPos.subVectors(_moonWorldPos, origin);
+          const proj = _scratchPos.dot(dir);
+          if (proj < 0 || proj > maxDist + r) continue;
+          const perpSq = _scratchPos.lengthSq() - proj * proj;
+          if (perpSq <= r * r) {
+            _spaceHitPos.copy(origin).addScaledVector(dir, Math.max(0, proj - r * 0.5));
+            this.damageMoon(mKey, damage, weaponId, accentHex, _spaceHitPos, dir, 0);
+          }
+        }
+
+        if (pl.ringMesh && pl.ringInnerRadius && pl.ringOuterRadius) {
+          pl.tiltGroup.updateMatrixWorld(true);
+          _invMatrix.copy(pl.tiltGroup.matrixWorld).invert();
+          _ringLocalOrigin.copy(origin).applyMatrix4(_invMatrix);
+          _ringLocalDir.copy(dir).transformDirection(_invMatrix).normalize();
+          if (Math.abs(_ringLocalDir.y) > 1e-4) {
+            const tPlane = -_ringLocalOrigin.y / _ringLocalDir.y;
+            if (tPlane > 1 && tPlane <= maxDist) {
+              const lx = _ringLocalOrigin.x + _ringLocalDir.x * tPlane;
+              const lz = _ringLocalOrigin.z + _ringLocalDir.z * tPlane;
+              const lr = Math.hypot(lx, lz);
+              if (lr >= pl.ringInnerRadius - 12 && lr <= pl.ringOuterRadius + 12) {
+                _spaceHitPos.copy(origin).addScaledVector(dir, tPlane);
+                const splash =
+                  weaponId === 'death-beam'
+                    ? pl.data.radiusVisual * 0.65
+                    : weaponId === 'solar-flare'
+                      ? pl.data.radiusVisual * 0.85
+                      : pl.data.radiusVisual * 0.28;
+                this.blastPlanetRingAtWorldPoint(pl, _spaceHitPos, splash, accentHex, true);
+              }
+            }
+          }
+        }
+      }
+
+      if (this.builtSystem.beltData) {
+        const beltHits = damageBeltAlongRay(
+          this.builtSystem.beltData.state,
+          this.builtSystem.beltData.mesh.rotation.y,
+          origin.x,
+          origin.y,
+          origin.z,
+          dir.x,
+          dir.y,
+          dir.z,
+          maxDist,
+          beamRad + 8
+        );
+        if (beltHits.length > 0) {
+          this.shatterBeltIndices(beltHits, accentHex);
+        }
+      }
+    },
+    onProjectileStepSpace: (pos, vel, hitRadius, weaponId, damage, accentHex, piercing) => {
+      if (!this.builtSystem) return false;
+      _spaceHitDir.copy(vel).normalize();
+
+      if (this.starState.phase === 'intact') {
+        const starR = this.builtSystem.star.data.radiusVisual + hitRadius;
+        if (pos.lengthSq() <= starR * starR) {
+          this.handleStarHit(damage, weaponId, pos, accentHex);
+          return !piercing;
+        }
+      }
+
+      for (let i = 0; i < this.builtSystem.planets.length; i++) {
+        const pl = this.builtSystem.planets[i];
+        if (pl.ringMesh && pl.ringOuterRadius) {
+          const dCenter = pos.distanceTo(pl.rootGroup.position);
+          if (dCenter <= pl.ringOuterRadius + hitRadius * 1.5 && dCenter >= (pl.ringInnerRadius ?? 0) - hitRadius) {
+            this.blastPlanetRingAtWorldPoint(
+              pl,
+              pos,
+              Math.max(hitRadius * 2.2, pl.data.radiusVisual * 0.34),
+              accentHex,
+              true
+            );
+          }
+        }
+
+        for (let mIdx = 0; mIdx < pl.moons.length; mIdx++) {
+          const m = pl.moons[mIdx];
+          const mKey = `${pl.data.id}:${m.data.id}`;
+          const mState = this.moonStates.get(mKey);
+          if (!mState || mState.destroyed) continue;
+          this.getMoonWorldPos(mKey, pl, m, _moonWorldPos);
+          const r = m.data.radiusVisual * 1.2 + hitRadius;
+          if (pos.distanceToSquared(_moonWorldPos) <= r * r) {
+            this.damageMoon(mKey, damage, weaponId, accentHex, pos, _spaceHitDir, 0);
+            if (!mState.destroyed && damage >= 75) {
+              this.knockMoonLoose(mKey, pos, 62);
+            }
+            return !piercing;
+          }
+        }
+      }
+
+      if (this.builtSystem.beltData) {
+        const beltHits = damageBeltInSphere(
+          this.builtSystem.beltData.state,
+          this.builtSystem.beltData.mesh.rotation.y,
+          pos.x,
+          pos.y,
+          pos.z,
+          hitRadius + 10
+        );
+        if (beltHits.length > 0) {
+          this.shatterBeltIndices(beltHits, accentHex);
+        }
+      }
+
+      return false;
+    },
+    onSpaceDetonation: (pos, radius, damage, accentHex, weaponId) => {
+      this.propagateSpaceShockwave(pos, radius, damage, accentHex, weaponId, undefined, 0);
+    },
+    onBlackHolePullSpace: (bhPos, pullRange, eventHorizon, dps, dt) => {
+      if (!this.builtSystem) return;
+      for (let i = 0; i < this.builtSystem.planets.length; i++) {
+        const pl = this.builtSystem.planets[i];
+        if (pl.ringMesh && pl.ringOuterRadius) {
+          const dRing = bhPos.distanceTo(pl.rootGroup.position);
+          if (dRing <= pullRange * 0.72 + pl.ringOuterRadius && Math.random() < dt * 7.5) {
+            this.blastPlanetRingAtWorldPoint(
+              pl,
+              bhPos,
+              Math.max(24, pl.data.radiusVisual * 0.42),
+              '#A855F7',
+              false
+            );
+          }
+        }
+        for (let mIdx = 0; mIdx < pl.moons.length; mIdx++) {
+          const m = pl.moons[mIdx];
+          const mKey = `${pl.data.id}:${m.data.id}`;
+          const mState = this.moonStates.get(mKey);
+          if (!mState || mState.destroyed) continue;
+          this.getMoonWorldPos(mKey, pl, m, _moonWorldPos);
+          const dist = _moonWorldPos.distanceTo(bhPos);
+          if (dist <= pullRange * 0.65) {
+            if (!mState.rogue && dist <= pullRange * 0.48) {
+              this.knockMoonLoose(mKey, bhPos, -48);
+            }
+            if (mState.rogue) {
+              _spaceHitDir.subVectors(bhPos, _moonWorldPos).normalize();
+              const pullAccel = 180 * (1 - dist / (pullRange * 0.75));
+              mState.velX += _spaceHitDir.x * pullAccel * dt;
+              mState.velY += _spaceHitDir.y * pullAccel * dt;
+              mState.velZ += _spaceHitDir.z * pullAccel * dt;
+            }
+            if (dist <= eventHorizon + m.data.radiusVisual * 2.4) {
+              this.damageMoon(mKey, dps * dt * 4.5, 'black-hole', '#A855F7', _moonWorldPos, _spaceHitDir, 0);
+            }
+          }
+        }
+      }
+
+      if (this.builtSystem.beltData) {
+        const beltHits = damageBeltInSphere(
+          this.builtSystem.beltData.state,
+          this.builtSystem.beltData.mesh.rotation.y,
+          bhPos.x,
+          bhPos.y,
+          bhPos.z,
+          eventHorizon * 2.4
+        );
+        if (beltHits.length > 0) {
+          this.shatterBeltIndices(beltHits, '#A855F7');
+        }
+      }
+
+      if (this.starState.phase === 'intact') {
+        const starR = this.builtSystem.star.data.radiusVisual;
+        const dStar = bhPos.length();
+        if (dStar <= pullRange * 0.5 + starR) {
+          _spaceHitPos.copy(bhPos).normalize().multiplyScalar(starR);
+          this.handleStarHit(dps * dt * 1.8, 'black-hole', _spaceHitPos, '#A855F7');
+        }
+      }
+    },
+  };
 
   private isPlanetIntact = (planetId: string): boolean => {
     const st = this.planetIntegrity.get(planetId);
@@ -665,28 +1641,133 @@ export class OrreryEngine {
     accentHex: string,
     impulseVec: THREE.Vector3,
     impactPos: THREE.Vector3,
-    impactDir: THREE.Vector3
+    impactDir: THREE.Vector3,
+    meta?: PlanetHitMeta
   ): void => {
     if (this.disposed || !this.builtSystem) return;
     const latest = this.planetIntegrity.get(target.data.id);
     if (!latest || latest.destroyed) return;
 
-    // Gentle kinetic orbital recoil jolt (zero jolt for Cryo Freeze Ray)
+    let effectiveDamage = damage;
+    if (
+      !meta?.bypassShield &&
+      weaponId !== 'cryo-ray' &&
+      weaponId !== 'terra-shield' &&
+      effectiveDamage > 0
+    ) {
+      const shieldRes = this.weaponFx.autonomous.interceptWithShield(
+        target,
+        effectiveDamage,
+        impactPos
+      );
+      if (shieldRes.absorbed) {
+        this.weaponFx.spawnShockwaveAt(
+          impactPos,
+          target.data.radiusVisual * 0.34,
+          shieldRes.broke ? '#F97316' : '#2DD4BF',
+          shieldRes.broke ? 1.15 : 0.56,
+          target.rootGroup.position,
+          target.data.radiusVisual
+        );
+        playWeaponSfx(shieldRes.broke ? 'planet-hit' : 'shield-block');
+        if (!shieldRes.broke || shieldRes.overflowDamage <= 0) {
+          return;
+        }
+        effectiveDamage = shieldRes.overflowDamage;
+      }
+    }
+
     const disp = this.planetDisplacement.get(target.data.id);
     if (disp && impulseVec.lengthSq() > 0.0001) {
       disp.vel.add(impulseVec);
       if (disp.vel.lengthSq() > 2025) disp.vel.setLength(45);
     }
 
-    // Compute world surface normal at exact impact point for ejecta & crust carving
     _worldNormal.subVectors(impactPos, target.rootGroup.position);
     if (_worldNormal.lengthSq() < 1e-5) {
       _worldNormal.copy(impactDir).negate();
     }
     _worldNormal.normalize();
 
-    // Real-time Solar Smash 3D planetary crust deformation (spherical planets)
     const crust = target.crustDamage;
+    const wobble = this.planetWobble.get(target.data.id);
+    const isGasGiant = isGasGiantStyle(target.data.surfaceStyle);
+    const splitState = this.planetSplit.get(target.data.id);
+
+    if (weaponId === 'terra-shield') {
+      if (crust) {
+        target.surfaceMesh.updateMatrixWorld(true);
+        _invMatrix.copy(target.surfaceMesh.matrixWorld).invert();
+        _localImpact.copy(impactPos).applyMatrix4(_invMatrix);
+        if (_localImpact.lengthSq() < 1e-6) _localImpact.copy(_worldNormal);
+        _localEntryDir.copy(_localImpact).normalize();
+
+        const posAttr = crust.geometry.attributes.position as THREE.BufferAttribute;
+        const colAttr = crust.geometry.attributes.color as THREE.BufferAttribute;
+        const frostPosAttr = crust.frostGeometry.attributes.position as THREE.BufferAttribute;
+        const res = repairSurfacePatch(
+          crust.buffer,
+          crust.damageMask,
+          _localEntryDir.x,
+          _localEntryDir.y,
+          _localEntryDir.z,
+          0.46,
+          0.52,
+          posAttr.array as Float32Array,
+          colAttr.array as Float32Array,
+          frostPosAttr.array as Float32Array
+        );
+        if (crust.damageMask.dirty) {
+          crust.damageTexture.needsUpdate = true;
+          crust.damageMask.dirty = false;
+        }
+        if (res.affectedCount > 0) {
+          posAttr.needsUpdate = true;
+          colAttr.needsUpdate = true;
+          frostPosAttr.needsUpdate = true;
+          if (res.frostChanged) crust.frostDirty = true;
+          const now = performance.now();
+          if (now - crust.lastNormalUpdateMs >= 65) {
+            crust.geometry.computeVertexNormals();
+            if (crust.frostShellMesh.visible && crust.frostDirty) {
+              crust.frostGeometry.computeVertexNormals();
+              crust.frostDirty = false;
+            }
+            crust.lastNormalUpdateMs = now;
+          }
+        }
+      }
+      const nextHp = Math.min(latest.maxHp, latest.hp + 10);
+      const nextCrack = Math.max(0, 1 - nextHp / Math.max(1, latest.maxHp));
+      this.planetIntegrity.set(target.data.id, {
+        ...latest,
+        hp: nextHp,
+        crackLevel: nextCrack,
+      });
+      if (target.surfaceUniforms) {
+        target.surfaceUniforms.uCrackLevel.value = nextCrack > 0.14 ? (nextCrack - 0.14) / 0.86 : 0;
+      }
+      this.planetIonCharge.set(
+        target.data.id,
+        Math.max(0, (this.planetIonCharge.get(target.data.id) ?? 0) - 0.35)
+      );
+      this.planetCloudBurn.set(
+        target.data.id,
+        Math.max(0, (this.planetCloudBurn.get(target.data.id) ?? 0) - 0.25)
+      );
+      this.weaponFx.spawnImpactEjecta(
+        impactPos,
+        _worldNormal,
+        target.data.radiusVisual,
+        '#99F6E4',
+        '#14B8A6',
+        6,
+        0.55
+      );
+      this.emitIntegritySnapshot();
+      return;
+    }
+
     if (crust) {
       target.surfaceMesh.updateMatrixWorld(true);
       _invMatrix.copy(target.surfaceMesh.matrixWorld).invert();
@@ -706,6 +1787,43 @@ export class OrreryEngine {
       let didDeform = false;
       let coreExposed = false;
       let maxDepth = 0;
+
+      let shatterDepthMult = 1;
+      if (
+        weaponId !== 'cryo-ray' &&
+        weaponId !== 'solar-flare' &&
+        weaponId !== 'grey-goo'
+      ) {
+        const frostVal = sampleFrostAt(
+          crust.buffer,
+          _localEntryDir.x,
+          _localEntryDir.y,
+          _localEntryDir.z
+        );
+        const shatter = evaluateCryoShatter(frostVal, weaponId);
+        if (shatter.triggered) {
+          shatterDepthMult = shatter.depthMult;
+          effectiveDamage = Math.round(effectiveDamage * shatter.damageMult);
+          this.weaponFx.spawnShockwaveAt(
+            impactPos,
+            target.data.radiusVisual * 0.56,
+            '#67E8F9',
+            0.95,
+            target.rootGroup.position,
+            target.data.radiusVisual
+          );
+          this.weaponFx.spawnImpactEjecta(
+            impactPos,
+            _worldNormal,
+            target.data.radiusVisual,
+            '#ECFEFF',
+            '#38BDF8',
+            20,
+            1.75
+          );
+          playWeaponSfx('cryo-shatter');
+        }
+      }
 
       if (weaponId === 'cryo-ray') {
         const res = applySurfaceFreeze(
@@ -743,12 +1861,130 @@ export class OrreryEngine {
           8,
           0.65
         );
+      } else if (weaponId === 'solar-flare') {
+        paintThermalWave(
+          crust.damageMask,
+          _localEntryDir.x,
+          _localEntryDir.y,
+          _localEntryDir.z,
+          0.95,
+          0.94
+        );
+        this.planetCloudBurn.set(
+          target.data.id,
+          Math.min(1, (this.planetCloudBurn.get(target.data.id) ?? 0) + 0.24)
+        );
+        this.weaponFx.spawnImpactEjecta(
+          impactPos,
+          _worldNormal,
+          target.data.radiusVisual,
+          '#FEF08A',
+          '#F97316',
+          14,
+          1.1
+        );
+      } else if (weaponId === 'solar-lance') {
+        const now = performance.now();
+        const isContinuous =
+          meta?.isTrench &&
+          this.lastTrenchPlanetId === target.data.id &&
+          now - this.lastTrenchMs < 280;
+        if (isContinuous && !isGasGiant && splitState) {
+          if (
+            recordPlanetSliceArc(
+              splitState,
+              this.lastTrenchDir.x,
+              this.lastTrenchDir.y,
+              this.lastTrenchDir.z,
+              _localEntryDir.x,
+              _localEntryDir.y,
+              _localEntryDir.z
+            )
+          ) {
+            this.triggerPlanetSplitVisuals(target, splitState);
+          }
+        }
+        if (isGasGiant) {
+          paintThermalWave(
+            crust.damageMask,
+            _localEntryDir.x,
+            _localEntryDir.y,
+            _localEntryDir.z,
+            0.34,
+            0.95
+          );
+          this.planetCloudBurn.set(
+            target.data.id,
+            Math.min(1, (this.planetCloudBurn.get(target.data.id) ?? 0) + 0.08)
+          );
+        } else if (isContinuous) {
+          const samples = computeTrenchSamplePoints(
+            this.lastTrenchDir,
+            _localEntryDir,
+            0.048,
+            8
+          );
+          const res = applyTrenchSlice(
+            crust.buffer,
+            crust.damageMask,
+            samples,
+            0.145,
+            Math.min(0.32, 0.115 * shatterDepthMult),
+            0.98,
+            posArr,
+            colArr,
+            frostPosArr
+          );
+          didDeform = res.affectedCount > 0;
+          if (res.frostChanged) crust.frostDirty = true;
+          coreExposed = res.coreExposed;
+          maxDepth = res.maxDepth;
+        } else {
+          const res = applySurfaceCrater(
+            crust.buffer,
+            _localEntryDir.x,
+            _localEntryDir.y,
+            _localEntryDir.z,
+            0.145,
+            Math.min(0.32, 0.115 * shatterDepthMult),
+            0.98,
+            posArr,
+            colArr,
+            frostPosArr
+          );
+          paintDamageCrater(
+            crust.damageMask,
+            _localEntryDir.x,
+            _localEntryDir.y,
+            _localEntryDir.z,
+            0.145,
+            0.98,
+            1.0
+          );
+          didDeform = res.affectedCount > 0;
+          if (res.frostChanged) crust.frostDirty = true;
+          coreExposed = res.coreExposed;
+          maxDepth = res.maxDepth;
+        }
+        this.lastTrenchPlanetId = target.data.id;
+        this.lastTrenchDir.copy(_localEntryDir);
+        this.lastTrenchMs = now;
+        this.weaponFx.spawnImpactEjecta(
+          impactPos,
+          _worldNormal,
+          target.data.radiusVisual,
+          '#FEF08A',
+          '#F97316',
+          9,
+          0.9
+        );
       } else if (weaponId === 'railgun') {
-        // Compute local-space through-bore exit direction along the railgun flight vector!
+        const chargeInfo = computeRailgunCharge((meta?.railgunCharge ?? 0) * 0.65, 0.65);
         _normalMat.getNormalMatrix(_invMatrix);
         _localExitDir.copy(impactDir).applyMatrix3(_normalMat).normalize();
         _localExitDir.addScaledVector(_localEntryDir, -0.55).normalize();
 
+        const boreDepth = Math.min(0.62, chargeInfo.boreDepth * shatterDepthMult);
         const res = applyThroughBore(
           crust.buffer,
           _localEntryDir.x,
@@ -757,8 +1993,8 @@ export class OrreryEngine {
           _localExitDir.x,
           _localExitDir.y,
           _localExitDir.z,
-          0.25,
-          0.3,
+          chargeInfo.boreRadius,
+          boreDepth,
           posArr,
           colArr,
           frostPosArr
@@ -768,7 +2004,7 @@ export class OrreryEngine {
           _localEntryDir.x,
           _localEntryDir.y,
           _localEntryDir.z,
-          0.25,
+          chargeInfo.boreRadius,
           0.95,
           1.0
         );
@@ -777,7 +2013,7 @@ export class OrreryEngine {
           _localExitDir.x,
           _localExitDir.y,
           _localExitDir.z,
-          0.32,
+          chargeInfo.boreRadius * 1.25,
           1.0,
           1.0
         );
@@ -786,7 +2022,14 @@ export class OrreryEngine {
         coreExposed = res.coreExposed;
         maxDepth = res.maxDepth;
 
-        // Blast ejecta plumes from BOTH the entry hole and the far-side exit blow-out!
+        if (wobble) {
+          applyAxialWobbleImpulse(
+            wobble,
+            (impactDir.y - 0.2) * chargeInfo.wobbleImpulse,
+            (impactDir.x + 0.25) * chargeInfo.wobbleImpulse
+          );
+        }
+
         this.weaponFx.spawnImpactEjecta(
           impactPos,
           _worldNormal,
@@ -801,11 +2044,24 @@ export class OrreryEngine {
           .multiplyScalar(target.data.radiusVisual)
           .applyMatrix4(target.surfaceMesh.matrixWorld);
         _worldExitDir.subVectors(_worldExitPos, target.rootGroup.position).normalize();
+        _worldExitJetEnd
+          .copy(_worldExitPos)
+          .addScaledVector(
+            _worldExitDir,
+            target.data.radiusVisual * (1.25 + chargeInfo.charge * 1.45)
+          );
+        this.weaponFx.spawnCustomBeam(
+          _worldExitPos,
+          _worldExitJetEnd,
+          0xfef08a,
+          0xf97316,
+          0.34
+        );
         this.weaponFx.spawnShockwaveAt(
           _worldExitPos,
-          target.data.radiusVisual * 0.44,
+          target.data.radiusVisual * (0.44 + chargeInfo.charge * 0.26),
           '#FF7A2F',
-          0.92,
+          0.96,
           target.rootGroup.position,
           target.data.radiusVisual
         );
@@ -815,88 +2071,176 @@ export class OrreryEngine {
           target.data.radiusVisual,
           '#FDE047',
           '#F97316',
-          22,
-          1.65
+          24,
+          1.75
         );
+      } else if (weaponId === 'grey-goo') {
+        if (Math.random() < 0.16) {
+          paintDamageCrater(
+            crust.damageMask,
+            _localEntryDir.x,
+            _localEntryDir.y,
+            _localEntryDir.z,
+            0.22,
+            0.42,
+            0.25
+          );
+        }
+        if (Math.random() < 0.25) {
+          this.weaponFx.spawnImpactEjecta(
+            impactPos,
+            _worldNormal,
+            target.data.radiusVisual,
+            '#E9D5FF',
+            '#A855F7',
+            6,
+            0.65
+          );
+        }
       } else {
-        // Differentiated crater size & depth per weapon
         let angRadius = 0.2;
         let depth = 0.11;
         let scorch = 0.9;
         let ejectaCount = 12;
         let ejectaSpeed = 1.0;
+        let ejectaPrimary = '#FF6B2B';
+        let ejectaSecondary = '#FDE047';
 
-        if (weaponId === 'solar-lance') {
-          angRadius = 0.18;
-          depth = 0.115;
-          scorch = 0.96;
-          ejectaCount = 9;
-          ejectaSpeed = 0.85;
-        } else if (weaponId === 'plasma-gatling') {
-          angRadius = 0.14;
-          depth = 0.095;
-          scorch = 0.88;
-          ejectaCount = 8;
-          ejectaSpeed = 0.95;
-        } else if (weaponId === 'meteor-barrage') {
+        if (weaponId === 'meteor-barrage') {
           angRadius = 0.31;
           depth = 0.22;
           scorch = 0.94;
           ejectaCount = 18;
           ejectaSpeed = 1.35;
-        } else if (weaponId === 'homing-swarm') {
-          angRadius = 0.22;
-          depth = 0.15;
-          scorch = 0.9;
-          ejectaCount = 13;
-          ejectaSpeed = 1.15;
-        } else if (weaponId === 'nova-bomb') {
-          angRadius = 0.62;
-          depth = 0.38;
+        } else if (weaponId === 'moon-throw') {
+          angRadius = 0.56;
+          depth = 0.36;
           scorch = 1.0;
           ejectaCount = 26;
-          ejectaSpeed = 1.85;
+          ejectaSpeed = 1.95;
+          if (wobble) {
+            applyAxialWobbleImpulse(wobble, 1.35, -1.15);
+          }
+        } else if (weaponId === 'death-beam') {
+          angRadius = 0.46;
+          depth = 0.44;
+          scorch = 1.0;
+          ejectaCount = 26;
+          ejectaSpeed = 1.9;
+          ejectaPrimary = '#A3E635';
+          ejectaSecondary = '#FEF08A';
+          if (wobble) {
+            applyAxialWobbleImpulse(wobble, -0.9, 1.05);
+          }
+        } else if (weaponId === 'invasion-fleet') {
+          angRadius = 0.17;
+          depth = 0.11;
+          scorch = 0.85;
+          ejectaCount = 10;
+          ejectaSpeed = 1.05;
+          ejectaPrimary = accentHex === '#4ADE80' ? '#4ADE80' : '#93C5FD';
+          ejectaSecondary = accentHex === '#4ADE80' ? '#BBF7D0' : '#3B82F6';
+        } else if (weaponId === 'mirv-nukes') {
+          angRadius = 0.36;
+          depth = 0.18;
+          scorch = 1.0;
+          ejectaCount = 20;
+          ejectaSpeed = 1.55;
+          ejectaPrimary = '#FEF08A';
+          ejectaSecondary = '#F97316';
+          this.planetCloudBurn.set(
+            target.data.id,
+            Math.min(1, (this.planetCloudBurn.get(target.data.id) ?? 0) + 0.14)
+          );
+        } else if (weaponId === 'nova-bomb') {
+          angRadius = 0.64;
+          depth = 0.42;
+          scorch = 1.0;
+          ejectaCount = 26;
+          ejectaSpeed = 1.9;
+          if (wobble) {
+            applyAxialWobbleImpulse(wobble, 1.2, 1.1);
+          }
+        } else if (weaponId === 'space-worm') {
+          angRadius = 0.26;
+          depth = 0.28;
+          scorch = 0.92;
+          ejectaCount = 18;
+          ejectaSpeed = 1.4;
+          ejectaPrimary = '#F472B6';
+          ejectaSecondary = '#F97316';
+          if (wobble) {
+            applyAxialWobbleImpulse(wobble, 0.48, -0.42);
+          }
+        } else if (weaponId === 'lightning-storm') {
+          angRadius = 0.16;
+          depth = 0.045;
+          scorch = 0.72;
+          ejectaCount = 8;
+          ejectaSpeed = 1.1;
+          ejectaPrimary = '#E0F2FE';
+          ejectaSecondary = '#38BDF8';
+          this.planetIonCharge.set(
+            target.data.id,
+            Math.min(1, (this.planetIonCharge.get(target.data.id) ?? 0) + 0.32)
+          );
         } else if (weaponId === 'black-hole') {
           angRadius = 0.3;
           depth = 0.095;
           scorch = 0.72;
           ejectaCount = 10;
-          ejectaSpeed = 0.7;
+          ejectaSpeed = 0.75;
         }
 
-        const res = applySurfaceCrater(
-          crust.buffer,
-          _localEntryDir.x,
-          _localEntryDir.y,
-          _localEntryDir.z,
-          angRadius,
-          depth,
-          scorch,
-          posArr,
-          colArr,
-          frostPosArr
-        );
-        paintDamageCrater(
-          crust.damageMask,
-          _localEntryDir.x,
-          _localEntryDir.y,
-          _localEntryDir.z,
-          angRadius,
-          scorch,
-          weaponId === 'black-hole' ? 0.45 : 1.0
-        );
-        didDeform = res.affectedCount > 0;
-        if (res.frostChanged) crust.frostDirty = true;
-        coreExposed = res.coreExposed;
-        maxDepth = res.maxDepth;
+        const finalDepth = Math.min(0.62, depth * shatterDepthMult);
+        if (isGasGiant) {
+          paintThermalWave(
+            crust.damageMask,
+            _localEntryDir.x,
+            _localEntryDir.y,
+            _localEntryDir.z,
+            angRadius * 1.45,
+            scorch
+          );
+          this.planetCloudBurn.set(
+            target.data.id,
+            Math.min(1, (this.planetCloudBurn.get(target.data.id) ?? 0) + 0.12)
+          );
+        } else {
+          const res = applySurfaceCrater(
+            crust.buffer,
+            _localEntryDir.x,
+            _localEntryDir.y,
+            _localEntryDir.z,
+            angRadius,
+            finalDepth,
+            scorch,
+            posArr,
+            colArr,
+            frostPosArr
+          );
+          paintDamageCrater(
+            crust.damageMask,
+            _localEntryDir.x,
+            _localEntryDir.y,
+            _localEntryDir.z,
+            angRadius,
+            scorch,
+            weaponId === 'black-hole' ? 0.45 : 1.0
+          );
+          didDeform = res.affectedCount > 0;
+          if (res.frostChanged) crust.frostDirty = true;
+          coreExposed = res.coreExposed;
+          maxDepth = res.maxDepth;
+        }
 
         if (weaponId !== 'black-hole' || Math.random() < 0.32) {
           this.weaponFx.spawnImpactEjecta(
             impactPos,
             _worldNormal,
             target.data.radiusVisual,
-            '#FF6B2B',
-            weaponId === 'plasma-gatling' ? '#22D3EE' : '#FDE047',
+            ejectaPrimary,
+            ejectaSecondary,
             ejectaCount,
             ejectaSpeed
           );
@@ -929,7 +2273,6 @@ export class OrreryEngine {
         }
       }
     } else if (weaponId === 'cryo-ray') {
-      // Non-spherical sculpted planets still receive icy ejecta mist
       this.weaponFx.spawnImpactEjecta(
         impactPos,
         _worldNormal,
@@ -941,38 +2284,57 @@ export class OrreryEngine {
       );
     }
 
-    // Freeze Ray never destroys planets — only records surface modification for Restore
-    if (weaponId === 'cryo-ray' || damage <= 0) {
+    if (weaponId === 'cryo-ray' || effectiveDamage <= 0) {
       this.planetIntegrity.set(target.data.id, recordPlanetScar(latest));
       this.emitIntegritySnapshot();
       return;
     }
 
-    const result = applyPlanetDamage(latest, damage);
+    const result = applyPlanetDamage(latest, effectiveDamage);
     this.planetIntegrity.set(target.data.id, result.state);
 
     if (result.didDestroy) {
-      target.tiltGroup.visible = false;
-      target.axisGroup.visible = false;
-      target.focusRingMesh.visible = false;
+      if (splitState) splitState.stage = 'shattered';
+      this.setPlanetShellVisible(target, false);
       target.orbitMaterial.opacity = 0.14;
-      for (const m of target.moons) {
-        m.orbitPivot.visible = false;
-        if (m.orbitLine) m.orbitLine.visible = false;
-      }
       this.weaponFx.spawnShockwaveAt(
         target.rootGroup.position,
-        target.data.radiusVisual,
-        accentHex,
-        1.55
+        target.data.radiusVisual * (isGasGiant ? 1.85 : 1.15),
+        isGasGiant ? target.data.swatchColor : accentHex,
+        isGasGiant ? 1.85 : 1.55
       );
       this.weaponFx.spawnShatteredDebris(target);
       playWeaponSfx('planet-shatter');
       this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.85);
+      this.propagateSpaceShockwave(
+        target.rootGroup.position,
+        target.data.radiusVisual * (isGasGiant ? 4.4 : 3.6),
+        isGasGiant ? 260 : 210,
+        accentHex,
+        weaponId,
+        target.data.id,
+        0
+      );
       this.rebuildOrbitalColliders();
       this.updateOrbitalColliders();
     } else if (result.newlyDamaged) {
-      if (damage >= 10) {
+      if (splitState) {
+        const newlySplit = evaluatePlanetSplitTrigger(
+          splitState,
+          result.state.hp,
+          result.state.maxHp,
+          isGasGiant,
+          _localEntryDir.x,
+          _localEntryDir.y,
+          _localEntryDir.z
+        );
+        if (isGasGiant && target.surfaceUniforms) {
+          target.surfaceUniforms.uGasStrip.value = splitState.gasStripped;
+        } else if (newlySplit) {
+          this.triggerPlanetSplitVisuals(target, splitState);
+        }
+      }
+      if (effectiveDamage >= 10) {
         this.weaponFx.spawnShockwaveAt(
           impactPos,
           target.data.radiusVisual * 0.38,
@@ -983,14 +2345,16 @@ export class OrreryEngine {
         );
         playWeaponSfx('planet-hit');
       }
-      // Drive Voronoi tectonic lava fissure shader seamlessly as structural fracture grows
       if (result.state.crackLevel > 0.14) {
         this.weaponFx.setPlanetCrackGlow(
           target,
           (result.state.crackLevel - 0.14) / 0.86
         );
       }
-      this.cameraTrauma = Math.min(1, this.cameraTrauma + Math.min(0.28, damage * 0.0022));
+      this.cameraTrauma = Math.min(
+        1,
+        this.cameraTrauma + Math.min(0.28, effectiveDamage * 0.0022)
+      );
     }
 
     this.emitIntegritySnapshot();
@@ -1009,7 +2373,7 @@ export class OrreryEngine {
     disp.vel.z += az * 0.14;
   };
 
-  private tryFireArmedWeapon(useCursorNdc: boolean): boolean {
+  private tryFireArmedWeapon(useCursorNdc: boolean, railgunCharge = 0): boolean {
     if (!this.builtSystem || !this.armedWeaponId) return false;
     const spec = getOrbitalWeapon(this.armedWeaponId);
     const now = performance.now();
@@ -1018,7 +2382,6 @@ export class OrreryEngine {
     }
     this.lastWeaponFireMs = now;
 
-    // 1. Compute exact 3D aim ray through the mouse cursor (PC) or center crosshair (Mobile / F key)
     if (useCursorNdc) {
       this.raycaster.setFromCamera(this.aimPointerNdc, this.camera);
     } else {
@@ -1029,7 +2392,6 @@ export class OrreryEngine {
     const rayOrigin = this.raycaster.ray.origin;
     const rayDir = this.raycaster.ray.direction;
 
-    // 2. Find exact surface intersection along cursor ray so orbital strikes hit pixel-accurately!
     let bestHitDist = 7200;
     for (const p of this.builtSystem.planets) {
       if (!this.isPlanetIntact(p.data.id)) continue;
@@ -1045,16 +2407,20 @@ export class OrreryEngine {
         }
       }
     }
+    const spaceAimHit = this.raycastSpaceTargets(rayOrigin, rayDir, bestHitDist, 4.0);
+    if (spaceAimHit && spaceAimHit.dist < bestHitDist) {
+      bestHitDist = spaceAimHit.dist;
+    }
     _aimTargetPoint.copy(rayOrigin).addScaledVector(rayDir, bestHitDist);
 
-    // 3. Spawn orbital strike cleanly from subtle off-camera deep-space emitter perspective (no giant FPS gun!)
     this.camera.getWorldDirection(_camForward).normalize();
     _camRight.crossVectors(_camForward, _worldUp);
     if (_camRight.lengthSq() < 1e-4) _camRight.set(1, 0, 0);
     _camRight.normalize();
     _camUp.crossVectors(_camRight, _camForward).normalize();
 
-    const sideSign = this.armedWeaponId === 'cryo-ray' ? -1 : 1;
+    const sideSign =
+      this.armedWeaponId === 'cryo-ray' || this.armedWeaponId === 'terra-shield' ? -1 : 1;
     const offsetScale = Math.min(4.8, Math.max(0.24, bestHitDist * 0.025));
     _fireOrigin
       .copy(this.camera.position)
@@ -1072,7 +2438,12 @@ export class OrreryEngine {
     playWeaponSfx(this.armedWeaponId);
     this.cameraTrauma = Math.min(
       1,
-      this.cameraTrauma + (spec.damage === 0 ? 0.02 : spec.cooldownSec < 0.2 ? 0.05 : 0.16)
+      this.cameraTrauma +
+        (spec.damage === 0
+          ? 0.02
+          : spec.cooldownSec < 0.2
+            ? 0.05
+            : 0.16 + railgunCharge * 0.14)
     );
     this.shotsFiredTotal++;
     this.container.dataset.shotsFired = String(this.shotsFiredTotal);
@@ -1087,12 +2458,43 @@ export class OrreryEngine {
       this.isPlanetIntact,
       this.handlePlanetHit,
       rayOrigin,
-      rayDir
+      rayDir,
+      railgunCharge,
+      this.spaceHooks
     );
     return true;
   }
 
   private resetPlanetVisualCrust(planet: BuiltPlanet): void {
+    this.planetIonCharge.set(planet.data.id, 0);
+    this.planetCloudBurn.set(planet.data.id, 0);
+    this.planetWobble.set(planet.data.id, createAxialWobbleState());
+    const split = this.planetSplit.get(planet.data.id);
+    if (split) resetPlanetSplitState(split);
+    planet.tiltGroup.rotation.set(0, 0, THREE.MathUtils.degToRad(planet.data.axialTiltDeg));
+    if (planet.surfaceUniforms) {
+      planet.surfaceUniforms.uCrackLevel.value = 0;
+      planet.surfaceUniforms.uIonCharge.value = 0;
+      planet.surfaceUniforms.uCloudBurn.value = 0;
+      planet.surfaceUniforms.uInfectionRadius.value = 0;
+      planet.surfaceUniforms.uSplitGap.value = 0;
+      planet.surfaceUniforms.uGasStrip.value = 0;
+    }
+    if (planet.ringDamageMask && planet.ringDamageTexture && planet.ringHandle) {
+      resetRingDamageMask(planet.ringDamageMask);
+      planet.ringDamageTexture.needsUpdate = true;
+      planet.ringDamageMask.dirty = false;
+      planet.ringHandle.uniforms.uRingDispersal.value = 0;
+      if (planet.ringMesh) planet.ringMesh.visible = true;
+    }
+    if (planet.cloudUniforms) {
+      for (const cu of planet.cloudUniforms) {
+        cu.uCloudBurn.value = 0;
+      }
+    }
+    if (planet.atmoHandle) {
+      planet.atmoHandle.uniforms.uIonCharge.value = 0;
+    }
     const crust = planet.crustDamage;
     if (!crust) return;
     const posAttr = crust.geometry.attributes.position as THREE.BufferAttribute;
@@ -1107,9 +2509,6 @@ export class OrreryEngine {
     resetDamageMask(crust.damageMask);
     crust.damageTexture.needsUpdate = true;
     crust.damageMask.dirty = false;
-    if (planet.surfaceUniforms) {
-      planet.surfaceUniforms.uCrackLevel.value = 0;
-    }
     posAttr.needsUpdate = true;
     colAttr.needsUpdate = true;
     frostPosAttr.needsUpdate = true;
@@ -1121,6 +2520,24 @@ export class OrreryEngine {
     crust.moltenCoreMesh.visible = false;
   }
 
+  private restorePlanetMoons(planet: BuiltPlanet): void {
+    for (const m of planet.moons) {
+      const mKey = `${planet.data.id}:${m.data.id}`;
+      const mState = this.moonStates.get(mKey);
+      if (mState) {
+        resetMoonDestructionState(mState);
+        this.updateMoonMaterialVisuals(m, mState);
+      }
+      if (m.mesh.parent !== m.orbitPivot) {
+        m.orbitPivot.add(m.mesh);
+      }
+      m.mesh.visible = true;
+      m.mesh.rotation.set(0, 0, 0);
+      m.orbitPivot.visible = true;
+      if (m.orbitLine) m.orbitLine.visible = this.options.showOrbits;
+    }
+  }
+
   public restorePlanet(planetId: string): void {
     if (!this.builtSystem) return;
     const target = this.builtSystem.planets.find((p) => p.data.id === planetId);
@@ -1129,12 +2546,10 @@ export class OrreryEngine {
     this.weaponFx.clearPlanetDebris(planetId);
     this.resetPlanetVisualCrust(target);
     target.tiltGroup.visible = true;
+    this.setPlanetShellVisible(target, true);
     target.focusRingMesh.visible = true;
     target.orbitMaterial.opacity = this.focusedBodyId === planetId ? 0.78 : 0.34;
-    for (const m of target.moons) {
-      m.orbitPivot.visible = true;
-      if (m.orbitLine) m.orbitLine.visible = true;
-    }
+    this.restorePlanetMoons(target);
 
     const disp = this.planetDisplacement.get(planetId);
     if (disp) {
@@ -1152,15 +2567,44 @@ export class OrreryEngine {
   public restoreAllPlanets(): void {
     if (!this.builtSystem) return;
     this.weaponFx.clearAll();
+    this.anyRingDamaged = false;
+
+    const star = this.builtSystem.star;
+    resetStarDestructionState(this.starState);
+    star.surfaceMat.uniforms.uInstability.value = 0;
+    star.surfaceMat.uniforms.uRemnant.value = 0;
+    star.coronaMat.uniforms.uInstability.value = 0;
+    star.coronaMat.uniforms.uRemnant.value = 0;
+    star.surfaceMesh.scale.setScalar(1);
+    star.coronaMesh.scale.setScalar(1);
+    star.glowSprite.scale.set(star.baseGlowScale, star.baseGlowScale, 1);
+    star.glowMat.color.setHex(0xffffff);
+    star.glowMat.opacity = 0.72;
+    star.pulsarJetGroup.visible = false;
+    star.gimbalGroup.visible = this.options.showEclipticGrid;
+    this.starLight.color.copy(_starBaseColor);
+    this.starLight.intensity = 4.8;
+    this.keyDirLight.color.copy(_starBaseColor);
+    if (this.supernovaShellMesh) {
+      this.supernovaShellMesh.visible = false;
+    }
+
+    if (this.builtSystem.beltData) {
+      const bd = this.builtSystem.beltData;
+      resetBeltDestructionState(bd.state);
+      for (let i = 0; i < bd.initMatrices.length; i++) {
+        bd.mesh.setMatrixAt(i, bd.initMatrices[i]);
+      }
+      bd.mesh.instanceMatrix.needsUpdate = true;
+    }
+
     for (const p of this.builtSystem.planets) {
       this.resetPlanetVisualCrust(p);
       p.tiltGroup.visible = true;
+      this.setPlanetShellVisible(p, true);
       p.focusRingMesh.visible = true;
       p.orbitMaterial.opacity = this.focusedBodyId === p.data.id ? 0.78 : 0.34;
-      for (const m of p.moons) {
-        m.orbitPivot.visible = true;
-        if (m.orbitLine) m.orbitLine.visible = true;
-      }
+      this.restorePlanetMoons(p);
       const disp = this.planetDisplacement.get(p.data.id);
       if (disp) {
         disp.offset.set(0, 0, 0);
@@ -1183,6 +2627,43 @@ export class OrreryEngine {
       if (st.destroyed) destroyedCount++;
       scarsTotal += st.scarCount;
     }
+    if (this.builtSystem) {
+      let spaceScars = this.anyRingDamaged ? 1 : 0;
+      let spaceDestroyed = false;
+      for (const mState of this.moonStates.values()) {
+        if (mState.destroyed) {
+          spaceDestroyed = true;
+          destroyedCount++;
+        } else if (mState.scorch > 0.01 || mState.frost > 0.01 || mState.rogue) {
+          spaceScars++;
+        }
+      }
+      if (this.builtSystem.beltData && this.builtSystem.beltData.state.destroyedCount > 0) {
+        spaceScars += this.builtSystem.beltData.state.destroyedCount;
+      }
+      if (this.starState.phase !== 'intact' || this.starState.instability > 0.01) {
+        const starGone = this.starState.phase !== 'intact';
+        if (starGone) destroyedCount++;
+        out[this.builtSystem.star.data.id] = {
+          hp: this.starState.hp,
+          maxHp: this.starState.maxHp,
+          destroyed: starGone,
+          crackLevel: this.starState.instability,
+          scarCount: Math.max(1, Math.round(this.starState.instability * 10)),
+          hitFlash: 0,
+        };
+      }
+      if (spaceDestroyed || spaceScars > 0) {
+        out.__space = {
+          hp: spaceDestroyed ? 0 : 100,
+          maxHp: 100,
+          destroyed: spaceDestroyed,
+          crackLevel: 0,
+          scarCount: spaceScars,
+          hitFlash: 0,
+        };
+      }
+    }
     this.container.dataset.destroyedCount = String(destroyedCount);
     this.container.dataset.scarsTotal = String(scarsTotal);
     this.container.dataset.shotsFired = String(this.shotsFiredTotal);
@@ -1203,10 +2684,16 @@ export class OrreryEngine {
     return false;
   }
 
+  private getEffectiveStarRadius(): number {
+    if (!this.builtSystem) return 176;
+    const baseR = this.builtSystem.star.data.radiusVisual;
+    return this.starState.phase === 'remnant' ? baseR * 0.28 : baseR;
+  }
+
   private getBodyRadius(bodyId: string): number {
     if (!this.builtSystem) return 2.5;
     if (this.builtSystem.star.data.id === bodyId) {
-      return this.builtSystem.star.data.radiusVisual;
+      return this.getEffectiveStarRadius();
     }
     const found = this.builtSystem.planets.find((p) => p.data.id === bodyId);
     return found ? found.data.radiusVisual : 2.5;
@@ -1215,14 +2702,13 @@ export class OrreryEngine {
   private getIdealFocusDistance(bodyId: string): number {
     if (!this.builtSystem) return 110;
     if (this.builtSystem.star.data.id === bodyId) {
-      return this.builtSystem.star.data.radiusVisual * 4.8;
+      return this.getEffectiveStarRadius() * 6.4;
     }
     const found = this.builtSystem.planets.find((p) => p.data.id === bodyId);
     if (!found) return 75;
     const r = found.data.radiusVisual;
     const ringBoost = found.data.rings ? found.data.rings.outerFactor * 0.72 : 1.0;
     const shapeBoost = found.data.shapeVariant === 'phallic' ? 1.38 : 1.0;
-    // Monumental telephoto planetary framing (~71% viewport height) with clean HUD clearance
     return Math.max(r * 4.8, r * 5.2 * ringBoost * shapeBoost);
   }
 
@@ -1234,7 +2720,7 @@ export class OrreryEngine {
     if (!this.builtSystem) return 40;
     let minClearance = Math.max(
       0.15,
-      this.camera.position.length() - this.builtSystem.star.data.radiusVisual
+      this.camera.position.length() - this.getEffectiveStarRadius()
     );
     for (const p of this.builtSystem.planets) {
       if (this.planetIntegrity.get(p.data.id)?.destroyed) continue;
@@ -1282,6 +2768,125 @@ export class OrreryEngine {
     let uploadedAnyThermal = false;
     let nearestDaylitGlare = 0;
     let maxCloseApproach = 0;
+
+    if (this.starState.phase !== 'intact') {
+      const star = this.builtSystem.star;
+      const sStep = stepStarDestruction(this.starState, physDt);
+      if (this.starState.phase === 'imploding') {
+        const implT = Math.min(1, this.starState.phaseElapsed / 0.48);
+        const sScale = 1 - implT * 0.74;
+        star.surfaceMesh.scale.setScalar(sScale);
+        star.coronaMesh.scale.setScalar(sScale * 1.15);
+        this.starLight.intensity = 4.8 + implT * 9.5;
+      }
+      if (sStep.enteredSupernova) {
+        star.gimbalGroup.visible = false;
+        this.starLight.intensity = 18.0;
+        if (this.supernovaShellMesh && this.supernovaShellMat) {
+          this.supernovaShellMesh.visible = true;
+          this.supernovaShellMesh.scale.setScalar(sStep.currWaveR);
+          this.supernovaShellMat.opacity = 0.62;
+        }
+        this.cameraTrauma = 1.0;
+      }
+      if (this.starState.phase === 'supernova' && sStep.currWaveR > sStep.prevWaveR) {
+        const waveFrac = sStep.currWaveR / Math.max(1, this.starState.maxWaveRadius);
+        if (this.supernovaShellMesh && this.supernovaShellMat) {
+          this.supernovaShellMesh.visible = true;
+          this.supernovaShellMesh.scale.setScalar(sStep.currWaveR);
+          this.supernovaShellMat.opacity = Math.max(0, (1 - waveFrac) * 0.56);
+        }
+        this.starLight.intensity = Math.max(2.6, 16.0 * (1 - waveFrac * 0.82));
+        this.starLight.color.copy(_starBaseColor).lerp(_starNeutronColor, waveFrac);
+        this.keyDirLight.color.copy(this.starLight.color);
+
+        for (let i = 0; i < this.builtSystem.planets.length; i++) {
+          const pl = this.builtSystem.planets[i];
+          const pDist = pl.rootGroup.position.length();
+          if (pDist > sStep.prevWaveR && pDist <= sStep.currWaveR) {
+            const waveDmg = Math.round(Math.max(220, 1150 * (1 - pDist / 3800)));
+            _spaceHitDir.copy(pl.rootGroup.position).normalize();
+            _spaceHitPos
+              .copy(pl.rootGroup.position)
+              .addScaledVector(_spaceHitDir, -pl.data.radiusVisual);
+            if (this.isPlanetIntact(pl.data.id)) {
+              this.planetCloudBurn.set(pl.data.id, 1);
+              const impulse = _worldExitDir.copy(_spaceHitDir).multiplyScalar(85);
+              this.handlePlanetHit(
+                pl,
+                'solar-flare',
+                waveDmg,
+                '#FEF08A',
+                impulse,
+                _spaceHitPos,
+                _spaceHitDir,
+                { bypassShield: true }
+              );
+            }
+            if (pl.ringMesh && pl.ringOuterRadius) {
+              this.blastPlanetRingAtWorldPoint(pl, _spaceHitPos, pl.ringOuterRadius * 0.72, '#FEF08A', true);
+            }
+          }
+          for (let mIdx = 0; mIdx < pl.moons.length; mIdx++) {
+            const m = pl.moons[mIdx];
+            const mKey = `${pl.data.id}:${m.data.id}`;
+            const mState = this.moonStates.get(mKey);
+            if (!mState || mState.destroyed) continue;
+            this.getMoonWorldPos(mKey, pl, m, _moonWorldPos);
+            const mDist = _moonWorldPos.length();
+            if (mDist > sStep.prevWaveR && mDist <= sStep.currWaveR) {
+              const mDmg = Math.round(Math.max(95, 580 * (1 - mDist / 3800)));
+              _spaceHitDir.copy(_moonWorldPos).normalize();
+              this.damageMoon(mKey, mDmg, 'solar-flare', '#FEF08A', _moonWorldPos, _spaceHitDir, 1);
+              if (!mState.destroyed) {
+                this.knockMoonLoose(mKey, star.rootGroup.position, 88);
+              }
+            }
+          }
+        }
+
+        if (this.builtSystem.beltData) {
+          const bd = this.builtSystem.beltData;
+          if (sStep.currWaveR >= bd.state.innerRadius && sStep.prevWaveR <= bd.state.outerRadius) {
+            const swept: number[] = [];
+            for (let i = 0; i < bd.state.count; i++) {
+              if (bd.state.alive[i] === 0) continue;
+              const i3 = i * 3;
+              const rd = Math.hypot(bd.state.localPos[i3], bd.state.localPos[i3 + 2]);
+              if (rd > sStep.prevWaveR && rd <= sStep.currWaveR) {
+                bd.state.alive[i] = 0;
+                bd.state.destroyedCount++;
+                swept.push(i);
+              }
+            }
+            if (swept.length > 0) {
+              this.shatterBeltIndices(swept, '#FEF08A');
+            }
+          }
+        }
+      }
+      if (sStep.enteredRemnant) {
+        if (this.supernovaShellMesh) this.supernovaShellMesh.visible = false;
+        star.surfaceMat.uniforms.uInstability.value = 0;
+        star.surfaceMat.uniforms.uRemnant.value = 1;
+        star.coronaMat.uniforms.uInstability.value = 0;
+        star.coronaMat.uniforms.uRemnant.value = 1;
+        star.surfaceMesh.scale.setScalar(0.22);
+        star.coronaMesh.scale.setScalar(0.28);
+        star.glowSprite.scale.set(star.baseGlowScale * 0.48, star.baseGlowScale * 0.48, 1);
+        star.glowMat.color.copy(_starNeutronColor);
+        star.pulsarJetGroup.visible = true;
+        this.starLight.color.copy(_starNeutronColor);
+        this.starLight.intensity = 2.6;
+        this.keyDirLight.color.copy(_starNeutronColor);
+        this.rebuildOrbitalColliders();
+        this.updateOrbitalColliders();
+        this.emitIntegritySnapshot();
+      }
+      if (this.starState.phase === 'remnant') {
+        star.pulsarJetGroup.rotation.y += physDt * 7.5;
+      }
+    }
 
     for (const built of this.builtSystem.planets) {
       evaluateKeplerOrbit(built.data, this.simDays, _scratchPos);
@@ -1340,9 +2945,22 @@ export class OrreryEngine {
         nearestDaylitGlare = Math.max(nearestDaylitGlare, proxGlare * sunFacing * 0.85);
       }
 
+      const ionRaw = this.planetIonCharge.get(built.data.id) ?? 0;
+      const ionVal = ionRaw > 0.001 ? Math.max(0, ionRaw - physDt * 0.11) : 0;
+      if (ionVal !== ionRaw) this.planetIonCharge.set(built.data.id, ionVal);
+      const cloudBurnVal = this.planetCloudBurn.get(built.data.id) ?? 0;
+      const wobbleState = this.planetWobble.get(built.data.id);
+      if (wobbleState && stepAxialWobble(wobbleState, physDt)) {
+        built.tiltGroup.rotation.x = wobbleState.pitch;
+        built.tiltGroup.rotation.z =
+          THREE.MathUtils.degToRad(built.data.axialTiltDeg) + wobbleState.roll;
+      }
+
       if (built.surfaceUniforms) {
         built.surfaceUniforms.uTime.value = this.shaderElapsed;
         built.surfaceUniforms.uPlanetCenter.value.copy(built.rootGroup.position);
+        built.surfaceUniforms.uIonCharge.value = ionVal;
+        built.surfaceUniforms.uCloudBurn.value = cloudBurnVal;
         if (built.cloudMesh) {
           built.surfaceUniforms.uCloudRotDelta.value =
             built.cloudMesh.rotation.y - built.surfaceMesh.rotation.y;
@@ -1352,7 +2970,26 @@ export class OrreryEngine {
           built.surfaceUniforms.uRingNormal.value.copy(_worldNormal);
         }
       }
-      if (built.ringHandle) {
+      const splitState = this.planetSplit.get(built.data.id);
+      if (splitState && stepPlanetSplit(splitState, physDt) && built.surfaceUniforms) {
+        built.surfaceUniforms.uSplitGap.value = splitState.gap;
+      }
+      if (built.ringHandle && built.ringDamageMask && built.ringDamageTexture) {
+        built.ringHandle.uniforms.uPlanetCenter.value.copy(built.rootGroup.position);
+        const parentGone = !this.isPlanetIntact(built.data.id);
+        if (parentGone && built.ringDamageMask.dispersal < 1) {
+          built.ringDamageMask.dispersal = Math.min(1, built.ringDamageMask.dispersal + physDt * 0.42);
+          built.ringHandle.uniforms.uRingDispersal.value = built.ringDamageMask.dispersal;
+          if (built.ringDamageMask.dispersal >= 0.99 && built.ringMesh) {
+            built.ringMesh.visible = false;
+          }
+        }
+        if (canUploadThermal && stepRingDamageCooling(built.ringDamageMask, physDt)) {
+          built.ringDamageTexture.needsUpdate = true;
+          built.ringDamageMask.dirty = false;
+          uploadedAnyThermal = true;
+        }
+      } else if (built.ringHandle) {
         built.ringHandle.uniforms.uPlanetCenter.value.copy(built.rootGroup.position);
       }
       if (built.crustDamage) {
@@ -1369,15 +3006,28 @@ export class OrreryEngine {
           cu.uTime.value = this.shaderElapsed;
           cu.uPlanetCenter.value.copy(built.rootGroup.position);
           cu.uApproach.value = approachNorm;
+          cu.uCloudBurn.value = cloudBurnVal;
         }
       }
       if (built.atmoHandle) {
         built.atmoHandle.uniforms.uPlanetCenter.value.copy(built.rootGroup.position);
         built.atmoHandle.uniforms.uApproach.value = approachNorm;
+        built.atmoHandle.uniforms.uIonCharge.value = ionVal;
       }
       let dockingPulse = 0;
       let isClimaxWindow = false;
       for (const m of built.moons) {
+        const mKey = `${built.data.id}:${m.data.id}`;
+        const mState = this.moonStates.get(mKey);
+        if (mState?.destroyed) continue;
+        if (mState?.rogue) {
+          stepRogueMoon(mState, physDt);
+          m.mesh.position.set(mState.worldX, mState.worldY, mState.worldZ);
+          m.mesh.rotation.x += mState.spinX * physDt;
+          m.mesh.rotation.y += mState.spinY * physDt;
+          m.mesh.rotation.z += mState.spinZ * physDt;
+          continue;
+        }
         if (m.data.shapeVariant === 'vagina' && m.orbitSim) {
           m.orbitSim.evaluateAt(this.simDays, _vaginaPose);
           m.mesh.position.copy(_vaginaPose.position);
@@ -1422,6 +3072,23 @@ export class OrreryEngine {
         }
       }
 
+      if (built.surfaceUniforms) {
+        let eclipseSlot = 0;
+        const posArr = built.surfaceUniforms.uMoonShadowPos.value;
+        const radArr = built.surfaceUniforms.uMoonShadowRad.value;
+        for (let mIdx = 0; mIdx < built.moons.length && eclipseSlot < 4; mIdx++) {
+          const m = built.moons[mIdx];
+          const mKey = `${built.data.id}:${m.data.id}`;
+          const mState = this.moonStates.get(mKey);
+          if (mState?.destroyed) continue;
+          this.getMoonWorldPos(mKey, built, m, _moonWorldPos);
+          posArr[eclipseSlot].copy(_moonWorldPos);
+          radArr[eclipseSlot] = m.data.radiusVisual;
+          eclipseSlot += 1;
+        }
+        built.surfaceUniforms.uMoonCount.value = eclipseSlot;
+      }
+
       if (built.debrisPlume) {
         built.debrisPlume.update(
           deltaSec,
@@ -1450,7 +3117,15 @@ export class OrreryEngine {
 
     this.setStarGlare?.(nearestDaylitGlare);
 
-    // Smoothly fade brass solar gimbal & ecliptic grid out when zooming closely toward any planet
+    const effStarR = this.getEffectiveStarRadius();
+    const camStarDist = this.camera.position.length();
+    const starCloseFade = THREE.MathUtils.clamp(
+      (effStarR * 4.2 - camStarDist) / Math.max(0.01, effStarR * 2.6),
+      0,
+      1
+    );
+    if (starCloseFade > maxCloseApproach) maxCloseApproach = starCloseFade;
+
     const instrumentFade = 1.0 - maxCloseApproach * 0.92;
     for (const item of this.builtSystem.star.gimbalMaterials) {
       if ('opacity' in item.mat) {
@@ -1482,32 +3157,36 @@ export class OrreryEngine {
     this.orbitalColliders.length = 0;
     if (!this.builtSystem) return;
 
-    // 0: Host Star solid photosphere + corona buffer
+    const starScale = this.starState.phase === 'remnant' ? 0.25 : 1.16;
     this.orbitalColliders.push({
       x: 0,
       y: 0,
       z: 0,
-      radius: this.builtSystem.star.data.radiusVisual * 1.16,
+      radius: this.builtSystem.star.data.radiusVisual * starScale,
     });
 
     for (const built of this.builtSystem.planets) {
-      if (this.planetIntegrity.get(built.data.id)?.destroyed) continue;
-      const r = built.data.radiusVisual;
-      if (built.data.shapeVariant === 'phallic') {
-        // 4 compound spheres along the tilted local Y axis (lobes, lower shaft, upper shaft, crown)
-        this.orbitalColliders.push(
-          { x: 0, y: 0, z: 0, radius: r * 1.04 },
-          { x: 0, y: 0, z: 0, radius: r * 0.76 },
-          { x: 0, y: 0, z: 0, radius: r * 0.76 },
-          { x: 0, y: 0, z: 0, radius: r * 0.84 }
-        );
-      } else {
-        // Solid planet collider clears raised 3D mountain peaks (maxTerrainScale + 0.0004) while allowing hugging cloud-deck fly-through at 1.0055R
-        const solidScale = Math.max(1.001, built.maxTerrainScale + 0.0004);
-        this.orbitalColliders.push({ x: 0, y: 0, z: 0, radius: r * solidScale });
+      const planetIntact = !this.planetIntegrity.get(built.data.id)?.destroyed;
+      if (planetIntact) {
+        const r = built.data.radiusVisual;
+        if (built.data.shapeVariant === 'phallic') {
+          this.orbitalColliders.push(
+            { x: 0, y: 0, z: 0, radius: r * 1.04 },
+            { x: 0, y: 0, z: 0, radius: r * 0.76 },
+            { x: 0, y: 0, z: 0, radius: r * 0.76 },
+            { x: 0, y: 0, z: 0, radius: r * 0.84 }
+          );
+        } else {
+          const solidScale = Math.max(1.001, built.maxTerrainScale + 0.0004);
+          this.orbitalColliders.push({ x: 0, y: 0, z: 0, radius: r * solidScale });
+        }
       }
 
       for (const m of built.moons) {
+        const mKey = `${built.data.id}:${m.data.id}`;
+        const mState = this.moonStates.get(mKey);
+        if (mState?.destroyed) continue;
+        if (!planetIntact && !mState?.rogue) continue;
         const mult = m.data.shapeVariant === 'vagina' ? 1.24 : 1.08;
         this.orbitalColliders.push({ x: 0, y: 0, z: 0, radius: m.data.radiusVisual * mult });
       }
@@ -1517,37 +3196,43 @@ export class OrreryEngine {
   private updateOrbitalColliders(): void {
     if (!this.builtSystem || this.orbitalColliders.length === 0) return;
 
-    let idx = 1; // index 0 is the stationary host star at origin
+    let idx = 1;
     for (const built of this.builtSystem.planets) {
-      if (this.planetIntegrity.get(built.data.id)?.destroyed) continue;
-      const pPos = built.rootGroup.position;
-      const r = built.data.radiusVisual;
+      const planetIntact = !this.planetIntegrity.get(built.data.id)?.destroyed;
+      if (planetIntact) {
+        const pPos = built.rootGroup.position;
+        const r = built.data.radiusVisual;
 
-      if (built.data.shapeVariant === 'phallic') {
-        const tilt = THREE.MathUtils.degToRad(built.data.axialTiltDeg);
-        const ax = -Math.sin(tilt);
-        const ay = Math.cos(tilt);
-        const offsets = [-0.68 * r, 0.1 * r, 0.92 * r, 1.56 * r];
-        for (let k = 0; k < 4; k++) {
+        if (built.data.shapeVariant === 'phallic') {
+          const tilt = THREE.MathUtils.degToRad(built.data.axialTiltDeg);
+          const ax = -Math.sin(tilt);
+          const ay = Math.cos(tilt);
+          const offsets = [-0.68 * r, 0.1 * r, 0.92 * r, 1.56 * r];
+          for (let k = 0; k < 4; k++) {
+            const c = this.orbitalColliders[idx++];
+            if (!c) break;
+            c.x = pPos.x + ax * offsets[k];
+            c.y = pPos.y + ay * offsets[k];
+            c.z = pPos.z;
+          }
+        } else {
           const c = this.orbitalColliders[idx++];
-          if (!c) break;
-          c.x = pPos.x + ax * offsets[k];
-          c.y = pPos.y + ay * offsets[k];
-          c.z = pPos.z;
-        }
-      } else {
-        const c = this.orbitalColliders[idx++];
-        if (c) {
-          c.x = pPos.x;
-          c.y = pPos.y;
-          c.z = pPos.z;
+          if (c) {
+            c.x = pPos.x;
+            c.y = pPos.y;
+            c.z = pPos.z;
+          }
         }
       }
 
       for (const m of built.moons) {
+        const mKey = `${built.data.id}:${m.data.id}`;
+        const mState = this.moonStates.get(mKey);
+        if (mState?.destroyed) continue;
+        if (!planetIntact && !mState?.rogue) continue;
         const c = this.orbitalColliders[idx++];
         if (!c) break;
-        m.mesh.getWorldPosition(_moonWorldPos);
+        this.getMoonWorldPos(mKey, built, m, _moonWorldPos);
         c.x = _moonWorldPos.x;
         c.y = _moonWorldPos.y;
         c.z = _moonWorldPos.z;
@@ -1912,6 +3597,7 @@ export class OrreryEngine {
     const now = performance.now();
     if (now < this.surfaceCooldownUntilMs) return;
 
+    let closestBuilt: BuiltPlanet | null = null;
     let closestPlanet: PlanetData | null = null;
     let closestDist = Infinity;
     let closestThreshold = 2.5;
@@ -1922,36 +3608,56 @@ export class OrreryEngine {
       const threshold = this.getEntryThreshold(p.data);
       const normalized = d / threshold;
       if (normalized < closestDist / closestThreshold) {
+        closestBuilt = p;
         closestPlanet = p.data;
         closestDist = d;
         closestThreshold = threshold;
       }
     }
 
-    if (!closestPlanet) return;
+    const starMetrics = computeStarApproachMetrics(
+      this.camera.position.length(),
+      this.getEffectiveStarRadius()
+    );
+
+    if (!closestPlanet || !closestBuilt) {
+      this.targetFovDeg = starMetrics.targetFovDeg;
+      if (starMetrics.progress > 0) {
+        this.currentDescentProgress = starMetrics.progress;
+        this.syncVisibilityWithDescent();
+      } else if (this.currentDescentProgress > 0) {
+        this.currentDescentProgress = 0;
+        this.syncVisibilityWithDescent();
+      }
+      return;
+    }
 
     const metrics = computeDescentMetrics(
       closestDist,
       closestPlanet.radiusVisual,
       closestPlanet.shapeVariant
     );
-    this.targetFovDeg = metrics.targetFovDeg;
+    const starDominates = starMetrics.progress > metrics.progress && starMetrics.progress > 0;
+    this.targetFovDeg = starDominates ? starMetrics.targetFovDeg : metrics.targetFovDeg;
 
-    // Trigger dedicated surface world transfer right as camera enters lower cloud deck
+    if (metrics.progress > 0.05) {
+      this.triggerPlanetPrewarm(closestPlanet);
+    }
+
     if (closestDist <= metrics.entryThreshold && !this.isApproaching) {
       this.hadProximity = false;
       this.currentDescentProgress = 0;
       this.targetFovDeg = BASE_SPACE_FOV_DEG;
       this.syncVisibilityWithDescent();
       this.callbacks.onProximityChange?.(null);
-      this.callbacks.onEnterPlanetSurface?.(closestPlanet);
+      const arrival = this.buildSurfaceArrivalState(closestBuilt);
+      this.callbacks.onEnterPlanetSurface?.(closestPlanet, arrival);
       return;
     }
 
     if (closestDist <= metrics.warnRadius) {
-      this.currentDescentProgress = metrics.progress;
+      this.currentDescentProgress = Math.max(metrics.progress, starMetrics.progress);
       this.syncVisibilityWithDescent();
-      // Only trigger React veil re-renders inside the final cloud plunge (>0.005 veil opacity)
       if (metrics.cloudVeilOpacity > 0.005) {
         if (now - this.lastProximityEmitMs >= 50 || !this.hadProximity) {
           this.lastProximityEmitMs = now;
@@ -1968,6 +3674,13 @@ export class OrreryEngine {
         this.hadProximity = false;
         this.callbacks.onProximityChange?.(null);
       }
+    } else if (starMetrics.progress > 0) {
+      if (this.hadProximity) {
+        this.hadProximity = false;
+        this.callbacks.onProximityChange?.(null);
+      }
+      this.currentDescentProgress = starMetrics.progress;
+      this.syncVisibilityWithDescent();
     } else if (this.hadProximity || this.currentDescentProgress > 0) {
       this.hadProximity = false;
       this.currentDescentProgress = 0;
@@ -1975,6 +3688,98 @@ export class OrreryEngine {
       this.syncVisibilityWithDescent();
       this.callbacks.onProximityChange?.(null);
     }
+  }
+
+  private triggerPlanetPrewarm(planet: PlanetData): void {
+    if (this.lastPrewarmPlanetId === planet.id) return;
+    this.lastPrewarmPlanetId = planet.id;
+    this.callbacks.onPrewarmPlanet?.(planet);
+  }
+
+  private buildSurfaceArrivalState(built: BuiltPlanet): SurfaceArrivalState {
+    const id = built.data.id;
+    const integrity = this.planetIntegrity.get(id);
+    let scorchAvg = 0;
+    let frostAvg = 0;
+    const mask = built.crustDamage?.damageMask;
+    if (mask && mask.scorch.length > 0) {
+      const stride = 16;
+      let samples = 0;
+      for (let i = 0; i < mask.scorch.length; i += stride) {
+        scorchAvg += mask.scorch[i];
+        frostAvg += mask.frost[i];
+        samples += 1;
+      }
+      if (samples > 0) {
+        scorchAvg = Math.min(1, (scorchAvg / samples) * 3.4);
+        frostAvg = Math.min(1, (frostAvg / samples) * 2.8);
+      }
+    }
+
+    let maxEclipse = 0;
+    if (built.moons.length > 0) {
+      _eclipseSamplePos
+        .subVectors(this.camera.position, built.rootGroup.position)
+        .normalize()
+        .multiplyScalar(built.data.radiusVisual)
+        .add(built.rootGroup.position);
+      for (let i = 0; i < built.moons.length; i++) {
+        const m = built.moons[i];
+        const mKey = `${id}:${m.data.id}`;
+        const mState = this.moonStates.get(mKey);
+        if (mState?.destroyed) continue;
+        this.getMoonWorldPos(mKey, built, m, _moonWorldPos);
+        const occ = computeEclipseFactor(
+          _eclipseSamplePos.x,
+          _eclipseSamplePos.y,
+          _eclipseSamplePos.z,
+          0,
+          0,
+          0,
+          _moonWorldPos.x,
+          _moonWorldPos.y,
+          _moonWorldPos.z,
+          m.data.radiusVisual
+        );
+        if (occ > maxEclipse) maxEclipse = occ;
+      }
+    }
+
+    return computeOrbitToSurfaceArrival({
+      planetId: id,
+      hp: integrity?.hp ?? 1000,
+      maxHp: integrity?.maxHp ?? 1000,
+      scorchLevel: scorchAvg,
+      frostLevel: frostAvg,
+      cloudBurn: this.planetCloudBurn.get(id) ?? 0,
+      isSplitting: this.planetSplit.get(id)?.stage === 'splitting',
+      starIsRemnant: this.starState.phase === 'remnant',
+      eclipseFactor: maxEclipse,
+    });
+  }
+
+  private updateBlackHoleLensingUniforms(): void {
+    if (!this.lensingPass) return;
+    let slot = 0;
+    const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(this.camera.fov * 0.5));
+    this.weaponFx.forEachActiveBlackHole((pos, worldRadius, intensity) => {
+      if (slot >= 4) return;
+      _bhViewPos.copy(pos).applyMatrix4(this.camera.matrixWorldInverse);
+      const depth = -_bhViewPos.z;
+      if (depth <= 1.0) return;
+      _bhNdc.copy(pos).project(this.camera);
+      const uvX = _bhNdc.x * 0.5 + 0.5;
+      const uvY = _bhNdc.y * 0.5 + 0.5;
+      if (uvX < -0.35 || uvX > 1.35 || uvY < -0.35 || uvY > 1.35) return;
+      const radiusUv = THREE.MathUtils.clamp(
+        (worldRadius / Math.max(0.1, depth * tanHalfFov)) * 0.5,
+        0.002,
+        0.22
+      );
+      this.lensingPass!.setBlackHoleSlot(slot, uvX, uvY, radiusUv, intensity);
+      slot += 1;
+    });
+    this.lensingPass.setBlackHoles(slot);
   }
 
   private tick = (): void => {
@@ -1985,7 +3790,20 @@ export class OrreryEngine {
     this.lastFrameMs = now;
 
     this.updateOrbits(deltaSec);
-    if (this.armedWeaponId) {
+    if (this.armedWeaponId === 'railgun') {
+      if (this.isMouseFiring || this.isButtonFiring) {
+        if (!this.railgunCharging) {
+          this.beginRailgunCharge(this.isMouseFiring);
+        } else {
+          this.railgunChargeSec += deltaSec;
+          const progress = THREE.MathUtils.clamp(this.railgunChargeSec / 0.65, 0, 1);
+          this.emitRailgunCharge(progress);
+          if (progress >= 1) {
+            this.releaseRailgunCharge();
+          }
+        }
+      }
+    } else if (this.armedWeaponId) {
       if (this.isMouseFiring) {
         this.tryFireArmedWeapon(true);
       } else if (this.isButtonFiring) {
@@ -1998,7 +3816,8 @@ export class OrreryEngine {
         this.builtSystem.planets,
         this.isPlanetIntact,
         this.handlePlanetHit,
-        this.handleBlackHoleAccelPlanet
+        this.handleBlackHoleAccelPlanet,
+        this.spaceHooks
       );
     }
     this.updateOrbitalColliders();
@@ -2006,6 +3825,7 @@ export class OrreryEngine {
     this.checkPlanetProximity();
     if (this.pausedForSurface) return;
 
+    this.updateBlackHoleLensingUniforms();
     beginRendererFrame();
     if (this.composer) {
       this.composer.render();
@@ -2055,6 +3875,9 @@ export class OrreryEngine {
     if (this.bloomPass) {
       this.bloomPass.resolution.set(width, height);
     }
+    if (this.lensingPass) {
+      this.lensingPass.setAspect(width / Math.max(1, height));
+    }
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
@@ -2080,6 +3903,10 @@ export class OrreryEngine {
     this.padVertical = 0;
     this.isMouseFiring = false;
     this.isButtonFiring = false;
+    this.railgunCharging = false;
+    this.railgunChargeSec = 0;
+    this.lastTrenchPlanetId = null;
+    this.emitRailgunCharge(0);
     this.activePointers.clear();
     this.dragMode = 'none';
     this.touchHadMulti = false;
@@ -2149,13 +3976,16 @@ export class OrreryEngine {
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
 
-      // PC armed weapon: Left-click immediately shoots & holds continuous fire along cursor ray!
       if (this.armedWeaponId && e.pointerType === 'mouse' && e.button === 0) {
         this.updatePointerNdc(e);
         this.aimPointerNdc.copy(_pointerNdc);
         this.isMouseFiring = true;
         this.dragMode = 'none';
-        this.tryFireArmedWeapon(true);
+        if (this.armedWeaponId === 'railgun') {
+          this.beginRailgunCharge(true);
+        } else {
+          this.tryFireArmedWeapon(true);
+        }
         return;
       }
 
@@ -2293,6 +4123,10 @@ export class OrreryEngine {
     const wasMouseFiring = this.isMouseFiring && e.pointerType === 'mouse';
     if (wasMouseFiring) {
       this.isMouseFiring = false;
+      this.lastTrenchPlanetId = null;
+      if (this.railgunCharging && this.railgunUseCursor) {
+        this.releaseRailgunCharge();
+      }
     }
 
     const wasSingle = this.activePointers.size === 1 && !this.touchHadMulti;
@@ -2365,6 +4199,14 @@ export class OrreryEngine {
     }
 
     this.weaponFx?.dispose();
+    if (this.supernovaShellMesh) {
+      this.scene?.remove(this.supernovaShellMesh);
+      this.supernovaShellMesh = null;
+    }
+    this.supernovaShellGeo?.dispose();
+    this.supernovaShellMat?.dispose();
+    this.supernovaShellGeo = null;
+    this.supernovaShellMat = null;
     if (this.builtSystem) {
       for (const item of this.builtSystem.disposables) {
         item.dispose();

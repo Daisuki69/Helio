@@ -852,41 +852,72 @@ export class FirstPersonWeaponViewmodel {
         break;
       }
 
-      case 'gravity-wave': {
-        // Golden seismic shockwave emitter with lathe flared bell & 3 concentric spinning resonance rings
-        const housing = new THREE.Mesh(
-          this.track(createTurnedNozzleGeo(0.056, 0.048, 0.052, 0.28)),
+      case 'flamethrower': {
+        const chassis = new THREE.Mesh(
+          this.track(createBeveledBoxGeo(0.105, 0.09, 0.34, 0.009)),
           this.matDarkAlloy
         );
-        housing.position.set(0, 0.005, -0.09);
-        root.add(housing);
+        chassis.position.set(0, 0.005, -0.1);
+        root.add(chassis);
 
-        const collar = new THREE.Mesh(
-          this.track(createTurnedNozzleGeo(0.052, 0.058, 0.072, 0.065)),
+        const tank = new THREE.Mesh(
+          this.track(new THREE.CylinderGeometry(0.042, 0.042, 0.24, 14)),
           this.matBrass
         );
-        collar.position.set(0, 0.005, -0.25);
-        root.add(collar);
+        tank.rotation.x = Math.PI * 0.5;
+        tank.position.set(0.055, -0.035, -0.18);
+        root.add(tank);
 
-        const spin = new THREE.Group();
-        spin.position.set(0, 0.005, -0.34);
-        for (let i = 0; i < 3; i++) {
-          const ring = new THREE.Mesh(
-            this.track(new THREE.TorusGeometry(0.052 + i * 0.014, 0.006, 8, 20)),
-            i === 1 ? accentMat : this.matBrass
-          );
-          ring.position.z = -i * 0.032;
-          spin.add(ring);
-        }
-        const core = new THREE.Mesh(
-          this.track(new THREE.IcosahedronGeometry(0.032, 1)),
+        const shroud = new THREE.Mesh(
+          this.track(createTurnedNozzleGeo(0.038, 0.032, 0.046, 0.28)),
+          this.matTitanium
+        );
+        shroud.position.set(0, 0.015, -0.36);
+        root.add(shroud);
+
+        const pilot = new THREE.Mesh(
+          this.track(new THREE.ConeGeometry(0.016, 0.055, 8)),
           accentMat
         );
-        spin.add(core);
-        root.add(spin);
-        spinGroup = spin;
+        pilot.position.set(0, -0.02, -0.49);
+        root.add(pilot);
 
-        muzzleAnchor.position.set(0, 0.005, -0.44);
+        muzzleAnchor.position.set(0, 0.015, -0.51);
+        break;
+      }
+
+      case 'sticky-c4': {
+        const brick = new THREE.Mesh(
+          this.track(createBeveledBoxGeo(0.15, 0.072, 0.11, 0.008)),
+          this.matObsidian
+        );
+        brick.position.set(0, 0.01, -0.22);
+        brick.rotation.x = 0.22;
+        root.add(brick);
+
+        const strapGeo = this.track(createBeveledBoxGeo(0.022, 0.078, 0.116, 0.003));
+        for (const side of [-0.045, 0.045]) {
+          const strap = new THREE.Mesh(strapGeo, this.matTitanium);
+          strap.position.set(side, 0.01, -0.22);
+          strap.rotation.x = 0.22;
+          root.add(strap);
+        }
+
+        const led = new THREE.Mesh(
+          this.track(new THREE.SphereGeometry(0.018, 10, 8)),
+          accentMat
+        );
+        led.position.set(0, 0.052, -0.21);
+        root.add(led);
+
+        const antenna = new THREE.Mesh(
+          this.track(new THREE.CylinderGeometry(0.004, 0.005, 0.11, 6)),
+          this.matBrass
+        );
+        antenna.position.set(0.052, 0.088, -0.24);
+        root.add(antenna);
+
+        muzzleAnchor.position.set(0, 0.02, -0.3);
         break;
       }
 
@@ -1048,49 +1079,6 @@ export class FirstPersonWeaponViewmodel {
         break;
       }
 
-      case 'meteor-strike': {
-        // Orbital strike laser designator with rangefinder lens & target dish
-        const body = new THREE.Mesh(
-          this.track(createBeveledBoxGeo(0.096, 0.082, 0.24, 0.008)),
-          this.matDarkAlloy
-        );
-        body.position.set(0, 0.006, -0.06);
-        root.add(body);
-
-        const lens = new THREE.Mesh(
-          this.track(createTurnedNozzleGeo(0.026, 0.024, 0.028, 0.09)),
-          this.matTitanium
-        );
-        lens.position.set(-0.02, 0.016, -0.2);
-        root.add(lens);
-
-        const optic = new THREE.Mesh(
-          this.track(new THREE.SphereGeometry(0.018, 10, 10)),
-          accentMat
-        );
-        optic.position.set(-0.02, 0.016, -0.245);
-        root.add(optic);
-
-        const dish = new THREE.Mesh(
-          this.track(new THREE.ConeGeometry(0.044, 0.03, 14, 1, true)),
-          this.matBrass
-        );
-        dish.rotation.x = -Math.PI / 2;
-        dish.position.set(0.038, 0.056, -0.14);
-        root.add(dish);
-
-        const screen = new THREE.Mesh(
-          this.track(createBeveledBoxGeo(0.064, 0.036, 0.008, 0.002)),
-          accentMat
-        );
-        screen.position.set(0, 0.022, 0.062);
-        root.add(screen);
-
-        muzzleAnchor.position.set(-0.02, 0.016, -0.28);
-        break;
-      }
-
-      // ======================== ORBITAL WEAPONS (8) ========================
       case 'solar-lance': {
         // Long gold-trimmed solar focus beam cannon with 3 crystal lenses
         const body = new THREE.Mesh(
@@ -1124,7 +1112,7 @@ export class FirstPersonWeaponViewmodel {
         break;
       }
 
-      case 'plasma-gatling': {
+      case 'invasion-fleet': {
         // Heavy 6-barrel rotary sci-fi minigun with fast-spinning barrel cluster!
         const receiver = new THREE.Mesh(
           this.track(createBeveledBoxGeo(0.11, 0.11, 0.28, 0.01)),
@@ -1235,7 +1223,7 @@ export class FirstPersonWeaponViewmodel {
         break;
       }
 
-      case 'homing-swarm': {
+      case 'mirv-nukes': {
         // Quad-tube 2x2 micro-missile pod with emerald nose cones & radar fin
         const pod = new THREE.Mesh(
           this.track(createBeveledBoxGeo(0.125, 0.125, 0.34, 0.011)),
@@ -1373,6 +1361,191 @@ export class FirstPersonWeaponViewmodel {
         spinGroup = spin;
 
         muzzleAnchor.position.set(0, 0.01, -0.45);
+        break;
+      }
+
+      case 'bounce-cannon': {
+        const frame = new THREE.Mesh(
+          this.track(createBeveledBoxGeo(0.145, 0.058, 0.36, 0.008)),
+          this.matDarkAlloy
+        );
+        frame.position.set(0, 0.006, -0.14);
+        root.add(frame);
+
+        const railGeo = this.track(createBeveledBoxGeo(0.022, 0.022, 0.34, 0.004));
+        for (const side of [-0.068, 0.068]) {
+          const rail = new THREE.Mesh(railGeo, this.matTitanium);
+          rail.position.set(side, 0.012, -0.26);
+          root.add(rail);
+        }
+
+        const spin = new THREE.Group();
+        spin.position.set(0, 0.014, -0.34);
+        const disc = new THREE.Mesh(
+          this.track(new THREE.CylinderGeometry(0.052, 0.052, 0.012, 16)),
+          accentMat
+        );
+        const rim = new THREE.Mesh(
+          this.track(new THREE.TorusGeometry(0.058, 0.007, 8, 22)),
+          this.matBrass
+        );
+        rim.rotation.x = Math.PI * 0.5;
+        spin.add(disc, rim);
+        root.add(spin);
+        spinGroup = spin;
+
+        muzzleAnchor.position.set(0, 0.014, -0.44);
+        break;
+      }
+
+      case 'grapple-hook': {
+        const chassis = new THREE.Mesh(
+          this.track(createBeveledBoxGeo(0.095, 0.088, 0.32, 0.009)),
+          this.matDarkAlloy
+        );
+        chassis.position.set(0, 0, -0.1);
+        root.add(chassis);
+
+        const spin = new THREE.Group();
+        spin.position.set(0, 0.028, -0.16);
+        const drum = new THREE.Mesh(
+          this.track(new THREE.CylinderGeometry(0.044, 0.044, 0.072, 14)),
+          this.matBrass
+        );
+        drum.rotation.z = Math.PI * 0.5;
+        const coil = new THREE.Mesh(
+          this.track(new THREE.TorusGeometry(0.046, 0.008, 8, 18)),
+          accentMat
+        );
+        coil.rotation.y = Math.PI * 0.5;
+        spin.add(drum, coil);
+        root.add(spin);
+        spinGroup = spin;
+
+        const prongGeo = this.track(createBeveledBoxGeo(0.018, 0.02, 0.24, 0.004));
+        for (const side of [-0.042, 0.042]) {
+          const prong = new THREE.Mesh(prongGeo, this.matTitanium);
+          prong.position.set(side, 0.012, -0.34);
+          prong.rotation.y = side > 0 ? 0.14 : -0.14;
+          root.add(prong);
+        }
+        const tip = new THREE.Mesh(
+          this.track(new THREE.ConeGeometry(0.022, 0.08, 6)),
+          accentMat
+        );
+        tip.rotation.x = -Math.PI * 0.5;
+        tip.position.set(0, 0.012, -0.43);
+        root.add(tip);
+
+        muzzleAnchor.position.set(0, 0.012, -0.48);
+        break;
+      }
+
+      case 'arc-taser': {
+        const body = new THREE.Mesh(
+          this.track(createBeveledBoxGeo(0.105, 0.084, 0.3, 0.009)),
+          this.matObsidian
+        );
+        body.position.set(0, 0, -0.09);
+        root.add(body);
+
+        const rodGeo = this.track(new THREE.CylinderGeometry(0.012, 0.016, 0.3, 10));
+        rodGeo.rotateX(-Math.PI * 0.5);
+        const coilGeo = this.track(new THREE.TorusGeometry(0.024, 0.005, 7, 16));
+        const orbGeo = this.track(new THREE.SphereGeometry(0.022, 12, 10));
+
+        for (const side of [-0.044, 0.044]) {
+          const rod = new THREE.Mesh(rodGeo, this.matBrass);
+          rod.position.set(side, 0.018, -0.29);
+          root.add(rod);
+          for (let r = 0; r < 3; r++) {
+            const c = new THREE.Mesh(coilGeo, this.matBrass);
+            c.position.set(side, 0.018, -0.21 - r * 0.068);
+            root.add(c);
+          }
+          const orb = new THREE.Mesh(orbGeo, accentMat);
+          orb.position.set(side, 0.018, -0.45);
+          root.add(orb);
+        }
+
+        const spin = new THREE.Group();
+        spin.position.set(0, 0.018, -0.44);
+        const arcRing = new THREE.Mesh(
+          this.track(new THREE.TorusGeometry(0.036, 0.005, 6, 16)),
+          accentMat
+        );
+        spin.add(arcRing);
+        root.add(spin);
+        spinGroup = spin;
+
+        muzzleAnchor.position.set(0, 0.018, -0.47);
+        break;
+      }
+
+      case 'mini-nuke': {
+        const tube = new THREE.Mesh(
+          this.track(createBeveledBoxGeo(0.135, 0.11, 0.44, 0.012)),
+          this.matDarkAlloy
+        );
+        tube.position.set(0, 0.012, -0.16);
+        root.add(tube);
+
+        const guardGeo = this.track(createBeveledBoxGeo(0.022, 0.095, 0.24, 0.005));
+        for (const side of [-0.072, 0.072]) {
+          const guard = new THREE.Mesh(guardGeo, this.matTitanium);
+          guard.position.set(side, 0.02, -0.34);
+          root.add(guard);
+        }
+
+        const nukeBody = new THREE.Mesh(
+          this.track(new THREE.CylinderGeometry(0.042, 0.046, 0.16, 12)),
+          this.matObsidian
+        );
+        nukeBody.rotation.x = Math.PI * 0.5;
+        nukeBody.position.set(0, 0.022, -0.35);
+        root.add(nukeBody);
+
+        const collar = new THREE.Mesh(
+          this.track(new THREE.CylinderGeometry(0.048, 0.048, 0.032, 12)),
+          accentMat
+        );
+        collar.rotation.x = Math.PI * 0.5;
+        collar.position.set(0, 0.022, -0.41);
+        root.add(collar);
+
+        const nose = new THREE.Mesh(
+          this.track(new THREE.ConeGeometry(0.042, 0.095, 12)),
+          this.track(
+            new THREE.MeshStandardMaterial({
+              color: 0xe11d48,
+              emissive: 0xbe123c,
+              emissiveIntensity: 0.75,
+              roughness: 0.35,
+            })
+          )
+        );
+        nose.rotation.x = -Math.PI * 0.5;
+        nose.position.set(0, 0.022, -0.47);
+        root.add(nose);
+
+        muzzleAnchor.position.set(0, 0.022, -0.53);
+        break;
+      }
+
+      default: {
+        const hull = new THREE.Mesh(
+          this.track(createBeveledBoxGeo(0.1, 0.09, 0.32, 0.009)),
+          this.matDarkAlloy
+        );
+        hull.position.set(0, 0, -0.09);
+        root.add(hull);
+        const core = new THREE.Mesh(
+          this.track(new THREE.OctahedronGeometry(0.036, 1)),
+          accentMat
+        );
+        core.position.set(0, 0.01, -0.34);
+        root.add(core);
+        muzzleAnchor.position.set(0, 0.01, -0.44);
         break;
       }
     }

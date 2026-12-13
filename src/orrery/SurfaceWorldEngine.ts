@@ -9,6 +9,7 @@ import {
   type SurfaceCylinderCollider,
 } from './collisions';
 import { advanceFootstepCadence } from './audioTheory';
+import { getSharedNoiseLutTexture } from './noiseLut';
 import { playWeaponSfx } from './sfx';
 import {
   hashString,
@@ -22,7 +23,35 @@ import {
   beginRendererFrame,
   detachRenderer,
 } from './sharedRenderer';
+import {
+  createJetpackState,
+  recomputeTerrainPatchNormals,
+  stepJetpack,
+  type SurfaceArrivalState,
+} from './step4Mechanics';
+import { getOrBakeTerrainTextures } from './surfacePrewarm';
+import {
+  createColonistCombatState,
+  evaluateSurfaceHit,
+  stepColonistAlertAndStatus,
+  triggerColonyPanic,
+  type ColonistCombatState,
+} from './surfaceCombat';
+import {
+  applyStructureBlastDamage,
+  applySurfaceTerrainCrater,
+  createSurfaceTerrainGrid,
+  resetSurfaceTerrainGrid,
+  sampleTerrainOffset,
+  type DestructibleStructure,
+  type SurfaceTerrainGrid,
+} from './surfaceDestruction';
 import { SurfaceWeaponFx } from './surfaceWeaponsFx';
+import {
+  computeChainLightningTargets,
+  computeGrapplePull,
+  type ChainTargetCandidate,
+} from './surfaceWeaponMechanics';
 import { FirstPersonWeaponViewmodel } from './weaponViewmodel';
 import {
   applyAntiGravToNpc,
@@ -33,10 +62,12 @@ import {
   computeNpcBumpImpulse,
   createNpcPhysicsState,
   getSurfaceWeapon,
+  getSurfaceWeaponsByCategory,
   stepNpcPhysics,
-  SURFACE_WEAPONS,
+  SURFACE_WEAPON_CATEGORIES,
   triggerNpcRagdoll,
   type NpcPhysicsState,
+  type SurfaceWeaponCategoryId,
   type SurfaceWeaponId,
 } from './weaponsAndRagdoll';
 
@@ -47,11 +78,25 @@ export interface SurfacePersonInfo {
   quote: string;
 }
 
+export interface SurfaceColonyStats {
+  alive: number;
+  total: number;
+  intactStructures: number;
+  totalStructures: number;
+  plantedC4: number;
+}
+
 export interface SurfaceWorldCallbacks {
   onSelectPerson: (person: SurfacePersonInfo | null) => void;
   onWebGLStatusChange?: (status: 'ready' | 'lost' | 'unsupported') => void;
   onPointerLockChange?: (locked: boolean) => void;
   onWeaponSelect?: (weaponId: SurfaceWeaponId) => void;
+  onCategorySelect?: (categoryId: SurfaceWeaponCategoryId) => void;
+  onHitFeedback?: (kind: 'body' | 'headshot' | 'kill') => void;
+  onColonyStatsChange?: (stats: SurfaceColonyStats) => void;
+  onRepulsorChargeChange?: (charge: number) => void;
+  onSurfaceReady?: () => void;
+  onJetpackFuelChange?: (fuel: number, active: boolean) => void;
 }
 
 interface AnimatedPerson {
@@ -60,6 +105,7 @@ interface AnimatedPerson {
   bodyPivot: THREE.Group;
   shadow: THREE.Mesh;
   iceBlock: THREE.Mesh;
+  torsoMat: THREE.MeshStandardMaterial;
   leftLegPivot: THREE.Group;
   rightLegPivot: THREE.Group;
   leftArmPivot: THREE.Group;
@@ -73,10 +119,11 @@ interface AnimatedPerson {
   waveTimer: number;
   facingYaw: number;
   bumpCooldown: number;
+  burnPuffAccum: number;
   physics: NpcPhysicsState;
+  combat: ColonistCombatState;
 }
 
-// Module-level scratch objects (zero GC in render loop)
 const _camForward = new THREE.Vector3();
 const _camRight = new THREE.Vector3();
 const _worldUp = new THREE.Vector3(0, 1, 0);
@@ -85,6 +132,14 @@ const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
 const _pointerNdc = new THREE.Vector2();
 const _boltOrigin = new THREE.Vector3();
 const _boltDir = new THREE.Vector3();
+const _orthoUp = new THREE.Vector3();
+const _pelletDir = new THREE.Vector3();
+const _hitPos = new THREE.Vector3();
+const _hitDir = new THREE.Vector3();
+const _rayEnd = new THREE.Vector3();
+const _jetExhaustOrigin = new THREE.Vector3();
+const _jetExhaustDir = new THREE.Vector3(0, -1, 0);
+const _zeroScaleMat = new THREE.Matrix4().makeScale(0, 0, 0);
 
 const MAX_PITCH = THREE.MathUtils.degToRad(78);
 const EYE_HEIGHT = 1.72;
@@ -110,50 +165,6 @@ function createContactShadowTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-function createTileableNoise(seed: number, gridSize = 48) {
-  const rand = mulberry32(seed);
-  const grid = new Float32Array(gridSize * gridSize);
-  for (let i = 0; i < grid.length; i++) grid[i] = rand();
-
-  const sample = (u: number, v: number, freq: number): number => {
-    const x = (((u * freq) % freq) + freq) % freq;
-    const y = (((v * freq) % freq) + freq) % freq;
-    const ix0 = Math.floor(x) % gridSize;
-    const iy0 = Math.floor(y) % gridSize;
-    const ix1 = (ix0 + 1) % Math.min(freq, gridSize);
-    const iy1 = (iy0 + 1) % Math.min(freq, gridSize);
-    const fx = x - Math.floor(x);
-    const fy = y - Math.floor(y);
-    const sx = fx * fx * (3 - 2 * fx);
-    const sy = fy * fy * (3 - 2 * fy);
-    const n00 = grid[iy0 * gridSize + ix0];
-    const n10 = grid[iy0 * gridSize + ix1];
-    const n01 = grid[iy1 * gridSize + ix0];
-    const n11 = grid[iy1 * gridSize + ix1];
-    return (n00 + (n10 - n00) * sx) * (1 - sy) + (n01 + (n11 - n01) * sx) * sy;
-  };
-
-  const fbm = (u: number, v: number, octaves = 5, baseFreq = 4): number => {
-    let sum = 0;
-    let amp = 0.5;
-    let norm = 0;
-    let f = baseFreq;
-    for (let o = 0; o < octaves; o++) {
-      sum += sample(u, v, f) * amp;
-      norm += amp;
-      amp *= 0.5;
-      f = Math.min(gridSize, f * 2);
-    }
-    return sum / norm;
-  };
-
-  return { fbm, sample, rand };
-}
-
-const terrainTextureCache = new Map<
-  string,
-  { map: THREE.CanvasTexture; normalMap: THREE.CanvasTexture; roughnessMap: THREE.CanvasTexture }
->();
 const plazaTextureCache = new Map<
   string,
   { map: THREE.CanvasTexture; bumpMap: THREE.CanvasTexture }
@@ -166,203 +177,6 @@ const pantsTextureCache = new Map<string, THREE.CanvasTexture>();
 const faceTextureCache = new Map<string, THREE.CanvasTexture>();
 const visorTextureCache = new Map<number, THREE.CanvasTexture>();
 const packTextureCache = new Map<number, THREE.CanvasTexture>();
-
-function createTerrainTextures(
-  planet: PlanetData,
-  maxAnisotropy: number
-): {
-  map: THREE.CanvasTexture;
-  normalMap: THREE.CanvasTexture;
-  roughnessMap: THREE.CanvasTexture;
-} {
-  const cacheKey = `${planet.id}:${maxAnisotropy}`;
-  const cached = terrainTextureCache.get(cacheKey);
-  if (cached) return cached;
-  const size = 256;
-  const seed = hashString(planet.id + ':ground-v2');
-  const { fbm, sample, rand } = createTileableNoise(seed, 48);
-
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-  const img = ctx.createImageData(size, size);
-
-  const normalCanvas = document.createElement('canvas');
-  normalCanvas.width = size;
-  normalCanvas.height = size;
-  const nCtx = normalCanvas.getContext('2d')!;
-  const nImg = nCtx.createImageData(size, size);
-
-  const roughCanvas = document.createElement('canvas');
-  roughCanvas.width = size;
-  roughCanvas.height = size;
-  const rCtx = roughCanvas.getContext('2d')!;
-  const rImg = rCtx.createImageData(size, size);
-
-  const heightField = new Float32Array(size * size);
-
-  const isLush = planet.surfaceStyle === 'earth' || planet.surfaceStyle === 'temperate';
-  const isIce = planet.surfaceStyle === 'ice';
-  const isLava = planet.surfaceStyle === 'lava';
-
-  const cBase = hexToRgb(isLush ? '#3c673f' : planet.palette[0]);
-  const cShadow = hexToRgb(isLush ? '#24452b' : planet.palette[1]);
-  const cHigh = hexToRgb(isLush ? '#8f8c67' : planet.palette[2]);
-
-  for (let py = 0; py < size; py++) {
-    const v = py / size;
-    for (let px = 0; px < size; px++) {
-      const u = px / size;
-      const pIdx = py * size + px;
-      const idx = pIdx * 4;
-
-      // Domain-warped tileable FBM + ridged rock strata + high-freq mineral grain
-      const wx = fbm(u + 0.13, v + 0.29, 3, 4) * 0.14;
-      const wy = fbm(u + 0.61, v + 0.07, 3, 4) * 0.14;
-      const macro = fbm(u + wx, v + wy, 5, 4);
-      const ridgeRaw = fbm(u * 2 + wy * 0.6, v * 2 - wx * 0.6, 4, 8);
-      const ridged = Math.pow(1.0 - Math.abs(ridgeRaw * 2.0 - 1.0), 1.8);
-      const crack = Math.abs(fbm(u + 0.37, v + 0.81, 3, 12) - 0.5) * 2.0;
-      const pebble = sample(u, v, 48);
-
-      let height = macro * 0.55 + ridged * 0.32 + pebble * 0.13;
-      if (crack < 0.09) {
-        height -= (0.09 - crack) * 2.2;
-      }
-      heightField[pIdx] = height;
-
-      let r: number;
-      let g: number;
-      let b: number;
-      let rough = 225;
-
-      if (isLush) {
-        const mossT = THREE.MathUtils.clamp((macro - 0.32) * 1.9, 0, 1);
-        const pathT = THREE.MathUtils.clamp((ridged - 0.52) * 2.1, 0, 1);
-        r = cShadow[0] + (cBase[0] - cShadow[0]) * mossT;
-        g = cShadow[1] + (cBase[1] - cShadow[1]) * mossT;
-        b = cShadow[2] + (cBase[2] - cShadow[2]) * mossT;
-        r += (cHigh[0] - r) * pathT * 0.62;
-        g += (cHigh[1] - g) * pathT * 0.62;
-        b += (cHigh[2] - b) * pathT * 0.62;
-        rough = 212 - pathT * 24 + (pebble - 0.5) * 26;
-      } else if (isIce) {
-        const frostT = THREE.MathUtils.clamp(macro * 0.65 + ridged * 0.45, 0, 1);
-        r = cShadow[0] + (cHigh[0] - cShadow[0]) * frostT;
-        g = cShadow[1] + (cHigh[1] - cShadow[1]) * frostT;
-        b = cShadow[2] + (cHigh[2] - cShadow[2]) * frostT;
-        if (crack < 0.08) {
-          r *= 0.72;
-          g *= 0.84;
-          b = Math.min(255, b * 1.06);
-        }
-        rough = 70 + (1 - ridged) * 95;
-      } else if (isLava) {
-        const basaltT = THREE.MathUtils.clamp(macro * 0.75 + ridged * 0.35, 0, 1);
-        r = cShadow[0] + (cBase[0] - cShadow[0]) * basaltT;
-        g = cShadow[1] + (cBase[1] - cShadow[1]) * basaltT;
-        b = cShadow[2] + (cBase[2] - cShadow[2]) * basaltT;
-        if (crack < 0.075) {
-          const ember = (0.075 - crack) / 0.075;
-          r = Math.min(255, r + ember * 200);
-          g = Math.min(255, g + ember * 75);
-          b = Math.max(0, b - ember * 10);
-        }
-        rough = 225 - ridged * 35;
-      } else {
-        const t = THREE.MathUtils.clamp(macro * 0.72 + ridged * 0.35, 0, 1);
-        r = cShadow[0] + (cBase[0] - cShadow[0]) * t;
-        g = cShadow[1] + (cBase[1] - cShadow[1]) * t;
-        b = cShadow[2] + (cBase[2] - cShadow[2]) * t;
-        const hi = Math.max(0, ridged - 0.58) * 1.85;
-        r += (cHigh[0] - r) * hi;
-        g += (cHigh[1] - g) * hi;
-        b += (cHigh[2] - b) * hi;
-        if (crack < 0.08) {
-          const shade = 0.72 + (crack / 0.08) * 0.28;
-          r *= shade;
-          g *= shade;
-          b *= shade;
-        }
-        rough = 226 - ridged * 28 + (pebble - 0.5) * 24;
-      }
-
-      const grain = (rand() - 0.5) * 12 + (pebble - 0.5) * 16;
-      img.data[idx] = THREE.MathUtils.clamp(r + grain, 0, 255);
-      img.data[idx + 1] = THREE.MathUtils.clamp(g + grain, 0, 255);
-      img.data[idx + 2] = THREE.MathUtils.clamp(b + grain, 0, 255);
-      img.data[idx + 3] = 255;
-
-      const rVal = THREE.MathUtils.clamp(rough, 40, 252);
-      rImg.data[idx] = rVal;
-      rImg.data[idx + 1] = rVal;
-      rImg.data[idx + 2] = rVal;
-      rImg.data[idx + 3] = 255;
-    }
-  }
-
-  // Sobel tangent-space normal map from tileable heightfield
-  const strength = 3.6;
-  const hAt = (x: number, y: number) =>
-    heightField[((y + size) % size) * size + ((x + size) % size)];
-  for (let py = 0; py < size; py++) {
-    for (let px = 0; px < size; px++) {
-      const tl = hAt(px - 1, py - 1);
-      const t = hAt(px, py - 1);
-      const tr = hAt(px + 1, py - 1);
-      const l = hAt(px - 1, py);
-      const r = hAt(px + 1, py);
-      const bl = hAt(px - 1, py + 1);
-      const b = hAt(px, py + 1);
-      const br = hAt(px + 1, py + 1);
-
-      const dX = tr + 2 * r + br - (tl + 2 * l + bl);
-      const dY = bl + 2 * b + br - (tl + 2 * t + tr);
-      let nx = -dX * strength;
-      let ny = -dY * strength;
-      let nz = 1.0;
-      const len = Math.hypot(nx, ny, nz);
-      nx /= len;
-      ny /= len;
-      nz /= len;
-
-      const idx = (py * size + px) * 4;
-      nImg.data[idx] = Math.round((nx * 0.5 + 0.5) * 255);
-      nImg.data[idx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
-      nImg.data[idx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
-      nImg.data[idx + 3] = 255;
-    }
-  }
-
-  ctx.putImageData(img, 0, 0);
-  nCtx.putImageData(nImg, 0, 0);
-  rCtx.putImageData(rImg, 0, 0);
-
-  const map = new THREE.CanvasTexture(canvas);
-  map.colorSpace = THREE.SRGBColorSpace;
-  map.wrapS = THREE.RepeatWrapping;
-  map.wrapT = THREE.RepeatWrapping;
-  map.repeat.set(14, 14);
-  map.anisotropy = maxAnisotropy;
-
-  const normalMap = new THREE.CanvasTexture(normalCanvas);
-  normalMap.colorSpace = THREE.NoColorSpace;
-  normalMap.wrapS = THREE.RepeatWrapping;
-  normalMap.wrapT = THREE.RepeatWrapping;
-  normalMap.repeat.set(14, 14);
-  normalMap.anisotropy = maxAnisotropy;
-
-  const roughnessMap = new THREE.CanvasTexture(roughCanvas);
-  roughnessMap.wrapS = THREE.RepeatWrapping;
-  roughnessMap.wrapT = THREE.RepeatWrapping;
-  roughnessMap.repeat.set(14, 14);
-  roughnessMap.anisotropy = maxAnisotropy;
-
-  const result = { map, normalMap, roughnessMap };
-  terrainTextureCache.set(cacheKey, result);
-  return result;
-}
 
 function createPlazaTextures(maxAnisotropy: number): {
   map: THREE.CanvasTexture;
@@ -955,12 +769,47 @@ export class SurfaceWorldEngine {
   private seedOffset = 0;
   private isGasGiant = false;
 
-  // Surface weapons, first-person 3D weapon viewmodel, continuous hold-to-fire & camera trauma
   private weaponFx!: SurfaceWeaponFx;
   private weaponViewmodel!: FirstPersonWeaponViewmodel;
   private prevVmYaw = 0;
   private prevVmPitch = -0.04;
+  private activeCategory: SurfaceWeaponCategoryId = 'guns';
   private activeWeapon: SurfaceWeaponId = 'none';
+  private terrainGeo: THREE.BufferGeometry | null = null;
+  private terrainGrid: SurfaceTerrainGrid | null = null;
+  private plazaRingMesh: THREE.Mesh | null = null;
+  private lastTerrainNormalMs = 0;
+  private terrainNormalsPending = false;
+  private destructibles: DestructibleStructure[] = [];
+  private initialColliderSnapshots: { radius: number; topY: number }[] = [];
+  private domeInstMeshes: {
+    shadows: THREE.InstancedMesh;
+    plinths: THREE.InstancedMesh;
+    cores: THREE.InstancedMesh;
+    domes: THREE.InstancedMesh;
+    ribs: THREE.InstancedMesh;
+    airlocks: THREE.InstancedMesh;
+    doors: THREE.InstancedMesh;
+    masts: THREE.InstancedMesh;
+  } | null = null;
+  private domeInitMatrices = new Map<THREE.InstancedMesh, THREE.Matrix4[]>();
+  private domeDishMounts: THREE.Group[] = [];
+  private beaconGroup: THREE.Group | null = null;
+  private propInstMeshes: THREE.InstancedMesh[] = [];
+  private propInitMatrices: THREE.Matrix4[][] = [];
+  private repulsorCharging = false;
+  private repulsorChargeSec = 0;
+  private repulsorChargeUseCursor = false;
+  private lastReportedRepulsorCharge = 0;
+  private lastFlameSfxMs = 0;
+  private panicStatesScratch: ColonistCombatState[] = [];
+  private panicPosScratch: { x: number; z: number }[] = [];
+  private grappleAnchor = new THREE.Vector3();
+  private grappleRemainingSec = 0;
+  private grappleVisualTimer = 0;
+  private grappleTargetNpcIdx = -1;
+  private arcStartScratch = new THREE.Vector3();
+  private arcEndScratch = new THREE.Vector3();
   private isMouseFiring = false;
   private isButtonFiring = false;
   private isKeyFiring = false;
@@ -1002,14 +851,24 @@ export class SurfaceWorldEngine {
     dummy: THREE.Object3D;
   } | null = null;
 
-  // Physically based sky dome shader uniforms & drifting biome atmosphere particles
   private skyUniforms: { uTime: { value: number } } | null = null;
+  private fluidUniforms: { uTime: { value: number } } | null = null;
+  private skyPulsarGroup: THREE.Group | null = null;
+  private arrival: SurfaceArrivalState | null = null;
+  private frozenOceanLevel = -Infinity;
+  private landingDropSec = 0.65;
+  private jetpackState = createJetpackState();
+  private jetpackBtnHeld = false;
+  private jetpackFlameAccum = 0;
+  private jetpackSfxMs = 0;
+  private lastReportedJetpackFuel = 1;
+  private lastReportedJetpackActive = false;
+  private airborneSec = 0;
   private atmoParticles: THREE.Points | null = null;
   private atmoPositions: Float32Array | null = null;
   private atmoVelocities: Float32Array | null = null;
   private atmoCount = 0;
 
-  // Input state
   private pressedKeys = new Set<string>();
   private activePointers = new Map<number, { x: number; y: number }>();
   private dragMode: 'none' | 'look' | 'move' = 'none';
@@ -1030,12 +889,14 @@ export class SurfaceWorldEngine {
     container: HTMLElement,
     planet: PlanetData,
     star: StarData,
-    callbacks: SurfaceWorldCallbacks
+    callbacks: SurfaceWorldCallbacks,
+    arrival?: SurfaceArrivalState | null
   ) {
     this.container = container;
     this.planet = planet;
     this.star = star;
     this.callbacks = callbacks;
+    this.arrival = arrival ?? null;
     this.isSoftwareGl = false;
     this.seedOffset = (hashString(planet.id) % 1000) * 0.13;
     this.isGasGiant =
@@ -1045,24 +906,52 @@ export class SurfaceWorldEngine {
       planet.surfaceStyle === 'neptune' ||
       planet.surfaceStyle === 'subneptune';
 
+    if (
+      this.arrival?.frozenOcean &&
+      (planet.surfaceStyle === 'earth' || planet.surfaceStyle === 'ocean')
+    ) {
+      this.frozenOceanLevel = -1.65;
+    }
+
     this.initScene();
     this.buildWorld();
     this.bindEvents();
 
+    void this.warmAndStart();
+  }
+
+  private async warmAndStart(): Promise<void> {
+    if (this.disposed || !this.renderer) return;
+    if (!this.isSoftwareGl && typeof this.renderer.compileAsync === 'function') {
+      try {
+        await this.renderer.compileAsync(this.scene, this.camera);
+      } catch {
+        if (this.disposed) return;
+        this.renderer.compile(this.scene, this.camera);
+      }
+    }
+    if (this.disposed || !this.renderer) return;
+
+    const startGround = this.groundHeightAt(0, 18);
+    this.playerPos.set(0, startGround + EYE_HEIGHT + 7.2, 18);
+    this.camera.position.copy(this.playerPos);
+    this.landingDropSec = 0.65;
+
+    beginRendererFrame();
+    this.renderer.render(this.scene, this.camera);
+    this.weaponViewmodel.render(this.renderer);
+
+    this.callbacks.onSurfaceReady?.();
+    this.callbacks.onJetpackFuelChange?.(this.jetpackState.fuel, false);
     this.lastFrameMs = performance.now();
     this.tick();
   }
 
-  /**
-   * Deterministic ground height function ensuring every structure and person sits flush on the ground.
-   */
-  private groundHeightAt(x: number, z: number): number {
+  private baseGroundHeightAt(x: number, z: number): number {
     if (this.isGasGiant) {
-      // Floating aerostat deck is flat within radius 32, gently undulating cloud deck outside
       return 0;
     }
     const r = Math.hypot(x, z);
-    // Keep central settlement plaza gently level (radius < 15)
     const plazaBlend = THREE.MathUtils.smoothstep(r, 11, 28);
     const s = this.seedOffset;
 
@@ -1071,9 +960,17 @@ export class SurfaceWorldEngine {
       Math.sin(x * 0.12 - z * 0.09 + s * 1.7) * 1.65 +
       Math.cos(x * 0.24 + z * 0.21) * 0.45;
 
-    // Distant perimeter ridge ring so terrain has natural mountain horizon
     const rimRise = Math.max(0, (r - 52) * 0.28);
     return (rolling + rimRise) * plazaBlend;
+  }
+
+  private groundHeightAt(x: number, z: number): number {
+    if (this.isGasGiant) {
+      return 0;
+    }
+    const base = this.baseGroundHeightAt(x, z);
+    const h = this.terrainGrid ? base + sampleTerrainOffset(this.terrainGrid, x, z) : base;
+    return h < this.frozenOceanLevel ? this.frozenOceanLevel : h;
   }
 
   private initScene(): void {
@@ -1097,13 +994,29 @@ export class SurfaceWorldEngine {
     this.renderer.domElement.style.cursor = 'grab';
 
     const sky = createSkyPalette(this.planet, this.star);
+    const isRemnant = Boolean(this.arrival?.starIsRemnant);
+    const ashHaze = this.arrival?.ashHaze ?? 0;
+    const eclipseDim = 1 - (this.arrival?.eclipseFactor ?? 0) * 0.65;
+
+    if (isRemnant) {
+      sky.zenith.set('#030816');
+      sky.horizon.set('#143456');
+      sky.fog.set('#0e253f');
+      sky.scatterTint.set('#60a5fa');
+      sky.sunIntensity = Math.max(0.85, sky.sunIntensity * 0.62);
+    } else if (ashHaze > 0.08) {
+      const ashCol = new THREE.Color('#3b231a');
+      sky.horizon.lerp(ashCol, ashHaze * 0.55);
+      sky.fog.lerp(ashCol, ashHaze * 0.62);
+      sky.scatterTint.lerp(new THREE.Color('#f97316'), ashHaze * 0.45);
+    }
 
     this.scene = new THREE.Scene();
     this.scene.background = sky.fog.clone();
-    this.scene.fog = new THREE.FogExp2(sky.fog.getHex(), 0.0115);
+    this.scene.fog = new THREE.FogExp2(sky.fog.getHex(), 0.0115 + ashHaze * 0.006);
 
     this.scene.environment = this.envTexture;
-    this.scene.environmentIntensity = 0.52;
+    this.scene.environmentIntensity = isRemnant ? 0.34 : 0.52 * eclipseDim;
 
     this.camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 450);
     const startY = this.groundHeightAt(0, 18) + EYE_HEIGHT;
@@ -1114,10 +1027,9 @@ export class SurfaceWorldEngine {
     this.pitch = -0.04;
     this.targetPitch = -0.04;
 
-    // Warm stellar directional key light aligned with sky Sun azimuth + tight shadow frustum
     const keyLight = new THREE.DirectionalLight(
-      new THREE.Color(this.star.lightColor),
-      sky.sunIntensity
+      new THREE.Color(isRemnant ? '#7dd3fc' : this.star.lightColor),
+      sky.sunIntensity * eclipseDim
     );
     keyLight.position.set(110, 96, -125).normalize().multiplyScalar(68);
     keyLight.castShadow = !this.isSoftwareGl;
@@ -1153,30 +1065,140 @@ export class SurfaceWorldEngine {
   private buildWorld(): void {
     const rand = mulberry32(hashString(this.planet.id + ':world'));
     const sky = createSkyPalette(this.planet, this.star);
+    const isRemnant = Boolean(this.arrival?.starIsRemnant);
+    const ashHaze = this.arrival?.ashHaze ?? 0;
+    if (isRemnant) {
+      sky.zenith.set('#030816');
+      sky.horizon.set('#143456');
+      sky.fog.set('#0e253f');
+      sky.scatterTint.set('#60a5fa');
+    } else if (ashHaze > 0.08) {
+      const ashCol = new THREE.Color('#3b231a');
+      sky.horizon.lerp(ashCol, ashHaze * 0.55);
+      sky.fog.lerp(ashCol, ashHaze * 0.62);
+      sky.scatterTint.lerp(new THREE.Color('#f97316'), ashHaze * 0.45);
+    }
     const maxAnisotropy = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
     const shadowTex = createContactShadowTexture();
     this.disposables.push(shadowTex);
 
-    // 1. Sky Dome + Host Star + Optional Rings & Moons in the sky
     this.buildSkyAndCelestials(sky);
-
-    // 2. Planetary Terrain or Floating Aerostat Colony Platform (for Gas Giants)
     this.buildTerrainAndPlaza(maxAnisotropy);
-
-    // 3. Composite 3-12 Part Habitat Biodomes, Landing Beacon & Outpost Structures
     this.buildSettlementStructures(shadowTex);
-
-    // 4. Instanced Planetary Flora / Geological Monoliths / Crystalline Spires
     this.buildEnvironmentProps(rand);
 
-    // 5. Composite 3-12 Part Animated People strolling around the settlement!
-    this.buildPeople(rand, sky.needsEvaSuit, shadowTex, maxAnisotropy);
+    this.initialColliderSnapshots = this.staticColliders.map((c) => ({
+      radius: c.radius,
+      topY: c.topY,
+    }));
 
-    // 6. Drifting Biome Atmosphere Particles (dust motes, pollen, snow, or volcanic embers)
+    this.applyArrivalPersistence();
+
+    this.buildPeople(rand, sky.needsEvaSuit, shadowTex, maxAnisotropy);
     this.buildAtmosphereParticles(rand, sky);
 
-    if (!this.isSoftwareGl) {
-      this.renderer.compile(this.scene, this.camera);
+    this.panicStatesScratch = this.people.map((p) => p.combat);
+    this.panicPosScratch = this.people.map((p) => ({ x: p.pos.x, z: p.pos.y }));
+    this.emitColonyStats();
+  }
+
+  private applyArrivalPersistence(): void {
+    const arr = this.arrival;
+    if (!arr) return;
+
+    if (!this.isGasGiant && this.terrainGrid && this.terrainGeo && arr.craters.length > 0) {
+      const posAttr = this.terrainGeo.attributes.position as THREE.BufferAttribute;
+      const colAttr = this.terrainGeo.attributes.color as THREE.BufferAttribute;
+      const normAttr = this.terrainGeo.attributes.normal as THREE.BufferAttribute;
+      const half = this.terrainGrid.span * 0.5;
+      const cellSize = this.terrainGrid.span / this.terrainGrid.segments;
+      let anyCarved = false;
+
+      for (let i = 0; i < arr.craters.length; i++) {
+        const c = arr.craters[i];
+        const res = applySurfaceTerrainCrater(
+          this.terrainGrid,
+          c.x,
+          c.z,
+          c.radius,
+          c.depth,
+          c.scorch,
+          posAttr.array as Float32Array,
+          colAttr.array as Float32Array
+        );
+        if (res.affectedCount > 0) {
+          anyCarved = true;
+          const outerR = c.radius * 1.42;
+          const minCol = Math.max(0, Math.floor((c.x - outerR + half) / cellSize));
+          const maxCol = Math.min(this.terrainGrid.segments, Math.ceil((c.x + outerR + half) / cellSize));
+          const minRow = Math.max(0, Math.floor((c.z - outerR + half) / cellSize));
+          const maxRow = Math.min(this.terrainGrid.segments, Math.ceil((c.z + outerR + half) / cellSize));
+          recomputeTerrainPatchNormals(
+            posAttr.array as Float32Array,
+            normAttr.array as Float32Array,
+            this.terrainGrid.segments,
+            this.terrainGrid.span,
+            minCol,
+            maxCol,
+            minRow,
+            maxRow
+          );
+        }
+      }
+
+      if (anyCarved) {
+        posAttr.needsUpdate = true;
+        colAttr.needsUpdate = true;
+        normAttr.needsUpdate = true;
+      }
+    }
+
+    if (arr.biodomePreDamage > 0.2 && this.domeInstMeshes) {
+      const dm = this.domeInstMeshes;
+      let touched = false;
+      for (let i = 0; i < this.destructibles.length; i++) {
+        const s = this.destructibles[i];
+        if (s.kind !== 'biodome') continue;
+        const thresh = ((i * 0.37) % 1) * 0.85;
+        if (arr.biodomePreDamage < thresh + 0.15) continue;
+        touched = true;
+        if (arr.biodomePreDamage > thresh + 0.42) {
+          s.hp = 0;
+          s.glassBroken = true;
+          s.destroyed = true;
+          for (let k = 0; k < s.colliderIndices.length; k++) {
+            const col = this.staticColliders[s.colliderIndices[k]];
+            if (col) {
+              col.radius = 0;
+              col.topY = -999;
+            }
+          }
+          const idx = s.instanceIndex;
+          dm.shadows.setMatrixAt(idx, _zeroScaleMat);
+          dm.plinths.setMatrixAt(idx, _zeroScaleMat);
+          dm.cores.setMatrixAt(idx, _zeroScaleMat);
+          dm.domes.setMatrixAt(idx, _zeroScaleMat);
+          dm.airlocks.setMatrixAt(idx, _zeroScaleMat);
+          dm.doors.setMatrixAt(idx, _zeroScaleMat);
+          dm.masts.setMatrixAt(idx, _zeroScaleMat);
+          for (let r = 0; r < 3; r++) dm.ribs.setMatrixAt(idx * 3 + r, _zeroScaleMat);
+          if (this.domeDishMounts[idx]) this.domeDishMounts[idx].visible = false;
+        } else {
+          s.hp = s.maxHp * 0.4;
+          s.glassBroken = true;
+          dm.domes.setMatrixAt(s.instanceIndex, _zeroScaleMat);
+        }
+      }
+      if (touched) {
+        dm.shadows.instanceMatrix.needsUpdate = true;
+        dm.plinths.instanceMatrix.needsUpdate = true;
+        dm.cores.instanceMatrix.needsUpdate = true;
+        dm.domes.instanceMatrix.needsUpdate = true;
+        dm.airlocks.instanceMatrix.needsUpdate = true;
+        dm.doors.instanceMatrix.needsUpdate = true;
+        dm.masts.instanceMatrix.needsUpdate = true;
+        dm.ribs.instanceMatrix.needsUpdate = true;
+      }
     }
   }
 
@@ -1338,15 +1360,17 @@ export class SurfaceWorldEngine {
       this.disposables.push(sGeo, sMat);
     }
 
-    // Host Star shining in the planetary sky + radiant additive corona halo
-    const sunRadius = THREE.MathUtils.clamp(
-      (10.5 * this.star.radiusSolar) / Math.max(0.2, Math.sqrt(this.planet.semiMajorAxisAU)),
-      4.5,
-      24
-    );
+    const isRemnant = Boolean(this.arrival?.starIsRemnant);
+    const sunRadius = isRemnant
+      ? 4.2
+      : THREE.MathUtils.clamp(
+          (10.5 * this.star.radiusSolar) / Math.max(0.2, Math.sqrt(this.planet.semiMajorAxisAU)),
+          4.5,
+          24
+        );
     const sunGeo = new THREE.SphereGeometry(sunRadius, 24, 24);
     const sunMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(this.star.coreColor),
+      color: new THREE.Color(isRemnant ? '#e0f2fe' : this.star.coreColor),
       fog: false,
     });
     const sunMesh = new THREE.Mesh(sunGeo, sunMat);
@@ -1354,21 +1378,47 @@ export class SurfaceWorldEngine {
     this.scene.add(sunMesh);
     this.disposables.push(sunGeo, sunMat);
 
-    const coronaTex = this.createRadialGlowTexture(this.star.surfaceColor);
+    const coronaColor = isRemnant ? '#38bdf8' : this.star.surfaceColor;
+    const coronaTex = this.createRadialGlowTexture(coronaColor);
     const coronaMat = new THREE.SpriteMaterial({
       map: coronaTex,
-      color: new THREE.Color(this.star.surfaceColor),
+      color: new THREE.Color(coronaColor),
       transparent: true,
-      opacity: 0.72,
+      opacity: isRemnant ? 0.88 : 0.72,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       fog: false,
     });
     const coronaSprite = new THREE.Sprite(coronaMat);
     coronaSprite.position.copy(sunPos);
-    coronaSprite.scale.setScalar(sunRadius * 4.4);
+    coronaSprite.scale.setScalar(sunRadius * (isRemnant ? 6.2 : 4.4));
     this.scene.add(coronaSprite);
     this.disposables.push(coronaTex, coronaMat);
+
+    if (isRemnant) {
+      const pulsarGroup = new THREE.Group();
+      pulsarGroup.position.copy(sunPos);
+      const jetGeo = new THREE.ConeGeometry(4.2, 72, 16, 1, true);
+      const jetMat = new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.46,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        fog: false,
+      });
+      const jetNorth = new THREE.Mesh(jetGeo, jetMat);
+      jetNorth.position.y = 36;
+      jetNorth.rotation.x = Math.PI;
+      const jetSouth = new THREE.Mesh(jetGeo, jetMat);
+      jetSouth.position.y = -36;
+      pulsarGroup.add(jetNorth, jetSouth);
+      pulsarGroup.rotation.z = 0.48;
+      this.scene.add(pulsarGroup);
+      this.skyPulsarGroup = pulsarGroup;
+      this.disposables.push(jetGeo, jetMat);
+    }
 
     // Giant planetary ring arch across the sky if planet has rings!
     if (this.planet.rings) {
@@ -1468,12 +1518,15 @@ export class SurfaceWorldEngine {
       const cValley = new THREE.Color(this.planet.palette[1]);
       const cMid = new THREE.Color('#ffffff');
       const cRidge = new THREE.Color(this.planet.palette[2]).lerp(new THREE.Color('#ffffff'), 0.45);
+      const cPlazaStone = new THREE.Color('#95a3b8');
+      const cCryoFrost = new THREE.Color('#cfefff');
+      const frostBlend = this.arrival ? Math.min(0.75, this.arrival.frostLevel * 0.85) : 0;
       const tmpC = new THREE.Color();
 
       for (let i = 0; i < pos.count; i++) {
         const x = pos.getX(i);
         const z = pos.getZ(i);
-        const y = this.groundHeightAt(x, z);
+        const y = this.baseGroundHeightAt(x, z);
         pos.setY(i, y);
 
         if (y < 0) {
@@ -1483,14 +1536,37 @@ export class SurfaceWorldEngine {
           const t = THREE.MathUtils.clamp(y / 14.0, 0, 1);
           tmpC.copy(cMid).lerp(cRidge, t * 0.52);
         }
+        const distFromCenter = Math.hypot(x, z);
+        if (distFromCenter < 13.0) {
+          const plazaBlend = 1 - THREE.MathUtils.smoothstep(distFromCenter, 11.2, 12.9);
+          tmpC.lerp(cPlazaStone, plazaBlend * 0.68);
+        }
+        if (frostBlend > 0.02) {
+          tmpC.lerp(cCryoFrost, frostBlend);
+        }
         colors[i * 3] = tmpC.r;
         colors[i * 3 + 1] = tmpC.g;
         colors[i * 3 + 2] = tmpC.b;
       }
       terrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
       terrainGeo.computeVertexNormals();
+      this.terrainGeo = terrainGeo;
+      const isFluidWorld =
+        this.planet.surfaceStyle === 'earth' ||
+        this.planet.surfaceStyle === 'ocean' ||
+        this.planet.surfaceStyle === 'lava';
+      this.terrainGrid = createSurfaceTerrainGrid(
+        72,
+        240,
+        isFluidWorld ? 2.2 : 4.2,
+        pos.array,
+        colors
+      );
 
-      const { map, normalMap, roughnessMap } = createTerrainTextures(this.planet, maxAnisotropy);
+      const { map, normalMap, roughnessMap } = getOrBakeTerrainTextures(
+        this.planet,
+        maxAnisotropy
+      );
       const cliffColor = new THREE.Color(this.planet.palette[2]).lerp(
         new THREE.Color(this.planet.surfaceStyle === 'ice' ? '#7ea3c4' : '#5e5b56'),
         this.planet.surfaceStyle === 'earth' || this.planet.surfaceStyle === 'temperate' ? 0.58 : 0.35
@@ -1500,7 +1576,7 @@ export class SurfaceWorldEngine {
         normalMap,
         normalScale: new THREE.Vector2(1.15, 1.15),
         roughnessMap,
-        roughness: 0.94,
+        roughness: frostBlend > 0.25 ? 0.42 : 0.94,
         metalness: 0.05,
         vertexColors: true,
       });
@@ -1535,36 +1611,113 @@ export class SurfaceWorldEngine {
               roughnessFactor = mix(roughnessFactor, 0.96, tSlopeRough * 0.55);`
             );
       };
-      terrainMat.customProgramCacheKey = () => `surface-terrain-strata-${this.planet.id}`;
+      terrainMat.customProgramCacheKey = () => 'surface-terrain-strata-shared';
       const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
       terrainMesh.receiveShadow = !this.isSoftwareGl;
       this.scene.add(terrainMesh);
       this.disposables.push(terrainGeo, terrainMat);
 
-      // Optional shimmering ocean / lava plane in low basins
       if (this.planet.surfaceStyle === 'earth' || this.planet.surfaceStyle === 'ocean') {
         const waterGeo = new THREE.PlaneGeometry(240, 240);
         waterGeo.rotateX(-Math.PI / 2);
+        const isFrozenOcean = Boolean(this.arrival?.frozenOcean);
+        const fluidUniforms = {
+          uTime: { value: 0 },
+          uNoiseLut: { value: getSharedNoiseLutTexture() },
+        };
+        this.fluidUniforms = fluidUniforms;
         const waterMat = new THREE.MeshStandardMaterial({
-          color: 0x1a5f8c,
-          roughness: 0.18,
-          metalness: 0.2,
-          transparent: true,
-          opacity: 0.86,
+          color: isFrozenOcean ? 0xbae6fd : 0x1a5f8c,
+          roughness: isFrozenOcean ? 0.12 : 0.18,
+          metalness: isFrozenOcean ? 0.16 : 0.2,
+          transparent: !isFrozenOcean,
+          opacity: isFrozenOcean ? 1.0 : 0.86,
         });
+        waterMat.onBeforeCompile = (shader) => {
+          shader.uniforms.uTime = fluidUniforms.uTime;
+          shader.uniforms.uNoiseLut = fluidUniforms.uNoiseLut;
+          shader.vertexShader =
+            'varying vec3 vFluidWorldPos;\n' +
+            shader.vertexShader.replace(
+              '#include <project_vertex>',
+              `#include <project_vertex>
+              vFluidWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+            );
+          shader.fragmentShader =
+            'uniform float uTime;\nuniform sampler2D uNoiseLut;\nvarying vec3 vFluidWorldPos;\n' +
+            shader.fragmentShader
+              .replace(
+                '#include <color_fragment>',
+                isFrozenOcean
+                  ? `#include <color_fragment>
+                    vec2 iUv = vFluidWorldPos.xz * 0.025;
+                    vec4 iLut = texture2D(uNoiseLut, iUv);
+                    float iCrack = smoothstep(0.08, 0.0, iLut.r);
+                    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.92, 0.98, 1.0), iCrack * 0.8 + iLut.g * 0.22);`
+                  : `#include <color_fragment>
+                    vec2 wUv1 = vFluidWorldPos.xz * 0.032 + vec2(uTime * 0.022, uTime * 0.014);
+                    vec2 wUv2 = vFluidWorldPos.xz * 0.056 - vec2(uTime * 0.016, -uTime * 0.019);
+                    float wRipple = (texture2D(uNoiseLut, wUv1).a + texture2D(uNoiseLut, wUv2).a) * 0.5;
+                    diffuseColor.rgb *= (0.90 + wRipple * 0.22);`
+              )
+              .replace(
+                '#include <roughnessmap_fragment>',
+                isFrozenOcean
+                  ? '#include <roughnessmap_fragment>'
+                  : `#include <roughnessmap_fragment>
+                    vec2 rUv1 = vFluidWorldPos.xz * 0.038 + vec2(uTime * 0.025, -uTime * 0.016);
+                    float rWave = texture2D(uNoiseLut, rUv1).a;
+                    roughnessFactor = clamp(roughnessFactor + (0.5 - rWave) * 0.14, 0.08, 0.34);`
+              );
+        };
+        waterMat.customProgramCacheKey = () =>
+          isFrozenOcean ? 'surface-frozen-ocean-v1' : 'surface-animated-water-v2';
         const water = new THREE.Mesh(waterGeo, waterMat);
         water.position.y = -1.65;
+        water.receiveShadow = !this.isSoftwareGl;
         this.scene.add(water);
         this.disposables.push(waterGeo, waterMat);
       } else if (this.planet.surfaceStyle === 'lava') {
         const lavaGeo = new THREE.PlaneGeometry(240, 240);
         lavaGeo.rotateX(-Math.PI / 2);
+        const fluidUniforms = {
+          uTime: { value: 0 },
+          uNoiseLut: { value: getSharedNoiseLutTexture() },
+        };
+        this.fluidUniforms = fluidUniforms;
         const lavaMat = new THREE.MeshStandardMaterial({
-          color: 0xff4512,
+          color: 0x3b130c,
           emissive: 0xff5a1f,
-          emissiveIntensity: 1.6,
-          roughness: 0.35,
+          emissiveIntensity: 1.75,
+          roughness: 0.42,
         });
+        lavaMat.onBeforeCompile = (shader) => {
+          shader.uniforms.uTime = fluidUniforms.uTime;
+          shader.uniforms.uNoiseLut = fluidUniforms.uNoiseLut;
+          shader.vertexShader =
+            'varying vec3 vFluidWorldPos;\n' +
+            shader.vertexShader.replace(
+              '#include <project_vertex>',
+              `#include <project_vertex>
+              vFluidWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+            );
+          shader.fragmentShader =
+            'uniform float uTime;\nuniform sampler2D uNoiseLut;\nvarying vec3 vFluidWorldPos;\n' +
+            shader.fragmentShader.replace(
+              '#include <emissivemap_fragment>',
+              `#include <emissivemap_fragment>
+              vec2 lUv1 = vFluidWorldPos.xz * 0.022 + vec2(uTime * 0.014, -uTime * 0.011);
+              vec2 lUv2 = vFluidWorldPos.xz * 0.036 - vec2(uTime * 0.009, uTime * 0.016);
+              float lCrack = min(texture2D(uNoiseLut, lUv1).r, texture2D(uNoiseLut, lUv2).r);
+              float lFlow = texture2D(uNoiseLut, lUv1 * 1.4).a;
+              float lVein = smoothstep(0.24, 0.02, lCrack);
+              float lHeat = clamp(lVein * 0.85 + lFlow * 0.35, 0.0, 1.0);
+              vec3 magmaCol = mix(vec3(0.45, 0.06, 0.01), vec3(2.4, 0.78, 0.12), lHeat);
+              magmaCol = mix(magmaCol, vec3(3.4, 2.5, 0.9), smoothstep(0.75, 1.0, lHeat));
+              totalEmissiveRadiance = magmaCol;`
+            );
+        };
+        lavaMat.customProgramCacheKey = () => 'surface-animated-lava-v1';
         const lava = new THREE.Mesh(lavaGeo, lavaMat);
         lava.position.y = -1.35;
         this.scene.add(lava);
@@ -1572,24 +1725,27 @@ export class SurfaceWorldEngine {
       }
     }
 
-    // Central paved observatory courtyard plaza (offset +0.03 on Y to avoid Z-fighting)
-    const plazaGeo = new THREE.CircleGeometry(12.5, 48);
-    plazaGeo.rotateX(-Math.PI / 2);
-    const plazaTex = createPlazaTextures(maxAnisotropy);
-    const plazaMat = new THREE.MeshStandardMaterial({
-      map: plazaTex.map,
-      bumpMap: plazaTex.bumpMap,
-      bumpScale: 0.16,
-      roughness: 0.72,
-      metalness: 0.18,
-      polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
-    });
-    const plaza = new THREE.Mesh(plazaGeo, plazaMat);
-    plaza.position.y = this.groundHeightAt(0, 0) + 0.03;
-    plaza.receiveShadow = !this.isSoftwareGl;
-    this.scene.add(plaza);
+    const basePlazaY = this.baseGroundHeightAt(0, 0) + 0.03;
+    if (this.isGasGiant) {
+      const plazaGeo = new THREE.CircleGeometry(12.5, 48);
+      plazaGeo.rotateX(-Math.PI / 2);
+      const plazaTex = createPlazaTextures(maxAnisotropy);
+      const plazaMat = new THREE.MeshStandardMaterial({
+        map: plazaTex.map,
+        bumpMap: plazaTex.bumpMap,
+        bumpScale: 0.16,
+        roughness: 0.72,
+        metalness: 0.18,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      });
+      const plaza = new THREE.Mesh(plazaGeo, plazaMat);
+      plaza.position.y = basePlazaY;
+      plaza.receiveShadow = !this.isSoftwareGl;
+      this.scene.add(plaza);
+      this.disposables.push(plazaGeo, plazaMat);
+    }
 
     const plazaRingGeo = new THREE.RingGeometry(12.1, 12.6, 48);
     plazaRingGeo.rotateX(-Math.PI / 2);
@@ -1599,14 +1755,10 @@ export class SurfaceWorldEngine {
       metalness: 0.85,
     });
     const plazaRing = new THREE.Mesh(plazaRingGeo, plazaRingMat);
-    plazaRing.position.y = plaza.position.y + 0.02;
+    plazaRing.position.y = basePlazaY + 0.02;
     this.scene.add(plazaRing);
-    this.disposables.push(
-      plazaGeo,
-      plazaMat,
-      plazaRingGeo,
-      plazaRingMat
-    );
+    this.plazaRingMesh = plazaRing;
+    this.disposables.push(plazaRingGeo, plazaRingMat);
   }
 
   /**
@@ -1764,9 +1916,10 @@ export class SurfaceWorldEngine {
       dishPivot.add(dish);
       dishMount.add(dishPivot);
       this.radarMeshes.push(dishPivot);
+      this.domeDishMounts.push(dishMount);
       this.scene.add(dishMount);
 
-      // Register solid colliders for habitat dome plinth/shell and protruding airlock tunnel
+      const domeColIdx0 = this.staticColliders.length;
       this.staticColliders.push({
         x: spec.x,
         z: spec.z,
@@ -1776,6 +1929,7 @@ export class SurfaceWorldEngine {
         standable: false,
       });
       const airlockDist = 4.1 * spec.scale;
+      const domeColIdx1 = this.staticColliders.length;
       this.staticColliders.push({
         x: spec.x + Math.sin(spec.rotY) * airlockDist,
         z: spec.z + Math.cos(spec.rotY) * airlockDist,
@@ -1783,6 +1937,20 @@ export class SurfaceWorldEngine {
         baseY: gy,
         topY: gy + 2.35 * spec.scale,
         standable: false,
+      });
+      this.destructibles.push({
+        id: `biodome-${dIdx}`,
+        kind: 'biodome',
+        x: spec.x,
+        y: gy,
+        z: spec.z,
+        radius: 4.8 * spec.scale,
+        hp: 140,
+        maxHp: 140,
+        glassBroken: false,
+        destroyed: false,
+        instanceIndex: dIdx,
+        colliderIndices: [domeColIdx0, domeColIdx1],
       });
     }
 
@@ -1796,14 +1964,30 @@ export class SurfaceWorldEngine {
       doorsInst,
       mastsInst,
     ];
+    this.domeInstMeshes = {
+      shadows: shadowsInst,
+      plinths: plinthsInst,
+      cores: coresInst,
+      domes: domesInst,
+      ribs: ribsInst,
+      airlocks: airlocksInst,
+      doors: doorsInst,
+      masts: mastsInst,
+    };
     for (const inst of domeInstancedMeshes) {
+      const mats: THREE.Matrix4[] = [];
+      for (let k = 0; k < inst.count; k++) {
+        const m = new THREE.Matrix4();
+        inst.getMatrixAt(k, m);
+        mats.push(m);
+      }
+      this.domeInitMatrices.set(inst, mats);
       inst.instanceMatrix.needsUpdate = true;
       inst.computeBoundingSphere();
       this.scene.add(inst);
       this.disposables.push(inst);
     }
 
-    // Central Observatory Beacon Monument (composite 5-part spire at center of plaza)
     const beaconGroup = new THREE.Group();
     const beaconGroundY = this.groundHeightAt(0, 0);
     beaconGroup.position.set(0, beaconGroundY, 0);
@@ -1828,9 +2012,11 @@ export class SurfaceWorldEngine {
 
     beaconGroup.add(bBase, bCol, bRing, bOrb);
     this.radarMeshes.push(bRing);
+    this.beaconGroup = beaconGroup;
     this.scene.add(beaconGroup);
 
-    // Solid beacon plinth (standable when jumping onto it) + central spire column
+    const beaconCol0 = this.staticColliders.length;
+    const beaconCol1 = beaconCol0 + 1;
     this.staticColliders.push(
       {
         x: 0,
@@ -1849,6 +2035,20 @@ export class SurfaceWorldEngine {
         standable: false,
       }
     );
+    this.destructibles.push({
+      id: 'beacon-0',
+      kind: 'beacon',
+      x: 0,
+      y: beaconGroundY,
+      z: 0,
+      radius: 2.2,
+      hp: 120,
+      maxHp: 120,
+      glassBroken: false,
+      destroyed: false,
+      instanceIndex: 0,
+      colliderIndices: [beaconCol0, beaconCol1],
+    });
   }
 
   private buildEnvironmentProps(rand: () => number): void {
@@ -1995,6 +2195,7 @@ export class SurfaceWorldEngine {
         tmpCol.copy(cA).lerp(cB, rand());
         canopies.setColorAt(i, tmpCol);
 
+        const colIdx = this.staticColliders.length;
         this.staticColliders.push({
           x,
           z,
@@ -2003,7 +2204,34 @@ export class SurfaceWorldEngine {
           topY: y + 4.8 * sy,
           standable: false,
         });
+        this.destructibles.push({
+          id: `tree-${i}`,
+          kind: 'tree',
+          x,
+          y,
+          z,
+          radius: 1.35 * s,
+          hp: 45,
+          maxHp: 45,
+          glassBroken: false,
+          destroyed: false,
+          instanceIndex: i,
+          colliderIndices: [colIdx],
+        });
       }
+
+      const trunkMats: THREE.Matrix4[] = [];
+      const canopyMats: THREE.Matrix4[] = [];
+      for (let i = 0; i < count; i++) {
+        const tm = new THREE.Matrix4();
+        const cm = new THREE.Matrix4();
+        trunks.getMatrixAt(i, tm);
+        canopies.getMatrixAt(i, cm);
+        trunkMats.push(tm);
+        canopyMats.push(cm);
+      }
+      this.propInstMeshes = [trunks, canopies];
+      this.propInitMatrices = [trunkMats, canopyMats];
 
       trunks.instanceMatrix.needsUpdate = true;
       canopies.instanceMatrix.needsUpdate = true;
@@ -2011,9 +2239,8 @@ export class SurfaceWorldEngine {
       trunks.computeBoundingSphere();
       canopies.computeBoundingSphere();
       this.scene.add(trunks, canopies);
-      this.disposables.push(trunkGeo, trunkMat, canopyGeo, canopyMat);
+      this.disposables.push(trunks, canopies, trunkGeo, trunkMat, canopyGeo, canopyMat);
     } else {
-      // Geological boulders or crystal spires
       const propGeo = isIce
         ? new THREE.ConeGeometry(0.75, 3.4, 6)
         : new THREE.DodecahedronGeometry(1.0, 0);
@@ -2045,6 +2272,7 @@ export class SurfaceWorldEngine {
         tmpCol.copy(cA).lerp(cB, rand());
         mesh.setColorAt(i, tmpCol);
 
+        const colIdx = this.staticColliders.length;
         this.staticColliders.push({
           x,
           z,
@@ -2053,13 +2281,36 @@ export class SurfaceWorldEngine {
           topY: y + (isIce ? 3.2 : 1.15) * sy,
           standable: !isIce,
         });
+        this.destructibles.push({
+          id: `${isIce ? 'crystal' : 'boulder'}-${i}`,
+          kind: isIce ? 'crystal' : 'boulder',
+          x,
+          y,
+          z,
+          radius: (isIce ? 0.9 : 1.05) * s,
+          hp: 45,
+          maxHp: 45,
+          glassBroken: false,
+          destroyed: false,
+          instanceIndex: i,
+          colliderIndices: [colIdx],
+        });
       }
+
+      const rockMats: THREE.Matrix4[] = [];
+      for (let i = 0; i < count; i++) {
+        const rm = new THREE.Matrix4();
+        mesh.getMatrixAt(i, rm);
+        rockMats.push(rm);
+      }
+      this.propInstMeshes = [mesh];
+      this.propInitMatrices = [rockMats];
 
       mesh.instanceMatrix.needsUpdate = true;
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
       mesh.computeBoundingSphere();
       this.scene.add(mesh);
-      this.disposables.push(propGeo, propMat);
+      this.disposables.push(mesh, propGeo, propMat);
     }
   }
 
@@ -2226,8 +2477,9 @@ export class SurfaceWorldEngine {
       iceBlock.visible = false;
       bodyPivot.add(iceBlock);
 
-      // Torso (world y = 0.96 -> local +0.11)
-      const torso = new THREE.Mesh(torsoGeo, suitSet.torsoMat);
+      const torsoMat = suitSet.torsoMat.clone();
+      this.disposables.push(torsoMat);
+      const torso = new THREE.Mesh(torsoGeo, torsoMat);
       torso.position.y = 0.96 - BODY_CENTER_Y;
       torso.castShadow = !this.isSoftwareGl;
       bodyPivot.add(torso);
@@ -2340,6 +2592,7 @@ export class SurfaceWorldEngine {
         bodyPivot,
         shadow,
         iceBlock,
+        torsoMat,
         leftLegPivot,
         rightLegPivot,
         leftArmPivot,
@@ -2353,7 +2606,9 @@ export class SurfaceWorldEngine {
         waveTimer: 0,
         facingYaw: initYaw,
         bumpCooldown: 0,
+        burnPuffAccum: 0,
         physics: createNpcPhysicsState(px, py, pz, initYaw),
+        combat: createColonistCombatState(100),
       });
 
       this.personColliders.push({
@@ -2392,12 +2647,53 @@ export class SurfaceWorldEngine {
 
     for (let i = 0; i < this.people.length; i++) {
       const p = this.people[i];
+      if (p.combat.gibbed) continue;
       const ph = p.physics;
+      const status = stepColonistAlertAndStatus(p.combat, dt);
+
+      if (p.combat.burnTimer > 0) {
+        p.torsoMat.color.setHex(0x451a03);
+        p.torsoMat.emissive.setHex(0xf97316);
+        p.torsoMat.emissiveIntensity = 0.48;
+        p.burnPuffAccum += dt;
+        if (p.burnPuffAccum >= 0.16) {
+          p.burnPuffAccum = 0;
+          _hitPos.set(p.pos.x, p.root.position.y + 1.05, p.pos.y);
+          _hitDir.set((Math.random() - 0.5) * 0.4, 1, (Math.random() - 0.5) * 0.4);
+          this.weaponFx.spawnFlamePuff(_hitPos, _hitDir, 2.8, 0.24, 0.95);
+        }
+      } else if (p.torsoMat.emissiveIntensity > 0) {
+        p.torsoMat.emissiveIntensity = 0;
+        if (!p.combat.alive) {
+          p.torsoMat.color.setHex(0x27272a);
+        }
+      }
+
+      if (status.diedFromBurn) {
+        p.torsoMat.color.setHex(0x27272a);
+        p.torsoMat.emissiveIntensity = 0;
+        ph.x = p.pos.x;
+        ph.z = p.pos.y;
+        ph.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
+        ph.bodyYaw = p.facingYaw;
+        triggerNpcRagdoll(
+          ph,
+          (Math.random() - 0.5) * 2.6,
+          2.1,
+          (Math.random() - 0.5) * 2.6,
+          (i * 0.31) % 1
+        );
+        this.ragdollsTotal++;
+        this.callbacks.onHitFeedback?.('kill');
+        playWeaponSfx('flesh-hit');
+        this.emitColonyStats();
+        this.syncDataset();
+      }
+
       p.iceBlock.visible = ph.frozenTimer > 0;
       if (p.bumpCooldown > 0) p.bumpCooldown = Math.max(0, p.bumpCooldown - dt);
 
-      // 1. Check physical player bump / sprint-tackle against standing or stumbling colonists
-      if (ph.mode !== 'ragdoll') {
+      if (p.combat.alive && ph.mode !== 'ragdoll') {
         const pxDx = p.pos.x - this.playerPos.x;
         const pxDz = p.pos.y - this.playerPos.z;
         const bumpReach = COLONIST_RADIUS + PLAYER_RADIUS + 0.24;
@@ -2445,7 +2741,6 @@ export class SurfaceWorldEngine {
         }
       }
 
-      // 2. Active physics states: Bumped stumble, full 3D Ragdoll flight/sprawl, or Stand-up recovery
       if (ph.mode !== 'walk') {
         const { bouncedGround, bouncedWall } = stepNpcPhysics(
           ph,
@@ -2454,7 +2749,8 @@ export class SurfaceWorldEngine {
           (x, z) => this.groundHeightAt(x, z),
           this.staticColliders,
           COLONIST_RADIUS,
-          maxR
+          maxR,
+          p.combat.alive
         );
 
         if (bouncedGround) {
@@ -2467,13 +2763,13 @@ export class SurfaceWorldEngine {
           playWeaponSfx('npc-bump');
         }
 
-        // Flying ragdoll can bowl over other standing colonists!
         if (ph.mode === 'ragdoll') {
           const flySpeed = Math.hypot(ph.vx, ph.vz);
           if (flySpeed > 3.6) {
             for (let j = 0; j < this.people.length; j++) {
               if (j === i) continue;
               const other = this.people[j];
+              if (other.combat.gibbed || !other.combat.alive) continue;
               if (other.physics.mode === 'ragdoll' || other.bumpCooldown > 0) continue;
               const ox = other.pos.x - ph.x;
               const oz = other.pos.y - ph.z;
@@ -2508,14 +2804,23 @@ export class SurfaceWorldEngine {
           }
         }
 
-        // Sync Three.js transforms & articulated limb joints
         p.pos.set(ph.x, ph.z);
         const gy = this.groundHeightAt(ph.x, ph.z);
         p.root.position.set(ph.x, ph.y, ph.z);
         p.root.rotation.y = ph.bodyYaw;
         p.facingYaw = ph.bodyYaw;
 
-        // When sprawled flat on the floor, lower bodyPivot center closer to ground so torso lies on terrain
+        if (
+          !p.combat.alive &&
+          ph.mode === 'ragdoll' &&
+          !p.combat.bloodPoolSpawned &&
+          Math.hypot(ph.vx, ph.vy, ph.vz) < 1.2 &&
+          Math.abs(ph.y - gy) < 0.35
+        ) {
+          this.weaponFx.spawnBloodPool(ph.x, gy, ph.z, 1.18);
+          p.combat.bloodPoolSpawned = true;
+        }
+
         const supineBlend =
           ph.mode === 'ragdoll'
             ? Math.min(1, Math.abs(Math.sin(ph.bodyPitch)) + Math.abs(Math.sin(ph.bodyRoll)) * 0.7)
@@ -2531,7 +2836,6 @@ export class SurfaceWorldEngine {
         p.rightLegPivot.rotation.set(ph.rightLeg.pitch, 0, ph.rightLeg.roll);
         p.headGroup.rotation.set(ph.head.pitch, 0, ph.head.roll);
 
-        // Keep contact shadow pinned flat on terrain below flying ragdoll
         const altitude = Math.max(0, ph.y - gy);
         p.shadow.position.y = gy - ph.y + 0.03;
         const shadowScale = Math.max(0.45, 1 - altitude * 0.1);
@@ -2546,7 +2850,13 @@ export class SurfaceWorldEngine {
           pc.x = ph.x;
           pc.z = ph.z;
           pc.baseY = gy;
-          pc.topY = ph.mode === 'ragdoll' ? gy + 0.45 : gy + 1.75;
+          if (!p.combat.alive) {
+            pc.radius = 0;
+            pc.topY = -999;
+          } else {
+            pc.radius = COLONIST_RADIUS;
+            pc.topY = ph.mode === 'ragdoll' ? gy + 0.45 : gy + 1.75;
+          }
         }
 
         if ((ph.mode as string) === 'walk') {
@@ -2558,7 +2868,6 @@ export class SurfaceWorldEngine {
         continue;
       }
 
-      // 3. Normal walking & waving state
       p.bodyPivot.position.y = 0.85;
       p.bodyPivot.rotation.set(0, 0, 0);
       p.shadow.position.y = 0.03;
@@ -2569,6 +2878,12 @@ export class SurfaceWorldEngine {
       p.rightLegPivot.rotation.z *= 0.85;
       p.headGroup.rotation.x *= 0.85;
       p.headGroup.rotation.z *= 0.85;
+
+      const isPanicking = p.combat.panicTimer > 0 || p.combat.burnTimer > 0;
+      if (isPanicking) {
+        p.waveTimer = 0;
+        p.pauseTimer = 0;
+      }
 
       if (p.waveTimer > 0) {
         p.waveTimer = Math.max(0, p.waveTimer - dt);
@@ -2589,7 +2904,7 @@ export class SurfaceWorldEngine {
 
       p.rightArmPivot.rotation.z *= 0.85;
 
-      if (p.pauseTimer > 0) {
+      if (!isPanicking && p.pauseTimer > 0) {
         p.pauseTimer -= dt;
         p.leftLegPivot.rotation.x *= 0.88;
         p.rightLegPivot.rotation.x *= 0.88;
@@ -2599,29 +2914,58 @@ export class SurfaceWorldEngine {
         continue;
       }
 
-      const dx = p.target.x - p.pos.x;
-      const dz = p.target.y - p.pos.y;
-      const dist = Math.hypot(dx, dz);
+      let moveDirX = 0;
+      let moveDirZ = 0;
+      let moveSpeed = p.speed;
+      if (isPanicking) {
+        moveSpeed = p.speed * 2.6;
+        const rNow = Math.hypot(p.pos.x, p.pos.y);
+        if (rNow > maxR - 5) {
+          p.combat.panicDirX = -p.pos.x / Math.max(1, rNow);
+          p.combat.panicDirZ = -p.pos.y / Math.max(1, rNow);
+        }
+        const wobble = p.combat.burnTimer > 0 ? Math.sin(this.elapsedTime * 9 + i) * 0.35 : 0;
+        const cW = Math.cos(wobble);
+        const sW = Math.sin(wobble);
+        moveDirX = p.combat.panicDirX * cW - p.combat.panicDirZ * sW;
+        moveDirZ = p.combat.panicDirX * sW + p.combat.panicDirZ * cW;
+        const mLen = Math.hypot(moveDirX, moveDirZ) || 1;
+        moveDirX /= mLen;
+        moveDirZ /= mLen;
+        p.pos.x += moveDirX * moveSpeed * dt;
+        p.pos.y += moveDirZ * moveSpeed * dt;
+      } else {
+        const dx = p.target.x - p.pos.x;
+        const dz = p.target.y - p.pos.y;
+        const dist = Math.hypot(dx, dz);
 
-      if (dist < 0.7) {
-        p.pauseTimer = 1.6 + Math.random() * 3.2;
-        const next = this.pickClearStrollTarget();
-        p.target.copy(next);
-        continue;
+        if (dist < 0.7) {
+          p.pauseTimer = 1.6 + Math.random() * 3.2;
+          const next = this.pickClearStrollTarget();
+          p.target.copy(next);
+          continue;
+        }
+        moveDirX = dx / dist;
+        moveDirZ = dz / dist;
+        const step = Math.min(dist, p.speed * dt);
+        p.pos.x += moveDirX * step;
+        p.pos.y += moveDirZ * step;
       }
 
-      const step = Math.min(dist, p.speed * dt);
-      p.pos.x += (dx / dist) * step;
-      p.pos.y += (dz / dist) * step;
-
-      // Prevent colonists from clipping into structures, other colonists, or the player
       const hitStatic = resolveAgent2DCollisions(p.pos, COLONIST_RADIUS, this.staticColliders);
       if (hitStatic) {
-        const next = this.pickClearStrollTarget();
-        p.target.copy(next);
+        if (isPanicking) {
+          const rot = (i % 2 === 0 ? 1 : -1) * 1.15;
+          const nx = p.combat.panicDirX * Math.cos(rot) - p.combat.panicDirZ * Math.sin(rot);
+          const nz = p.combat.panicDirX * Math.sin(rot) + p.combat.panicDirZ * Math.cos(rot);
+          p.combat.panicDirX = nx;
+          p.combat.panicDirZ = nz;
+        } else {
+          const next = this.pickClearStrollTarget();
+          p.target.copy(next);
+        }
       }
 
-      // Soft separation from the player
       const pxDx = p.pos.x - this.playerPos.x;
       const pxDz = p.pos.y - this.playerPos.z;
       const minPlayerSep = COLONIST_RADIUS + PLAYER_RADIUS;
@@ -2634,10 +2978,9 @@ export class SurfaceWorldEngine {
         resolveAgent2DCollisions(p.pos, COLONIST_RADIUS, this.staticColliders);
       }
 
-      // NPC-to-NPC physical bump & separation
       for (let j = 0; j < i; j++) {
         const other = this.people[j];
-        if (other.physics.mode === 'ragdoll') continue;
+        if (other.combat.gibbed || !other.combat.alive || other.physics.mode === 'ragdoll') continue;
         const ox = p.pos.x - other.pos.x;
         const oz = p.pos.y - other.pos.y;
         const minPair = COLONIST_RADIUS * 2.12;
@@ -2652,7 +2995,6 @@ export class SurfaceWorldEngine {
           other.pos.x -= nx * halfPush;
           other.pos.y -= nz * halfPush;
 
-          // Subtle physical shoulder bump between strolling NPCs
           if (p.bumpCooldown <= 0 && other.bumpCooldown <= 0) {
             p.bumpCooldown = 1.4;
             other.bumpCooldown = 1.4;
@@ -2694,31 +3036,39 @@ export class SurfaceWorldEngine {
         pc.x = p.pos.x;
         pc.z = p.pos.y;
         pc.baseY = gy;
+        pc.radius = COLONIST_RADIUS;
         pc.topY = gy + 1.75;
       }
 
-      const moveYaw = Math.atan2(dx, dz);
-      p.facingYaw += wrapAngleDelta(moveYaw - p.facingYaw) * Math.min(1, dt * 6);
+      const moveYaw = Math.atan2(moveDirX, moveDirZ);
+      p.facingYaw += wrapAngleDelta(moveYaw - p.facingYaw) * Math.min(1, dt * (isPanicking ? 11 : 6));
       p.root.rotation.y = p.facingYaw;
 
-      p.walkPhase += dt * p.speed * 4.4;
-      const swing = Math.sin(p.walkPhase) * 0.55;
+      p.walkPhase += dt * moveSpeed * 4.4;
+      const swing = Math.sin(p.walkPhase) * (isPanicking ? 0.9 : 0.55);
       p.leftLegPivot.rotation.x = swing;
       p.rightLegPivot.rotation.x = -swing;
-      p.leftArmPivot.rotation.x = -swing * 0.75;
-      p.rightArmPivot.rotation.x = swing * 0.75;
+      if (isPanicking) {
+        p.leftArmPivot.rotation.x = -2.35 + Math.sin(p.walkPhase * 1.35) * 0.45;
+        p.rightArmPivot.rotation.x = -2.35 - Math.sin(p.walkPhase * 1.35) * 0.45;
+        p.leftArmPivot.rotation.z = 0.34;
+        p.rightArmPivot.rotation.z = -0.34;
+      } else {
+        p.leftArmPivot.rotation.x = -swing * 0.75;
+        p.rightArmPivot.rotation.x = swing * 0.75;
+      }
       p.headGroup.rotation.y *= 0.9;
     }
 
-    // Domino bowling: fast-flying ragdolls or sliding frozen NPCs knock over bystanders!
     for (let i = 0; i < this.people.length; i++) {
       const striker = this.people[i];
+      if (striker.combat.gibbed) continue;
       const sm = striker.physics.mode;
       if (sm !== 'ragdoll' && !(sm === 'bumped' && striker.physics.frozenTimer > 0)) continue;
       for (let j = 0; j < this.people.length; j++) {
         if (i === j) continue;
         const victim = this.people[j];
-        if (victim.physics.mode === 'ragdoll') continue;
+        if (victim.combat.gibbed || !victim.combat.alive || victim.physics.mode === 'ragdoll') continue;
         victim.physics.x = victim.pos.x;
         victim.physics.z = victim.pos.y;
         victim.physics.y = Math.max(victim.root.position.y, this.groundHeightAt(victim.pos.x, victim.pos.y));
@@ -2730,8 +3080,639 @@ export class SurfaceWorldEngine {
     }
   }
 
+  private emitColonyStats(): void {
+    let alive = 0;
+    for (let i = 0; i < this.people.length; i++) {
+      if (this.people[i].combat.alive) alive++;
+    }
+    let intactStructures = 0;
+    let totalStructures = 0;
+    for (let i = 0; i < this.destructibles.length; i++) {
+      const s = this.destructibles[i];
+      if (s.kind === 'biodome' || s.kind === 'beacon') {
+        totalStructures++;
+        if (!s.destroyed) intactStructures++;
+      }
+    }
+    this.callbacks.onColonyStatsChange?.({
+      alive,
+      total: this.people.length,
+      intactStructures,
+      totalStructures,
+      plantedC4: this.weaponFx ? this.weaponFx.getPlantedC4Count() : 0,
+    });
+  }
+
+  private getNpcAttachPos = (npcIdx: number, out: THREE.Vector3): boolean => {
+    const p = this.people[npcIdx];
+    if (!p || p.combat.gibbed) return false;
+    const attachOffsetY = p.physics.mode === 'ragdoll' ? 0.28 : 0.96;
+    out.set(p.pos.x, p.root.position.y + attachOffsetY, p.pos.y);
+    return true;
+  };
+
+  private triggerPanicAround(x: number, z: number, radius = 24): void {
+    for (let i = 0; i < this.people.length; i++) {
+      this.panicPosScratch[i].x = this.people[i].pos.x;
+      this.panicPosScratch[i].z = this.people[i].pos.y;
+    }
+    triggerColonyPanic(this.panicStatesScratch, this.panicPosScratch, x, z, radius, 6.0);
+  }
+
+  private carveCraterAt(
+    cx: number,
+    cz: number,
+    radius: number,
+    depth: number,
+    scorch: number
+  ): void {
+    if (this.isGasGiant) {
+      this.weaponFx.spawnRing(cx, 0.08, cz, 0x1e293b, 0.4, radius * 0.55, 1.4, 0.72);
+      _hitPos.set(cx, 0.35, cz);
+      this.weaponFx.spawnDebrisBurst(_hitPos, 0x475569, 8, 9, false);
+      return;
+    }
+    if (!this.terrainGrid || !this.terrainGeo) return;
+    const posAttr = this.terrainGeo.attributes.position as THREE.BufferAttribute;
+    const colAttr = this.terrainGeo.attributes.color as THREE.BufferAttribute;
+    const res = applySurfaceTerrainCrater(
+      this.terrainGrid,
+      cx,
+      cz,
+      radius,
+      depth,
+      scorch,
+      posAttr.array as Float32Array,
+      colAttr.array as Float32Array
+    );
+    if (res.affectedCount > 0) {
+      posAttr.needsUpdate = true;
+      colAttr.needsUpdate = true;
+      const normAttr = this.terrainGeo.attributes.normal as THREE.BufferAttribute;
+      const half = this.terrainGrid.span * 0.5;
+      const cellSize = this.terrainGrid.span / this.terrainGrid.segments;
+      const outerR = radius * 1.42;
+      const minCol = Math.max(0, Math.floor((cx - outerR + half) / cellSize));
+      const maxCol = Math.min(this.terrainGrid.segments, Math.ceil((cx + outerR + half) / cellSize));
+      const minRow = Math.max(0, Math.floor((cz - outerR + half) / cellSize));
+      const maxRow = Math.min(this.terrainGrid.segments, Math.ceil((cz + outerR + half) / cellSize));
+      recomputeTerrainPatchNormals(
+        posAttr.array as Float32Array,
+        normAttr.array as Float32Array,
+        this.terrainGrid.segments,
+        this.terrainGrid.span,
+        minCol,
+        maxCol,
+        minRow,
+        maxRow
+      );
+      normAttr.needsUpdate = true;
+      this.terrainNormalsPending = false;
+    }
+    if (
+      this.plazaRingMesh &&
+      this.plazaRingMesh.visible &&
+      Math.hypot(cx, cz) < 13.5 + radius * 0.55
+    ) {
+      this.plazaRingMesh.visible = false;
+      _hitPos.set(cx, this.groundHeightAt(cx, cz) + 0.5, cz);
+      this.weaponFx.spawnDebrisBurst(_hitPos, 0xd4a04a, 10, 9.5, false);
+    }
+  }
+
+  private damageStructuresAt(cx: number, cz: number, radius: number, damage: number): boolean {
+    const events = applyStructureBlastDamage(this.destructibles, cx, cz, radius, damage);
+    if (events.length === 0) return false;
+
+    let anyMajorChanged = false;
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      const s = ev.structure;
+      _hitPos.set(s.x, s.y + 1.6, s.z);
+
+      if (ev.brokeGlass && this.domeInstMeshes) {
+        this.domeInstMeshes.domes.setMatrixAt(s.instanceIndex, _zeroScaleMat);
+        this.domeInstMeshes.domes.instanceMatrix.needsUpdate = true;
+        this.weaponFx.spawnDebrisBurst(_hitPos, 0x7dd3fc, 14, 10.5, false);
+        playWeaponSfx('glass-shatter');
+      }
+
+      if (ev.destroyedNow) {
+        for (let k = 0; k < s.colliderIndices.length; k++) {
+          const col = this.staticColliders[s.colliderIndices[k]];
+          if (col) {
+            col.radius = 0;
+            col.topY = -999;
+          }
+        }
+        if (s.kind === 'biodome' && this.domeInstMeshes) {
+          anyMajorChanged = true;
+          const idx = s.instanceIndex;
+          const dm = this.domeInstMeshes;
+          dm.shadows.setMatrixAt(idx, _zeroScaleMat);
+          dm.plinths.setMatrixAt(idx, _zeroScaleMat);
+          dm.cores.setMatrixAt(idx, _zeroScaleMat);
+          dm.domes.setMatrixAt(idx, _zeroScaleMat);
+          dm.airlocks.setMatrixAt(idx, _zeroScaleMat);
+          dm.doors.setMatrixAt(idx, _zeroScaleMat);
+          dm.masts.setMatrixAt(idx, _zeroScaleMat);
+          for (let r = 0; r < 3; r++) {
+            dm.ribs.setMatrixAt(idx * 3 + r, _zeroScaleMat);
+          }
+          dm.shadows.instanceMatrix.needsUpdate = true;
+          dm.plinths.instanceMatrix.needsUpdate = true;
+          dm.cores.instanceMatrix.needsUpdate = true;
+          dm.domes.instanceMatrix.needsUpdate = true;
+          dm.airlocks.instanceMatrix.needsUpdate = true;
+          dm.doors.instanceMatrix.needsUpdate = true;
+          dm.masts.instanceMatrix.needsUpdate = true;
+          dm.ribs.instanceMatrix.needsUpdate = true;
+          if (this.domeDishMounts[idx]) {
+            this.domeDishMounts[idx].visible = false;
+          }
+          this.weaponFx.spawnDebrisBurst(_hitPos, 0xdce3ec, 14, 11.5, false);
+          this.weaponFx.spawnDebrisBurst(_hitPos, 0x334155, 10, 9.5, false);
+          playWeaponSfx('structure-collapse');
+        } else if (s.kind === 'beacon' && this.beaconGroup) {
+          anyMajorChanged = true;
+          this.beaconGroup.visible = false;
+          this.weaponFx.spawnDebrisBurst(_hitPos, 0xd69e46, 12, 11.0, false);
+          this.weaponFx.spawnDebrisBurst(_hitPos, 0xdce3ec, 8, 9.0, false);
+          playWeaponSfx('structure-collapse');
+        } else {
+          for (let mIdx = 0; mIdx < this.propInstMeshes.length; mIdx++) {
+            const pm = this.propInstMeshes[mIdx];
+            pm.setMatrixAt(s.instanceIndex, _zeroScaleMat);
+            pm.instanceMatrix.needsUpdate = true;
+          }
+          const colorHex =
+            s.kind === 'tree'
+              ? 0x5c4028
+              : s.kind === 'crystal'
+                ? 0x9ad0f5
+                : new THREE.Color(this.planet.palette[1]).getHex();
+          this.weaponFx.spawnDebrisBurst(_hitPos, colorHex, 7, 8.5, false);
+          if (s.kind === 'tree') {
+            this.weaponFx.spawnDebrisBurst(_hitPos, 0x3f7a44, 5, 7.5, false);
+          }
+          playWeaponSfx(s.kind === 'crystal' ? 'glass-shatter' : 'structure-collapse');
+        }
+      }
+    }
+
+    if (anyMajorChanged) {
+      this.emitColonyStats();
+    }
+    return true;
+  }
+
+  private damageColonist(
+    idx: number,
+    baseDamage: number,
+    hitPos: THREE.Vector3,
+    dir: THREE.Vector3,
+    isExplosive: boolean,
+    allowDismember: boolean,
+    impulse: number,
+    upBoost = 4.6,
+    spawnBlood = true
+  ): boolean {
+    const p = this.people[idx];
+    if (!p || p.combat.gibbed) return false;
+
+    const wasFrozen = p.physics.frozenTimer > 0;
+    const outcome = evaluateSurfaceHit(
+      p.combat,
+      baseDamage,
+      hitPos.y - p.root.position.y,
+      isExplosive,
+      wasFrozen,
+      allowDismember
+    );
+    if (!outcome.applied) return false;
+
+    this.callbacks.onHitFeedback?.(
+      outcome.isHeadshot ? 'headshot' : outcome.killed ? 'kill' : 'body'
+    );
+
+    if (spawnBlood || outcome.killed || outcome.cryoShattered) {
+      this.weaponFx.spawnBloodBurst(
+        hitPos,
+        dir,
+        outcome.isHeadshot || outcome.killed ? 18 : 10,
+        outcome.cryoShattered ? 0x67e8f9 : 0x991b1b
+      );
+    }
+
+    if (outcome.dismemberedPart === 'head') {
+      p.headGroup.visible = false;
+      this.weaponFx.spawnDebrisBurst(hitPos, 0x991b1b, 3, 7.8, true);
+      playWeaponSfx('headshot-pop');
+    } else if (outcome.dismemberedPart === 'leftArm') {
+      p.leftArmPivot.visible = false;
+      this.weaponFx.spawnDebrisBurst(hitPos, 0x991b1b, 2, 6.8, true);
+    } else if (outcome.dismemberedPart === 'rightArm') {
+      p.rightArmPivot.visible = false;
+      this.weaponFx.spawnDebrisBurst(hitPos, 0x991b1b, 2, 6.8, true);
+    }
+
+    if (outcome.gibbed) {
+      p.root.visible = false;
+      p.physics.frozenTimer = 0;
+      p.iceBlock.visible = false;
+      const pc = this.personColliders[idx];
+      if (pc) {
+        pc.radius = 0;
+        pc.topY = -999;
+      }
+      this.weaponFx.spawnDebrisBurst(
+        hitPos,
+        outcome.cryoShattered ? 0x67e8f9 : 0x991b1b,
+        8,
+        9.6,
+        true
+      );
+      if (outcome.cryoShattered) {
+        this.weaponFx.spawnDebrisBurst(hitPos, 0x991b1b, 5, 8.2, true);
+        playWeaponSfx('cryo-shatter');
+      }
+      const gy = this.groundHeightAt(p.pos.x, p.pos.y);
+      this.weaponFx.spawnBloodPool(p.pos.x, gy, p.pos.y, 1.35);
+      this.weaponFx.spawnBloodPool(p.pos.x + 0.55, gy, p.pos.y - 0.42, 0.85);
+      p.combat.bloodPoolSpawned = true;
+      playWeaponSfx('gib-splat');
+    } else if (outcome.killed) {
+      p.physics.frozenTimer = 0;
+      p.iceBlock.visible = false;
+      p.physics.x = p.pos.x;
+      p.physics.z = p.pos.y;
+      p.physics.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
+      p.physics.bodyYaw = p.facingYaw;
+      const spd = Math.max(4.5, impulse);
+      triggerNpcRagdoll(
+        p.physics,
+        dir.x * spd,
+        Math.max(2.6, upBoost),
+        dir.z * spd,
+        (idx * 0.43) % 1
+      );
+      this.ragdollsTotal++;
+      if (outcome.dismemberedPart !== 'head') {
+        playWeaponSfx(outcome.isHeadshot ? 'headshot-pop' : 'flesh-hit');
+      }
+    } else {
+      if (impulse >= 11) {
+        p.physics.x = p.pos.x;
+        p.physics.z = p.pos.y;
+        p.physics.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
+        p.physics.bodyYaw = p.facingYaw;
+        triggerNpcRagdoll(
+          p.physics,
+          dir.x * impulse * 0.8,
+          Math.max(3.2, upBoost * 0.75),
+          dir.z * impulse * 0.8,
+          (idx * 0.37) % 1
+        );
+        this.ragdollsTotal++;
+      } else if (impulse > 0) {
+        p.physics.x = p.pos.x;
+        p.physics.z = p.pos.y;
+        p.physics.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
+        p.physics.bodyYaw = p.facingYaw;
+        applyNpcBump(p.physics, dir.x * impulse * 0.45, dir.z * impulse * 0.45, 0.75);
+        this.bumpsTotal++;
+      }
+      if (spawnBlood) {
+        playWeaponSfx('flesh-hit');
+      }
+    }
+
+    this.triggerPanicAround(hitPos.x, hitPos.z, 26);
+    this.emitColonyStats();
+    this.syncDataset();
+    return true;
+  }
+
+  private castSurfaceShotRay(
+    origin: THREE.Vector3,
+    dir: THREE.Vector3,
+    maxRange: number
+  ): {
+    kind: 'none' | 'head' | 'body' | 'structure' | 'ground';
+    dist: number;
+    npcIdx: number;
+    hitX: number;
+    hitY: number;
+    hitZ: number;
+  } {
+    let bestKind: 'none' | 'head' | 'body' | 'structure' | 'ground' = 'none';
+    let bestDist = maxRange;
+    let bestNpcIdx = -1;
+    let bestX = origin.x + dir.x * maxRange;
+    let bestY = origin.y + dir.y * maxRange;
+    let bestZ = origin.z + dir.z * maxRange;
+
+    for (let i = 0; i < this.people.length; i++) {
+      const p = this.people[i];
+      if (p.combat.gibbed || !p.combat.alive) continue;
+      const baseY = p.root.position.y;
+
+      const hx = p.pos.x;
+      const hy = baseY + 1.48;
+      const hz = p.pos.y;
+      const ocx = origin.x - hx;
+      const ocy = origin.y - hy;
+      const ocz = origin.z - hz;
+      const b = ocx * dir.x + ocy * dir.y + ocz * dir.z;
+      const c = ocx * ocx + ocy * ocy + ocz * ocz - 0.30 * 0.30;
+      const disc = b * b - c;
+      if (disc >= 0) {
+        const t = -b - Math.sqrt(disc);
+        if (t > 0.25 && t < bestDist) {
+          bestDist = t;
+          bestKind = 'head';
+          bestNpcIdx = i;
+          bestX = origin.x + dir.x * t;
+          bestY = Math.max(baseY + 1.38, origin.y + dir.y * t);
+          bestZ = origin.z + dir.z * t;
+          continue;
+        }
+      }
+
+      const dHorizSq = dir.x * dir.x + dir.z * dir.z;
+      if (dHorizSq > 1e-5) {
+        const rx = origin.x - p.pos.x;
+        const rz = origin.z - p.pos.y;
+        const hb = rx * dir.x + rz * dir.z;
+        const hc = rx * rx + rz * rz - 0.56 * 0.56;
+        const hDisc = hb * hb - dHorizSq * hc;
+        if (hDisc >= 0) {
+          const t = (-hb - Math.sqrt(hDisc)) / dHorizSq;
+          if (t > 0.25 && t < bestDist) {
+            const hyTest = origin.y + dir.y * t;
+            if (hyTest >= baseY - 0.05 && hyTest <= baseY + 1.35) {
+              bestDist = t;
+              bestKind = 'body';
+              bestNpcIdx = i;
+              bestX = origin.x + dir.x * t;
+              bestY = Math.min(baseY + 1.28, hyTest);
+              bestZ = origin.z + dir.z * t;
+            }
+          }
+        }
+      }
+    }
+
+    const dHorizSq = dir.x * dir.x + dir.z * dir.z;
+    if (dHorizSq > 1e-5) {
+      for (let i = 0; i < this.staticColliders.length; i++) {
+        const col = this.staticColliders[i];
+        if (col.radius <= 0.01) continue;
+        const rx = origin.x - col.x;
+        const rz = origin.z - col.z;
+        const hb = rx * dir.x + rz * dir.z;
+        const rPad = col.radius + 0.15;
+        const hc = rx * rx + rz * rz - rPad * rPad;
+        const hDisc = hb * hb - dHorizSq * hc;
+        if (hDisc >= 0) {
+          const t = (-hb - Math.sqrt(hDisc)) / dHorizSq;
+          if (t > 0.3 && t < bestDist) {
+            const hyTest = origin.y + dir.y * t;
+            if (hyTest >= col.baseY - 0.1 && hyTest <= col.topY + 0.2) {
+              bestDist = t;
+              bestKind = 'structure';
+              bestNpcIdx = -1;
+              bestX = origin.x + dir.x * t;
+              bestY = hyTest;
+              bestZ = origin.z + dir.z * t;
+            }
+          }
+        }
+      }
+    }
+
+    const stepSize = 1.6;
+    let prevT = 0.4;
+    for (let t = stepSize; t <= bestDist; t += stepSize) {
+      const gx = origin.x + dir.x * t;
+      const gy = origin.y + dir.y * t;
+      const gz = origin.z + dir.z * t;
+      const terrY = this.groundHeightAt(gx, gz);
+      if (gy <= terrY) {
+        let lo = prevT;
+        let hi = t;
+        for (let k = 0; k < 4; k++) {
+          const mid = (lo + hi) * 0.5;
+          const mx = origin.x + dir.x * mid;
+          const my = origin.y + dir.y * mid;
+          const mz = origin.z + dir.z * mid;
+          if (my <= this.groundHeightAt(mx, mz)) hi = mid;
+          else lo = mid;
+        }
+        bestDist = hi;
+        bestKind = 'ground';
+        bestNpcIdx = -1;
+        bestX = origin.x + dir.x * hi;
+        bestZ = origin.z + dir.z * hi;
+        bestY = this.groundHeightAt(bestX, bestZ) + 0.06;
+        break;
+      }
+      prevT = t;
+    }
+
+    return {
+      kind: bestKind,
+      dist: bestDist,
+      npcIdx: bestNpcIdx,
+      hitX: bestX,
+      hitY: bestY,
+      hitZ: bestZ,
+    };
+  }
+
+  public detonateStickyC4(): number {
+    const count = this.weaponFx.detonateAllC4(this.getNpcAttachPos, (pt) => {
+      this.carveCraterAt(pt.x, pt.z, 10, 2.1, 0.92);
+      this.damageStructuresAt(pt.x, pt.z, 14, 165);
+      this.handleExplosiveBlast(pt, 14, 26, 145);
+    });
+    if (count > 0) {
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.68);
+      playWeaponSfx('c4-detonate');
+      this.emitColonyStats();
+      this.syncDataset();
+    }
+    return count;
+  }
+
+  private releaseRepulsor(): void {
+    if (!this.repulsorCharging) return;
+    const chargedSec = this.repulsorChargeSec;
+    const useCursor = this.repulsorChargeUseCursor;
+    this.repulsorCharging = false;
+    this.repulsorChargeSec = 0;
+    if (this.lastReportedRepulsorCharge !== 0) {
+      this.lastReportedRepulsorCharge = 0;
+      this.callbacks.onRepulsorChargeChange?.(0);
+    }
+    if (this.activeWeapon !== 'force-shove') return;
+    const spec = getSurfaceWeapon('force-shove');
+    if (!spec) return;
+
+    const now = performance.now();
+    if (now - this.lastFireMs < spec.cooldownSec * 1000) return;
+    this.lastFireMs = now;
+    this.shotsFiredTotal++;
+    this.weaponViewmodel?.triggerFire();
+
+    if (chargedSec >= 0.35) {
+      const feetY = this.playerPos.y - EYE_HEIGHT + 0.14;
+      const slamRadius = 24;
+      this.weaponFx.spawnRing(
+        this.playerPos.x,
+        feetY,
+        this.playerPos.z,
+        0xf43f5e,
+        0.65,
+        slamRadius,
+        0.78,
+        0.95
+      );
+      this.weaponFx.spawnRing(
+        this.playerPos.x,
+        feetY + 0.72,
+        this.playerPos.z,
+        0xfde68a,
+        0.55,
+        slamRadius * 0.86,
+        0.66,
+        0.82
+      );
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.48);
+      playWeaponSfx('seismic-slam');
+      this.damageStructuresAt(this.playerPos.x, this.playerPos.z, 18, 85);
+
+      for (let i = 0; i < this.people.length; i++) {
+        const p = this.people[i];
+        if (p.combat.gibbed) continue;
+        const dx = p.pos.x - this.playerPos.x;
+        const dz = p.pos.y - this.playerPos.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist <= slamRadius) {
+          const nx = dist > 0.01 ? dx / dist : Math.cos(i);
+          const nz = dist > 0.01 ? dz / dist : Math.sin(i);
+          const falloff = 1 - (dist / slamRadius) * 0.42;
+          _hitPos.set(p.pos.x, p.root.position.y + 0.95, p.pos.y);
+          _hitDir.set(nx, 0.45, nz).normalize();
+          if (p.combat.alive) {
+            this.damageColonist(
+              i,
+              Math.round(58 * falloff),
+              _hitPos,
+              _hitDir,
+              false,
+              false,
+              25 * falloff,
+              6.6 + falloff * 4.4
+            );
+          } else {
+            p.physics.x = p.pos.x;
+            p.physics.z = p.pos.y;
+            p.physics.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
+            triggerNpcRagdoll(p.physics, nx * 24 * falloff, 6.5, nz * 24 * falloff, (i * 0.43) % 1);
+          }
+        }
+      }
+      this.syncDataset();
+      return;
+    }
+
+    if (useCursor) {
+      this.raycaster.setFromCamera(this.aimPointerNdc, this.camera);
+    } else {
+      _pointerNdc.set(0, 0);
+      this.raycaster.setFromCamera(_pointerNdc, this.camera);
+    }
+    _camForward.copy(this.raycaster.ray.direction);
+    _camForward.y = 0;
+    if (_camForward.lengthSq() < 0.0001) _camForward.set(0, 0, -1);
+    _camForward.normalize();
+
+    const waveX = this.playerPos.x + _camForward.x * 3.0;
+    const waveZ = this.playerPos.z + _camForward.z * 3.0;
+    this.weaponFx.spawnRing(
+      waveX,
+      this.playerPos.y - 0.55,
+      waveZ,
+      0xf43f5e,
+      0.5,
+      spec.radius * 0.72,
+      0.52,
+      0.92
+    );
+    this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.34);
+    playWeaponSfx('force-shove');
+    this.damageStructuresAt(waveX, waveZ, 7.5, 42);
+
+    for (let i = 0; i < this.people.length; i++) {
+      const p = this.people[i];
+      if (p.combat.gibbed) continue;
+      const dx = p.pos.x - this.playerPos.x;
+      const dz = p.pos.y - this.playerPos.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist <= spec.radius && dist > 0.01) {
+        const dot = (dx / dist) * _camForward.x + (dz / dist) * _camForward.z;
+        if (dot > 0.2 || dist < 2.6) {
+          const falloff = 1 - (dist / spec.radius) * 0.35;
+          _hitPos.set(p.pos.x, p.root.position.y + 0.95, p.pos.y);
+          _hitDir.set(_camForward.x, 0.32, _camForward.z).normalize();
+          if (p.combat.alive) {
+            this.damageColonist(
+              i,
+              Math.round(34 * falloff),
+              _hitPos,
+              _hitDir,
+              false,
+              false,
+              spec.impulse * falloff,
+              5.4 + falloff * 3.6
+            );
+          } else {
+            p.physics.x = p.pos.x;
+            p.physics.z = p.pos.y;
+            p.physics.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
+            triggerNpcRagdoll(
+              p.physics,
+              _camForward.x * spec.impulse * falloff,
+              5.4,
+              _camForward.z * spec.impulse * falloff,
+              (i * 0.61) % 1
+            );
+          }
+        }
+      }
+    }
+    this.syncDataset();
+  }
+
+  public setSurfaceCategory(categoryId: SurfaceWeaponCategoryId): void {
+    this.activeCategory = categoryId;
+  }
+
   public setSurfaceWeapon(weaponId: SurfaceWeaponId): void {
     this.activeWeapon = weaponId;
+    if (this.repulsorCharging) {
+      this.repulsorCharging = false;
+      this.repulsorChargeSec = 0;
+      if (this.lastReportedRepulsorCharge !== 0) {
+        this.lastReportedRepulsorCharge = 0;
+        this.callbacks.onRepulsorChargeChange?.(0);
+      }
+    }
+    if (weaponId !== 'none') {
+      const spec = getSurfaceWeapon(weaponId);
+      if (spec) this.activeCategory = spec.category;
+    }
     this.weaponViewmodel?.setWeapon(weaponId === 'none' ? null : weaponId);
     this.container.dataset.weaponViewmodel = weaponId;
     this.container.dataset.viewmodelReady = 'false';
@@ -2739,6 +3720,10 @@ export class SurfaceWorldEngine {
       this.isMouseFiring = false;
       this.isButtonFiring = false;
       this.isKeyFiring = false;
+      this.grappleRemainingSec = 0;
+      this.grappleVisualTimer = 0;
+      this.grappleTargetNpcIdx = -1;
+      this.weaponFx?.setGrappleTether(false);
     }
     if (this.renderer?.domElement) {
       this.renderer.domElement.style.cursor = weaponId === 'none' ? 'grab' : 'crosshair';
@@ -2747,23 +3732,122 @@ export class SurfaceWorldEngine {
 
   public setFireHeld(held: boolean): void {
     this.isButtonFiring = held;
+    if (this.activeWeapon === 'force-shove') {
+      if (held && !this.repulsorCharging) {
+        this.repulsorCharging = true;
+        this.repulsorChargeSec = 0;
+        this.repulsorChargeUseCursor = false;
+      } else if (!held && this.repulsorCharging) {
+        this.releaseRepulsor();
+      }
+      return;
+    }
     if (held && this.activeWeapon !== 'none') {
       this.fireActiveWeapon(false);
     }
   }
 
   public resetColonists(): void {
-    for (const p of this.people) {
-      p.physics.frozenTimer = 0;
-      p.iceBlock.visible = false;
-      if (p.physics.mode === 'ragdoll' || p.physics.mode === 'bumped') {
-        p.physics.mode = 'recovering';
-        p.physics.recoverProgress = 0;
-        p.physics.vx = 0;
-        p.physics.vy = 0;
-        p.physics.vz = 0;
+    if (this.terrainGrid && this.terrainGeo) {
+      const posAttr = this.terrainGeo.attributes.position as THREE.BufferAttribute;
+      const colAttr = this.terrainGeo.attributes.color as THREE.BufferAttribute;
+      resetSurfaceTerrainGrid(
+        this.terrainGrid,
+        posAttr.array as Float32Array,
+        colAttr.array as Float32Array
+      );
+      posAttr.needsUpdate = true;
+      colAttr.needsUpdate = true;
+      this.terrainGeo.computeVertexNormals();
+      this.terrainNormalsPending = false;
+    }
+
+    if (this.plazaRingMesh) {
+      this.plazaRingMesh.visible = true;
+    }
+
+    this.domeInitMatrices.forEach((mats, inst) => {
+      for (let k = 0; k < mats.length; k++) {
+        inst.setMatrixAt(k, mats[k]);
+      }
+      inst.instanceMatrix.needsUpdate = true;
+    });
+    for (let i = 0; i < this.domeDishMounts.length; i++) {
+      this.domeDishMounts[i].visible = true;
+    }
+    if (this.beaconGroup) {
+      this.beaconGroup.visible = true;
+    }
+    for (let mIdx = 0; mIdx < this.propInstMeshes.length; mIdx++) {
+      const pm = this.propInstMeshes[mIdx];
+      const mats = this.propInitMatrices[mIdx];
+      if (!mats) continue;
+      for (let k = 0; k < mats.length; k++) {
+        pm.setMatrixAt(k, mats[k]);
+      }
+      pm.instanceMatrix.needsUpdate = true;
+    }
+    for (let i = 0; i < this.staticColliders.length; i++) {
+      const snap = this.initialColliderSnapshots[i];
+      if (snap) {
+        this.staticColliders[i].radius = snap.radius;
+        this.staticColliders[i].topY = snap.topY;
       }
     }
+    for (let i = 0; i < this.destructibles.length; i++) {
+      const s = this.destructibles[i];
+      s.hp = s.maxHp;
+      s.glassBroken = false;
+      s.destroyed = false;
+    }
+
+    this.weaponFx.clearAllDynamicFx();
+    this.grappleRemainingSec = 0;
+    this.grappleVisualTimer = 0;
+    this.grappleTargetNpcIdx = -1;
+    if (this.repulsorCharging) {
+      this.repulsorCharging = false;
+      this.repulsorChargeSec = 0;
+      if (this.lastReportedRepulsorCharge !== 0) {
+        this.lastReportedRepulsorCharge = 0;
+        this.callbacks.onRepulsorChargeChange?.(0);
+      }
+    }
+
+    for (let i = 0; i < this.people.length; i++) {
+      const p = this.people[i];
+      p.combat = createColonistCombatState(100);
+      this.panicStatesScratch[i] = p.combat;
+      p.burnPuffAccum = 0;
+      p.root.visible = true;
+      p.headGroup.visible = true;
+      p.leftArmPivot.visible = true;
+      p.rightArmPivot.visible = true;
+      p.torsoMat.color.setHex(0xffffff);
+      p.torsoMat.emissiveIntensity = 0;
+      p.physics.frozenTimer = 0;
+      p.iceBlock.visible = false;
+      resolveAgent2DCollisions(p.pos, COLONIST_RADIUS, this.staticColliders);
+      const gy = this.groundHeightAt(p.pos.x, p.pos.y);
+      p.physics = createNpcPhysicsState(p.pos.x, gy, p.pos.y, p.facingYaw);
+      p.root.position.set(p.pos.x, gy, p.pos.y);
+      p.bodyPivot.position.y = 0.85;
+      p.bodyPivot.rotation.set(0, 0, 0);
+      p.leftArmPivot.rotation.set(0, 0, 0);
+      p.rightArmPivot.rotation.set(0, 0, 0);
+      p.leftLegPivot.rotation.set(0, 0, 0);
+      p.rightLegPivot.rotation.set(0, 0, 0);
+      p.headGroup.rotation.set(0, 0, 0);
+      const pc = this.personColliders[i];
+      if (pc) {
+        pc.x = p.pos.x;
+        pc.z = p.pos.y;
+        pc.radius = COLONIST_RADIUS;
+        pc.baseY = gy;
+        pc.topY = gy + 1.75;
+      }
+    }
+    this.emitColonyStats();
     this.syncDataset();
   }
 
@@ -2776,7 +3860,6 @@ export class SurfaceWorldEngine {
     if (now - this.lastFireMs < spec.cooldownSec * 1000) return false;
     this.lastFireMs = now;
 
-    // Aim ray: live mouse cursor NDC on PC, center crosshair (0,0) on Mobile or F key
     if (useCursorNdc) {
       this.raycaster.setFromCamera(this.aimPointerNdc, this.camera);
     } else {
@@ -2793,8 +3876,22 @@ export class SurfaceWorldEngine {
 
     if (this.activeWeapon === 'pulse-blaster') {
       this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.05, _boltOrigin);
-      this.weaponFx.spawnPulseBolt(_boltOrigin, _boltDir, spec.impulse, spec.radius, 0x38bdf8, 52);
-      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.14);
+      const hit = this.castSurfaceShotRay(this.camera.position, _boltDir, spec.radius);
+      _rayEnd.set(hit.hitX, hit.hitY, hit.hitZ);
+      _pelletDir.subVectors(_rayEnd, _boltOrigin).normalize();
+      this.weaponFx.spawnPulseBolt(_boltOrigin, _pelletDir, 0, 0.55, 0x38bdf8, 92);
+
+      if ((hit.kind === 'head' || hit.kind === 'body') && hit.npcIdx >= 0) {
+        _hitPos.set(hit.hitX, hit.hitY, hit.hitZ);
+        this.damageColonist(hit.npcIdx, 42, _hitPos, _boltDir, false, true, spec.impulse, 4.2);
+      } else if (hit.kind === 'structure') {
+        this.damageStructuresAt(hit.hitX, hit.hitZ, 2.2, 28);
+        this.weaponFx.spawnRing(hit.hitX, hit.hitY, hit.hitZ, 0x38bdf8, 0.2, 1.3, 0.25, 0.85);
+      } else if (hit.kind === 'ground') {
+        this.weaponFx.spawnRing(hit.hitX, hit.hitY, hit.hitZ, 0x38bdf8, 0.2, 1.2, 0.24, 0.72);
+      }
+      this.triggerPanicAround(hit.hitX, hit.hitZ, 18);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.12);
       playWeaponSfx('pulse-blaster');
       this.syncDataset();
       return true;
@@ -2802,26 +3899,365 @@ export class SurfaceWorldEngine {
 
     if (this.activeWeapon === 'scatter-shot') {
       this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.05, _boltOrigin);
-      const orthoUp = new THREE.Vector3().crossVectors(_camRight, _boltDir).normalize();
-      for (let k = 0; k < 7; k++) {
-        const angle = (k / 7) * Math.PI * 2 + Math.random() * 0.35;
-        const spread = k === 0 ? 0.015 : 0.07 + Math.random() * 0.065;
-        const pelletDir = _boltDir
-          .clone()
+      _orthoUp.crossVectors(_camRight, _boltDir).normalize();
+      const dmgByNpc = new Float32Array(this.people.length);
+      const hitXByNpc = new Float32Array(this.people.length);
+      const hitYByNpc = new Float32Array(this.people.length);
+      const hitZByNpc = new Float32Array(this.people.length);
+
+      for (let k = 0; k < 8; k++) {
+        const angle = (k / 8) * Math.PI * 2 + Math.random() * 0.35;
+        const spread = k === 0 ? 0.012 : 0.055 + Math.random() * 0.06;
+        _pelletDir
+          .copy(_boltDir)
           .addScaledVector(_camRight, Math.cos(angle) * spread)
-          .addScaledVector(orthoUp, Math.sin(angle) * spread * 0.75)
+          .addScaledVector(_orthoUp, Math.sin(angle) * spread * 0.72)
           .normalize();
+        const hit = this.castSurfaceShotRay(this.camera.position, _pelletDir, spec.radius);
+        _rayEnd.set(hit.hitX, hit.hitY, hit.hitZ);
+        _hitDir.subVectors(_rayEnd, _boltOrigin).normalize();
         this.weaponFx.spawnPulseBolt(
           _boltOrigin,
-          pelletDir,
-          spec.impulse,
-          spec.radius,
+          _hitDir,
+          0,
+          0.45,
           0xfbbf24,
-          56 + Math.random() * 10
+          86 + Math.random() * 14
         );
+        if ((hit.kind === 'head' || hit.kind === 'body') && hit.npcIdx >= 0) {
+          const idx = hit.npcIdx;
+          const distFalloff = Math.max(0.35, 1 - hit.dist / (spec.radius * 1.15));
+          const pelletDmg = Math.round(28 * distFalloff);
+          dmgByNpc[idx] += pelletDmg;
+          hitXByNpc[idx] = hit.hitX;
+          if (hit.kind === 'head' || hitYByNpc[idx] === 0) {
+            hitYByNpc[idx] = hit.hitY;
+          }
+          hitZByNpc[idx] = hit.hitZ;
+        } else if (hit.kind === 'structure') {
+          this.damageStructuresAt(hit.hitX, hit.hitZ, 2.6, 26);
+          this.weaponFx.spawnRing(hit.hitX, hit.hitY, hit.hitZ, 0xfbbf24, 0.2, 1.4, 0.24, 0.8);
+        } else if (hit.kind === 'ground') {
+          this.weaponFx.spawnRing(hit.hitX, hit.hitY, hit.hitZ, 0xfbbf24, 0.18, 1.1, 0.22, 0.68);
+        }
       }
+
+      for (let i = 0; i < this.people.length; i++) {
+        if (dmgByNpc[i] > 0) {
+          _hitPos.set(hitXByNpc[i], hitYByNpc[i], hitZByNpc[i]);
+          this.damageColonist(i, dmgByNpc[i], _hitPos, _boltDir, false, true, spec.impulse, 5.4);
+        }
+      }
+      this.triggerPanicAround(this.playerPos.x, this.playerPos.z, 26);
       this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.34);
       playWeaponSfx('scatter-shot');
+      this.syncDataset();
+      return true;
+    }
+
+    if (this.activeWeapon === 'flamethrower') {
+      this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.0, _boltOrigin);
+      this.weaponFx.spawnFlamePuff(_boltOrigin, _boltDir, 16, 0.42, 2.2);
+      this.weaponFx.spawnFlamePuff(_boltOrigin, _boltDir, 12.5, 0.34, 1.75);
+      if (now - this.lastFlameSfxMs >= 165) {
+        this.lastFlameSfxMs = now;
+        playWeaponSfx('flamethrower');
+      }
+
+      const coneDist = spec.radius;
+      for (let i = 0; i < this.people.length; i++) {
+        const p = this.people[i];
+        if (p.combat.gibbed || !p.combat.alive) continue;
+        const dx = p.pos.x - this.playerPos.x;
+        const dy = p.root.position.y + 0.95 - this.camera.position.y;
+        const dz = p.pos.y - this.playerPos.z;
+        const dist = Math.hypot(dx, dy, dz);
+        if (dist > coneDist || dist < 0.4) continue;
+        const dot = (dx * _boltDir.x + dy * _boltDir.y + dz * _boltDir.z) / dist;
+        if (dot >= 0.74) {
+          p.combat.burnTimer = Math.max(p.combat.burnTimer, 5.5);
+          p.physics.frozenTimer = 0;
+          p.iceBlock.visible = false;
+          _hitPos.set(p.pos.x, p.root.position.y + 0.95, p.pos.y);
+          this.damageColonist(i, 9, _hitPos, _boltDir, false, false, 0, 0, false);
+        }
+      }
+      const flameFrontX = this.playerPos.x + _boltDir.x * 7.5;
+      const flameFrontZ = this.playerPos.z + _boltDir.z * 7.5;
+      this.damageStructuresAt(flameFrontX, flameFrontZ, 5.2, 16);
+      this.triggerPanicAround(flameFrontX, flameFrontZ, 20);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.05);
+      this.syncDataset();
+      return true;
+    }
+
+    if (this.activeWeapon === 'sticky-c4') {
+      const hit = this.castSurfaceShotRay(this.camera.position, _boltDir, spec.radius);
+      let attachIdx = -1;
+      if ((hit.kind === 'head' || hit.kind === 'body') && hit.npcIdx >= 0) {
+        attachIdx = hit.npcIdx;
+        const target = this.people[attachIdx];
+        _hitPos.set(target.pos.x, target.root.position.y + 0.96, target.pos.y);
+        target.combat.panicTimer = Math.max(target.combat.panicTimer, 6.0);
+        const dx = target.pos.x - this.playerPos.x;
+        const dz = target.pos.y - this.playerPos.z;
+        const d = Math.hypot(dx, dz) || 1;
+        target.combat.panicDirX = dx / d;
+        target.combat.panicDirZ = dz / d;
+      } else if (hit.kind === 'structure' || hit.kind === 'ground') {
+        _hitPos.set(hit.hitX, hit.hitY, hit.hitZ);
+      } else {
+        const fx = this.playerPos.x + _boltDir.x * 12;
+        const fz = this.playerPos.z + _boltDir.z * 12;
+        _hitPos.set(fx, this.groundHeightAt(fx, fz) + 0.14, fz);
+      }
+      this.weaponFx.plantStickyC4(_hitPos, attachIdx);
+      this.weaponFx.spawnRing(_hitPos.x, _hitPos.y + 0.1, _hitPos.z, 0xef4444, 0.2, 1.3, 0.28, 0.85);
+      playWeaponSfx('c4-plant');
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.09);
+      this.emitColonyStats();
+      this.syncDataset();
+      return true;
+    }
+
+    if (this.activeWeapon === 'bounce-cannon') {
+      this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.05, _boltOrigin);
+      this.weaponFx.spawnRicochetDisc(_boltOrigin, _boltDir, spec.impulse, spec.radius);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.16);
+      playWeaponSfx('bounce-cannon');
+      this.syncDataset();
+      return true;
+    }
+
+    if (this.activeWeapon === 'grapple-hook') {
+      this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.05, _boltOrigin);
+      let bestNpcDist = spec.radius;
+      let hitNpcIdx = -1;
+      for (let i = 0; i < this.people.length; i++) {
+        const p = this.people[i];
+        if (p.combat.gibbed) continue;
+        const px = p.pos.x - _boltOrigin.x;
+        const py = p.root.position.y + 0.95 - _boltOrigin.y;
+        const pz = p.pos.y - _boltOrigin.z;
+        const proj = px * _boltDir.x + py * _boltDir.y + pz * _boltDir.z;
+        if (proj < 1.2 || proj > bestNpcDist) continue;
+        const perpSq = px * px + py * py + pz * pz - proj * proj;
+        if (perpSq < 1.65 * 1.65) {
+          bestNpcDist = proj;
+          hitNpcIdx = i;
+        }
+      }
+
+      if (hitNpcIdx >= 0) {
+        const target = this.people[hitNpcIdx];
+        target.physics.x = target.pos.x;
+        target.physics.z = target.pos.y;
+        target.physics.y = Math.max(
+          target.root.position.y,
+          this.groundHeightAt(target.pos.x, target.pos.y)
+        );
+        target.physics.bodyYaw = target.facingYaw;
+        const pull = computeGrapplePull(
+          target.physics.x,
+          target.physics.y,
+          target.physics.z,
+          this.playerPos.x,
+          this.playerPos.y + 0.8,
+          this.playerPos.z,
+          spec.impulse,
+          1.8,
+          5.6
+        );
+        triggerNpcRagdoll(
+          target.physics,
+          pull.vx,
+          Math.max(4.5, pull.vy),
+          pull.vz,
+          (hitNpcIdx * 0.37) % 1
+        );
+        this.ragdollsTotal++;
+        this.grappleTargetNpcIdx = hitNpcIdx;
+        this.grappleVisualTimer = 0.32;
+        this.grappleRemainingSec = 0;
+        this.weaponFx.spawnRing(
+          target.physics.x,
+          target.physics.y + 0.9,
+          target.physics.z,
+          0x2dd4bf,
+          0.25,
+          2.0,
+          0.3,
+          0.88
+        );
+        playWeaponSfx('grapple-hook');
+        playWeaponSfx('grapple-reel');
+        this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.14);
+        this.syncDataset();
+        return true;
+      }
+
+      let bestDist = spec.radius;
+      let hitWallY = 0;
+      let hitStructure = false;
+      for (let i = 0; i < this.staticColliders.length; i++) {
+        const c = this.staticColliders[i];
+        if (c.radius <= 0.01) continue;
+        const rx = c.x - this.camera.position.x;
+        const rz = c.z - this.camera.position.z;
+        const dHorizSq = _boltDir.x * _boltDir.x + _boltDir.z * _boltDir.z;
+        if (dHorizSq < 1e-4) continue;
+        const tProj = (rx * _boltDir.x + rz * _boltDir.z) / dHorizSq;
+        if (tProj < 2.2 || tProj > bestDist) continue;
+        const hitX = this.camera.position.x + _boltDir.x * tProj;
+        const hitY = this.camera.position.y + _boltDir.y * tProj;
+        const hitZ = this.camera.position.z + _boltDir.z * tProj;
+        if (hitY < c.baseY || hitY > c.topY + 0.5) continue;
+        const perpSq = (hitX - c.x) * (hitX - c.x) + (hitZ - c.z) * (hitZ - c.z);
+        if (perpSq <= (c.radius + 0.65) * (c.radius + 0.65)) {
+          bestDist = Math.max(2.2, tProj - c.radius * 0.6);
+          hitWallY = hitY;
+          hitStructure = true;
+        }
+      }
+
+      let ax = this.camera.position.x + _boltDir.x * bestDist;
+      let az = this.camera.position.z + _boltDir.z * bestDist;
+      let ay = hitStructure ? hitWallY : this.groundHeightAt(ax, az) + 0.6;
+      if (!hitStructure && _boltDir.y < -0.04) {
+        const planeY = this.groundHeightAt(this.playerPos.x, this.playerPos.z);
+        const tGround = THREE.MathUtils.clamp(
+          (planeY - this.camera.position.y) / _boltDir.y,
+          3.2,
+          spec.radius
+        );
+        ax = this.camera.position.x + _boltDir.x * tGround;
+        az = this.camera.position.z + _boltDir.z * tGround;
+        ay = this.groundHeightAt(ax, az) + 0.4;
+      }
+      const maxR = this.isGasGiant ? 30 : 51;
+      const rDist = Math.hypot(ax, az);
+      if (rDist > maxR) {
+        ax = (ax / rDist) * maxR;
+        az = (az / rDist) * maxR;
+        ay = this.groundHeightAt(ax, az) + 0.6;
+      }
+
+      this.grappleAnchor.set(ax, ay, az);
+      this.grappleRemainingSec = 0.72;
+      this.grappleVisualTimer = 0.72;
+      this.grappleTargetNpcIdx = -1;
+      this.isGrounded = false;
+      this.weaponFx.spawnRing(ax, ay, az, 0x2dd4bf, 0.3, 2.2, 0.35, 0.92);
+      playWeaponSfx('grapple-hook');
+      playWeaponSfx('grapple-reel');
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.12);
+      this.syncDataset();
+      return true;
+    }
+
+    if (this.activeWeapon === 'arc-taser') {
+      this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.1, _boltOrigin);
+      let bestDist = spec.radius;
+      let hitIdx = -1;
+      for (let i = 0; i < this.people.length; i++) {
+        const p = this.people[i];
+        if (p.combat.gibbed || !p.combat.alive) continue;
+        const px = p.pos.x - _boltOrigin.x;
+        const py = p.root.position.y + 0.95 - _boltOrigin.y;
+        const pz = p.pos.y - _boltOrigin.z;
+        const proj = px * _boltDir.x + py * _boltDir.y + pz * _boltDir.z;
+        if (proj < 0.6 || proj > bestDist) continue;
+        const perpSq = px * px + py * py + pz * pz - proj * proj;
+        if (perpSq < 2.1 * 2.1) {
+          bestDist = proj;
+          hitIdx = i;
+        }
+      }
+
+      playWeaponSfx('arc-taser');
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.14);
+
+      if (hitIdx >= 0) {
+        const candidates: ChainTargetCandidate[] = [];
+        for (let i = 0; i < this.people.length; i++) {
+          const p = this.people[i];
+          if (p.combat.gibbed || !p.combat.alive) continue;
+          candidates.push({
+            id: i,
+            x: p.pos.x,
+            y: p.root.position.y + 0.95,
+            z: p.pos.y,
+            frozen: p.physics.frozenTimer > 0,
+          });
+        }
+        const chain = computeChainLightningTargets(candidates, hitIdx, 4, 9.5, 4.0);
+        this.arcStartScratch.copy(_boltOrigin);
+        for (let k = 0; k < chain.length; k++) {
+          const idx = chain[k];
+          const target = this.people[idx];
+          const wasFrozen = target.physics.frozenTimer > 0;
+          this.arcEndScratch.set(target.pos.x, target.root.position.y + 1.0, target.pos.y);
+          this.weaponFx.spawnLightningArc(
+            this.arcStartScratch,
+            this.arcEndScratch,
+            wasFrozen ? 0x67e8f9 : 0x93c5fd
+          );
+          this.arcStartScratch.copy(this.arcEndScratch);
+
+          const joltAng = k * 1.9 + this.elapsedTime * 7;
+          _hitDir
+            .set(
+              _boltDir.x * 0.55 + Math.cos(joltAng) * 0.45,
+              0.42,
+              _boltDir.z * 0.55 + Math.sin(joltAng) * 0.45
+            )
+            .normalize();
+          this.damageColonist(
+            idx,
+            52,
+            this.arcEndScratch,
+            _hitDir,
+            false,
+            true,
+            spec.impulse * (wasFrozen ? 1.5 : 1.0),
+            (wasFrozen ? 9.2 : 6.0) + k * 0.5
+          );
+          this.weaponFx.spawnRing(
+            target.pos.x,
+            target.root.position.y + 0.9,
+            target.pos.y,
+            wasFrozen ? 0x67e8f9 : 0x60a5fa,
+            0.25,
+            wasFrozen ? 2.8 : 1.9,
+            0.28,
+            0.9
+          );
+        }
+      } else {
+        this.arcEndScratch.copy(_boltOrigin).addScaledVector(_boltDir, 15);
+        const gy = this.groundHeightAt(this.arcEndScratch.x, this.arcEndScratch.z);
+        if (this.arcEndScratch.y < gy + 0.15) this.arcEndScratch.y = gy + 0.15;
+        this.weaponFx.spawnLightningArc(_boltOrigin, this.arcEndScratch, 0x93c5fd);
+        this.weaponFx.spawnRing(
+          this.arcEndScratch.x,
+          this.arcEndScratch.y,
+          this.arcEndScratch.z,
+          0x60a5fa,
+          0.25,
+          1.7,
+          0.26,
+          0.8
+        );
+      }
+      this.syncDataset();
+      return true;
+    }
+
+    if (this.activeWeapon === 'mini-nuke') {
+      this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.15, _boltOrigin);
+      this.weaponFx.spawnMiniNuke(_boltOrigin, _boltDir, spec.impulse, spec.radius);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.36);
+      playWeaponSfx('mini-nuke');
       this.syncDataset();
       return true;
     }
@@ -2847,59 +4283,6 @@ export class SurfaceWorldEngine {
       return true;
     }
 
-    if (this.activeWeapon === 'gravity-wave') {
-      const feetY = this.playerPos.y - EYE_HEIGHT + 0.14;
-      this.weaponFx.spawnRing(
-        this.playerPos.x,
-        feetY,
-        this.playerPos.z,
-        0xf59e0b,
-        0.65,
-        spec.radius,
-        0.78,
-        0.95
-      );
-      this.weaponFx.spawnRing(
-        this.playerPos.x,
-        feetY + 0.72,
-        this.playerPos.z,
-        0xfde68a,
-        0.55,
-        spec.radius * 0.88,
-        0.66,
-        0.82
-      );
-      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.42);
-      playWeaponSfx('gravity-wave');
-
-      for (let i = 0; i < this.people.length; i++) {
-        const p = this.people[i];
-        const dx = p.pos.x - this.playerPos.x;
-        const dz = p.pos.y - this.playerPos.z;
-        const dist = Math.hypot(dx, dz);
-        if (dist <= spec.radius) {
-          const nx = dist > 0.01 ? dx / dist : Math.cos(i);
-          const nz = dist > 0.01 ? dz / dist : Math.sin(i);
-          const falloff = 1 - (dist / spec.radius) * 0.42;
-          const speed = spec.impulse * falloff;
-          p.physics.x = p.pos.x;
-          p.physics.z = p.pos.y;
-          p.physics.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
-          p.physics.bodyYaw = p.facingYaw;
-          triggerNpcRagdoll(
-            p.physics,
-            nx * speed,
-            6.2 + falloff * 4.4,
-            nz * speed,
-            (i * 0.43) % 1
-          );
-          this.ragdollsTotal++;
-        }
-      }
-      this.syncDataset();
-      return true;
-    }
-
     if (this.activeWeapon === 'vortex-gun') {
       this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 2.4, _boltOrigin);
       this.weaponFx.spawnVortexOrb(_boltOrigin, _boltDir, spec.radius, spec.impulse);
@@ -2916,6 +4299,7 @@ export class SurfaceWorldEngine {
       let hitTarget: AnimatedPerson | null = null;
       for (let i = 0; i < this.people.length; i++) {
         const p = this.people[i];
+        if (p.combat.gibbed || !p.combat.alive) continue;
         const px = p.pos.x - _boltOrigin.x;
         const py = p.root.position.y + 0.95 - _boltOrigin.y;
         const pz = p.pos.y - _boltOrigin.z;
@@ -2928,11 +4312,13 @@ export class SurfaceWorldEngine {
         }
       }
 
-      const endPoint = _boltOrigin.clone().addScaledVector(_boltDir, bestDist);
-      this.weaponFx.spawnCryoBeam(_boltOrigin, endPoint);
+      _rayEnd.copy(_boltOrigin).addScaledVector(_boltDir, bestDist);
+      this.weaponFx.spawnCryoBeam(_boltOrigin, _rayEnd);
       playWeaponSfx('cryo-beam');
 
       if (hitTarget) {
+        hitTarget.combat.burnTimer = 0;
+        hitTarget.torsoMat.emissiveIntensity = 0;
         hitTarget.physics.x = hitTarget.pos.x;
         hitTarget.physics.z = hitTarget.pos.y;
         hitTarget.physics.y = Math.max(
@@ -2944,7 +4330,7 @@ export class SurfaceWorldEngine {
           hitTarget.physics,
           _boltDir.x * spec.impulse,
           _boltDir.z * spec.impulse,
-          4.5
+          5.0
         );
         hitTarget.iceBlock.visible = true;
         this.bumpsTotal++;
@@ -2965,86 +4351,14 @@ export class SurfaceWorldEngine {
       return true;
     }
 
-    if (this.activeWeapon === 'meteor-strike') {
-      // Intersect aim ray with approximate plaza height plane (or 16m ahead if looking up)
-      const planeY = this.groundHeightAt(this.playerPos.x, this.playerPos.z);
-      let targetX = this.playerPos.x + _boltDir.x * 14;
-      let targetZ = this.playerPos.z + _boltDir.z * 14;
-      if (_boltDir.y < -0.05) {
-        const tGround = THREE.MathUtils.clamp(
-          (planeY - this.camera.position.y) / _boltDir.y,
-          3.5,
-          32
-        );
-        targetX = this.camera.position.x + _boltDir.x * tGround;
-        targetZ = this.camera.position.z + _boltDir.z * tGround;
-      }
-      const targetY = this.groundHeightAt(targetX, targetZ);
-      this.weaponFx.spawnSkyMeteor(
-        new THREE.Vector3(targetX, targetY, targetZ),
-        spec.radius,
-        spec.impulse
-      );
-      this.weaponFx.spawnRing(targetX, targetY + 0.08, targetZ, 0xfb923c, 0.4, spec.radius * 0.55, 0.44, 0.72);
-      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.16);
-      playWeaponSfx('meteor-strike');
-      this.syncDataset();
-      return true;
-    }
-
-    // Force Shove (Repulsor): sweeping directional blast straight ahead along aim
-    _camForward.copy(_boltDir);
-    _camForward.y = 0;
-    if (_camForward.lengthSq() < 0.0001) _camForward.set(0, 0, -1);
-    _camForward.normalize();
-
-    const waveX = this.playerPos.x + _camForward.x * 3.0;
-    const waveZ = this.playerPos.z + _camForward.z * 3.0;
-    this.weaponFx.spawnRing(
-      waveX,
-      this.playerPos.y - 0.55,
-      waveZ,
-      0xf43f5e,
-      0.5,
-      spec.radius * 0.72,
-      0.52,
-      0.92
-    );
-    this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.34);
-    playWeaponSfx('force-shove');
-
-    for (let i = 0; i < this.people.length; i++) {
-      const p = this.people[i];
-      const dx = p.pos.x - this.playerPos.x;
-      const dz = p.pos.y - this.playerPos.z;
-      const dist = Math.hypot(dx, dz);
-      if (dist <= spec.radius && dist > 0.01) {
-        const dot = (dx / dist) * _camForward.x + (dz / dist) * _camForward.z;
-        if (dot > 0.2 || dist < 2.6) {
-          const falloff = 1 - (dist / spec.radius) * 0.35;
-          p.physics.x = p.pos.x;
-          p.physics.z = p.pos.y;
-          p.physics.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
-          p.physics.bodyYaw = p.facingYaw;
-          triggerNpcRagdoll(
-            p.physics,
-            _camForward.x * spec.impulse * falloff + (dx / dist) * 2.5,
-            5.4 + falloff * 3.6,
-            _camForward.z * spec.impulse * falloff + (dz / dist) * 2.5,
-            (i * 0.61) % 1
-          );
-          this.ragdollsTotal++;
-        }
-      }
-    }
-    this.syncDataset();
-    return true;
+    return false;
   }
 
   private handleVortexPull = (orbPos: THREE.Vector3, radius: number, dt: number): void => {
     let anyNewlyPulled = false;
     for (let i = 0; i < this.people.length; i++) {
       const p = this.people[i];
+      if (p.combat.gibbed) continue;
       const wasWalking = p.physics.mode === 'walk' || p.physics.mode === 'bumped';
       if (wasWalking) {
         p.physics.x = p.pos.x;
@@ -3072,41 +4386,77 @@ export class SurfaceWorldEngine {
     }
   };
 
+  private handleExplosiveBlast(
+    center: THREE.Vector3,
+    radius: number,
+    impulse: number,
+    baseDamage: number
+  ): void {
+    let hitAny = false;
+    for (let i = 0; i < this.people.length; i++) {
+      const p = this.people[i];
+      if (p.combat.gibbed) continue;
+      const dx = p.pos.x - center.x;
+      const dz = p.pos.y - center.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist <= radius) {
+        const falloff = 1 - (dist / radius) * 0.45;
+        const nx = dist > 0.05 ? dx / dist : Math.cos(i);
+        const nz = dist > 0.05 ? dz / dist : Math.sin(i);
+        _hitPos.set(p.pos.x, p.root.position.y + 0.95, p.pos.y);
+        _hitDir.set(nx, 0.52, nz).normalize();
+        if (p.combat.alive) {
+          this.damageColonist(
+            i,
+            Math.round(baseDamage * falloff),
+            _hitPos,
+            _hitDir,
+            true,
+            true,
+            impulse * falloff,
+            7.4 + falloff * 5.0
+          );
+        } else {
+          p.physics.x = p.pos.x;
+          p.physics.z = p.pos.y;
+          p.physics.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
+          triggerNpcRagdoll(
+            p.physics,
+            nx * impulse * falloff,
+            7.2 + falloff * 5.2,
+            nz * impulse * falloff,
+            (i * 0.47) % 1
+          );
+        }
+        hitAny = true;
+      }
+    }
+    this.triggerPanicAround(center.x, center.z, radius + 18);
+    if (hitAny) {
+      this.syncDataset();
+    }
+  }
+
+  private handleVortexDetonate = (
+    center: THREE.Vector3,
+    radius: number,
+    impulse: number
+  ): void => {
+    this.carveCraterAt(center.x, center.z, 7.5, 1.35, 0.72);
+    this.damageStructuresAt(center.x, center.z, radius * 0.85, 95);
+    this.handleExplosiveBlast(center, radius, impulse, 130);
+    this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.58);
+    playWeaponSfx('vortex-detonate');
+  };
+
   private handleRadialExplosion = (
     center: THREE.Vector3,
     radius: number,
     impulse: number
   ): void => {
-    let launchedAny = false;
-    for (let i = 0; i < this.people.length; i++) {
-      const p = this.people[i];
-      const dx = p.pos.x - center.x;
-      const dz = p.pos.y - center.z;
-      const dist = Math.hypot(dx, dz);
-      if (dist <= radius) {
-        const falloff = 1 - (dist / radius) * 0.4;
-        const nx = dist > 0.05 ? dx / dist : Math.cos(i);
-        const nz = dist > 0.05 ? dz / dist : Math.sin(i);
-        p.physics.x = p.pos.x;
-        p.physics.z = p.pos.y;
-        p.physics.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
-        p.physics.bodyYaw = p.facingYaw;
-        triggerNpcRagdoll(
-          p.physics,
-          nx * impulse * falloff,
-          7.2 + falloff * 5.2,
-          nz * impulse * falloff,
-          (i * 0.47) % 1
-        );
-        this.ragdollsTotal++;
-        launchedAny = true;
-      }
-    }
+    this.handleExplosiveBlast(center, radius, impulse, 120);
     this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.55);
     playWeaponSfx('meteor-impact');
-    if (launchedAny) {
-      this.syncDataset();
-    }
   };
 
   private handleAntiGravLift = (center: THREE.Vector3, radius: number, dt: number): void => {
@@ -3115,6 +4465,7 @@ export class SurfaceWorldEngine {
     let liftedNew = false;
     for (let i = 0; i < this.people.length; i++) {
       const p = this.people[i];
+      if (p.combat.gibbed) continue;
       const wasRagdoll = p.physics.mode === 'ragdoll';
       if (!wasRagdoll) {
         p.physics.x = p.pos.x;
@@ -3147,10 +4498,10 @@ export class SurfaceWorldEngine {
     impulse: number,
     splashRadius: number
   ): boolean => {
-    // Check direct hit on any colonist
     let directHit = false;
     for (let i = 0; i < this.people.length; i++) {
       const p = this.people[i];
+      if (p.combat.gibbed) continue;
       const dx = pos.x - p.pos.x;
       const dz = pos.z - p.pos.y;
       const py = p.root.position.y;
@@ -3160,11 +4511,11 @@ export class SurfaceWorldEngine {
       }
     }
 
-    // Check hit against static structures (biodomes, beacon, boulders, monument)
     let hitWall = false;
     if (!directHit) {
       for (let i = 0; i < this.staticColliders.length; i++) {
         const c = this.staticColliders[i];
+        if (c.radius <= 0.01) continue;
         if (pos.y < c.baseY || pos.y > c.topY) continue;
         const dx = pos.x - c.x;
         const dz = pos.z - c.z;
@@ -3176,8 +4527,8 @@ export class SurfaceWorldEngine {
     }
 
     if (!directHit && !hitWall) return false;
+    if (impulse <= 0) return true;
 
-    // Apply radial kinetic blast to every colonist within splashRadius!
     const vLen = Math.max(0.01, Math.hypot(vel.x, vel.z));
     const vxDir = vel.x / vLen;
     const vzDir = vel.z / vLen;
@@ -3185,6 +4536,7 @@ export class SurfaceWorldEngine {
 
     for (let i = 0; i < this.people.length; i++) {
       const p = this.people[i];
+      if (p.combat.gibbed) continue;
       const dx = p.pos.x - pos.x;
       const dz = p.pos.y - pos.z;
       const dist = Math.hypot(dx, dz);
@@ -3214,17 +4566,107 @@ export class SurfaceWorldEngine {
     return true;
   };
 
+  private handleDiscBounce = (): void => {
+    playWeaponSfx('disc-ricochet');
+  };
+
+  private handleMiniNukeDetonate = (
+    center: THREE.Vector3,
+    radius: number,
+    impulse: number
+  ): void => {
+    this.carveCraterAt(center.x, center.z, 17, 3.4, 1.0);
+    this.damageStructuresAt(center.x, center.z, radius, 240);
+    this.handleExplosiveBlast(center, radius, impulse, 190);
+    this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.85);
+    playWeaponSfx('mini-nuke-detonate');
+  };
+
+  private checkSurfaceDiscNpcHit = (
+    pos: THREE.Vector3,
+    vel: THREE.Vector3,
+    impulse: number,
+    splashRadius: number
+  ): boolean => {
+    let hitAny = false;
+    const vLen = Math.max(0.01, Math.hypot(vel.x, vel.z));
+    const vxDir = vel.x / vLen;
+    const vzDir = vel.z / vLen;
+    for (let i = 0; i < this.people.length; i++) {
+      const p = this.people[i];
+      if (p.combat.gibbed) continue;
+      const dx = p.pos.x - pos.x;
+      const dz = p.pos.y - pos.z;
+      const py = p.root.position.y;
+      if (dx * dx + dz * dz < 1.18 * 1.18 && pos.y >= py - 0.25 && pos.y <= py + 2.0) {
+        hitAny = true;
+        break;
+      }
+    }
+    if (!hitAny) return false;
+    this.damageStructuresAt(pos.x, pos.z, 2.5, 24);
+    for (let i = 0; i < this.people.length; i++) {
+      const p = this.people[i];
+      if (p.combat.gibbed) continue;
+      const dx = p.pos.x - pos.x;
+      const dz = p.pos.y - pos.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist <= splashRadius) {
+        const falloff = 1 - (dist / splashRadius) * 0.4;
+        const nx = dist > 0.05 ? dx / dist : vxDir;
+        const nz = dist > 0.05 ? dz / dist : vzDir;
+        _hitPos.set(p.pos.x, pos.y, p.pos.y);
+        _hitDir.set(nx * 0.55 + vxDir * 0.65, 0.36, nz * 0.55 + vzDir * 0.65).normalize();
+        if (p.combat.alive) {
+          this.damageColonist(
+            i,
+            Math.round(64 * falloff),
+            _hitPos,
+            _hitDir,
+            false,
+            true,
+            impulse * falloff,
+            6.2 + falloff * 3.4
+          );
+        } else {
+          p.physics.x = p.pos.x;
+          p.physics.z = p.pos.y;
+          p.physics.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
+          triggerNpcRagdoll(
+            p.physics,
+            _hitDir.x * impulse * falloff,
+            6.2,
+            _hitDir.z * impulse * falloff,
+            (i * 0.57) % 1
+          );
+        }
+      }
+    }
+    this.syncDataset();
+    return true;
+  };
+
   public setMovePadInput(forward: number, right: number): void {
     this.padForward = THREE.MathUtils.clamp(forward, -1, 1);
     this.padRight = THREE.MathUtils.clamp(right, -1, 1);
   }
 
+  public setJetpackHeld(held: boolean): void {
+    this.jetpackBtnHeld = held;
+    if (held && this.isGrounded && !this.jetpackState.lockedOut && this.jetpackState.fuel > 0.05) {
+      this.verticalVel = 5.4;
+      this.isGrounded = false;
+      this.airborneSec = 0.2;
+      playWeaponSfx('jetpack-thrust');
+    }
+  }
+
   public triggerJump(): void {
     if (!this.isGrounded) return;
     const gFactor = THREE.MathUtils.clamp(this.planet.surfaceGravityG, 0.32, 2.2);
-    // Low-gravity worlds feel playfully floatier
     this.verticalVel = 6.8 + (1.0 - Math.min(1.0, gFactor)) * 2.4;
     this.isGrounded = false;
+    this.airborneSec = 0;
     playWeaponSfx('jump');
   }
 
@@ -3267,7 +4709,28 @@ export class SurfaceWorldEngine {
     const forward = THREE.MathUtils.clamp(keyForward + this.padForward, -1, 1);
     const right = THREE.MathUtils.clamp(keyRight + this.padRight, -1, 1);
 
-    if (Math.abs(forward) > 0.02 || Math.abs(right) > 0.02) {
+    if (this.grappleRemainingSec > 0) {
+      this.grappleRemainingSec = Math.max(0, this.grappleRemainingSec - dt);
+      const pull = computeGrapplePull(
+        this.playerPos.x,
+        this.playerPos.y,
+        this.playerPos.z,
+        this.grappleAnchor.x,
+        this.grappleAnchor.y + 1.4,
+        this.grappleAnchor.z,
+        25,
+        2.8,
+        2.8
+      );
+      if (pull.arrived || this.grappleRemainingSec <= 0) {
+        this.grappleRemainingSec = 0;
+        this.grappleVisualTimer = 0;
+      } else {
+        this.playerVel.set(pull.vx, 0, pull.vz);
+        this.verticalVel = pull.vy;
+        this.isGrounded = false;
+      }
+    } else if (Math.abs(forward) > 0.02 || Math.abs(right) > 0.02) {
       this.camera.getWorldDirection(_camForward);
       _camForward.y = 0;
       if (_camForward.lengthSq() < 0.0001) _camForward.set(0, 0, -1);
@@ -3322,29 +4785,107 @@ export class SurfaceWorldEngine {
       : 0;
     const floorEyeY = groundY + EYE_HEIGHT + bob;
 
-    // If the player walks off a raised plinth/boulder, transition into gravity fall
-    if (this.isGrounded && this.playerPos.y - floorEyeY > 0.35) {
-      this.isGrounded = false;
-    }
-
-    if (!this.isGrounded) {
-      const gFactor = THREE.MathUtils.clamp(this.planet.surfaceGravityG, 0.32, 2.2);
-      const gravity = 15.5 * (0.45 + gFactor * 0.55);
-      this.verticalVel -= gravity * dt;
-      this.playerPos.y += this.verticalVel * dt;
-      if (this.playerPos.y <= floorEyeY) {
-        if (this.verticalVel < -2.2) {
-          playWeaponSfx('land-impact');
-        }
-        this.playerPos.y = floorEyeY;
-        this.verticalVel = 0;
-        this.isGrounded = true;
+    if (this.landingDropSec > 0) {
+      this.landingDropSec = Math.max(0, this.landingDropSec - dt);
+      const t = 1 - this.landingDropSec / 0.65;
+      const easeOut = 1 - Math.pow(1 - t, 3);
+      this.playerPos.y = floorEyeY + (1 - easeOut) * 7.2;
+      this.verticalVel = 0;
+      this.isGrounded = this.landingDropSec <= 0;
+      if (this.landingDropSec <= 0) {
+        playWeaponSfx('land-impact');
       }
     } else {
-      this.playerPos.y += (floorEyeY - this.playerPos.y) * Math.min(1, dt * 14);
+      if (this.isGrounded && this.playerPos.y - floorEyeY > 0.35) {
+        this.isGrounded = false;
+        this.airborneSec = 0.16;
+      }
+
+      const gFactor = THREE.MathUtils.clamp(this.planet.surfaceGravityG, 0.32, 2.2);
+      const gravity = 15.5 * (0.45 + gFactor * 0.55);
+      if (!this.isGrounded) {
+        this.airborneSec += dt;
+      } else {
+        this.airborneSec = 0;
+      }
+
+      const spaceHeld = this.pressedKeys.has('Space');
+      const jetWant =
+        this.jetpackBtnHeld || (spaceHeld && !this.isGrounded && this.airborneSec >= 0.14);
+      const jpStep = stepJetpack(this.jetpackState, jetWant, this.isGrounded, dt, gravity);
+
+      if (!this.isGrounded) {
+        if (jpStep.accelY > 0) {
+          this.verticalVel = Math.min(15.5, this.verticalVel + (jpStep.accelY - gravity) * dt);
+          this.jetpackFlameAccum += dt;
+          if (this.jetpackFlameAccum >= 0.05) {
+            this.jetpackFlameAccum = 0;
+            _jetExhaustOrigin.set(
+              this.playerPos.x,
+              this.playerPos.y - EYE_HEIGHT + 0.35,
+              this.playerPos.z
+            );
+            this.weaponFx.spawnFlamePuff(_jetExhaustOrigin, _jetExhaustDir, 7.5, 0.24, 0.82, true);
+          }
+          const nowJet = performance.now();
+          if (nowJet - this.jetpackSfxMs >= 145) {
+            this.jetpackSfxMs = nowJet;
+            playWeaponSfx('jetpack-thrust');
+          }
+        } else {
+          this.verticalVel -= gravity * dt;
+        }
+        this.playerPos.y += this.verticalVel * dt;
+        const maxCeilingY = floorEyeY + 46;
+        if (this.playerPos.y > maxCeilingY) {
+          this.playerPos.y = maxCeilingY;
+          if (this.verticalVel > 0) this.verticalVel = 0;
+        }
+        if (this.playerPos.y <= floorEyeY) {
+          if (this.verticalVel < -2.2) {
+            playWeaponSfx('land-impact');
+          }
+          this.playerPos.y = floorEyeY;
+          this.verticalVel = 0;
+          this.isGrounded = true;
+          this.airborneSec = 0;
+        }
+      } else {
+        this.playerPos.y += (floorEyeY - this.playerPos.y) * Math.min(1, dt * 14);
+      }
+
+      if (
+        Math.abs(this.jetpackState.fuel - this.lastReportedJetpackFuel) >= 0.015 ||
+        this.jetpackState.active !== this.lastReportedJetpackActive
+      ) {
+        this.lastReportedJetpackFuel = this.jetpackState.fuel;
+        this.lastReportedJetpackActive = this.jetpackState.active;
+        this.callbacks.onJetpackFuelChange?.(
+          this.jetpackState.fuel,
+          this.jetpackState.active
+        );
+      }
     }
 
     this.camera.position.copy(this.playerPos);
+
+    if (this.grappleRemainingSec > 0) {
+      this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 0.9, _boltOrigin);
+      this.weaponFx.setGrappleTether(true, _boltOrigin, this.grappleAnchor);
+    } else if (this.grappleVisualTimer > 0 && this.grappleTargetNpcIdx >= 0) {
+      this.grappleVisualTimer = Math.max(0, this.grappleVisualTimer - dt);
+      const npc = this.people[this.grappleTargetNpcIdx];
+      if (npc && this.grappleVisualTimer > 0) {
+        this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 0.9, _boltOrigin);
+        this.arcEndScratch.set(npc.pos.x, npc.root.position.y + 0.95, npc.pos.y);
+        this.weaponFx.setGrappleTether(true, _boltOrigin, this.arcEndScratch);
+      } else {
+        this.grappleTargetNpcIdx = -1;
+        this.weaponFx.setGrappleTether(false);
+      }
+    } else {
+      this.weaponFx.setGrappleTether(false);
+    }
 
     const nowMs = performance.now();
     if (nowMs - this.lastDatasetPushMs >= 150) {
@@ -3460,7 +5001,12 @@ export class SurfaceWorldEngine {
     const velocities = new Float32Array(count * 3);
 
     const isLava = s === 'lava';
-    const isIce = s === 'ice' || s === 'uranus' || s === 'neptune' || s === 'subneptune';
+    const isIce =
+      Boolean(this.arrival?.frozenOcean) ||
+      s === 'ice' ||
+      s === 'uranus' ||
+      s === 'neptune' ||
+      s === 'subneptune';
     const isArid = s === 'mars' || s === 'venus';
     const isAirless = sky.atmosphereDensity < 0.1;
 
@@ -3564,8 +5110,39 @@ export class SurfaceWorldEngine {
     if (this.skyUniforms) {
       this.skyUniforms.uTime.value = this.elapsedTime;
     }
+    if (this.fluidUniforms) {
+      this.fluidUniforms.uTime.value = this.elapsedTime;
+    }
+    if (this.skyPulsarGroup) {
+      this.skyPulsarGroup.rotation.y += deltaSec * 2.8;
+    }
     this.updateAtmosphereParticles(Math.min(deltaSec, 0.05));
-    if (this.activeWeapon !== 'none') {
+    if (this.terrainNormalsPending && this.terrainGeo && now - this.lastTerrainNormalMs >= 90) {
+      this.terrainGeo.computeVertexNormals();
+      this.lastTerrainNormalMs = now;
+      this.terrainNormalsPending = false;
+    }
+
+    if (this.repulsorCharging) {
+      this.repulsorChargeSec += Math.min(deltaSec, 0.05);
+      const frac = Math.min(1, this.repulsorChargeSec / 0.35);
+      if (
+        Math.abs(frac - this.lastReportedRepulsorCharge) >= 0.02 ||
+        (frac === 1 && this.lastReportedRepulsorCharge < 1)
+      ) {
+        this.lastReportedRepulsorCharge = frac;
+        this.callbacks.onRepulsorChargeChange?.(frac);
+      }
+      if (this.repulsorChargeSec >= 0.7) {
+        this.releaseRepulsor();
+      }
+    }
+
+    if (
+      this.activeWeapon !== 'none' &&
+      this.activeWeapon !== 'force-shove' &&
+      this.activeWeapon !== 'sticky-c4'
+    ) {
       const pointerLocked =
         typeof document !== 'undefined' &&
         document.pointerLockElement === this.renderer?.domElement;
@@ -3576,14 +5153,23 @@ export class SurfaceWorldEngine {
       }
     }
     this.updatePeople(deltaSec);
+    const gFactor = THREE.MathUtils.clamp(this.planet.surfaceGravityG, 0.32, 2.2);
+    const gravityAccel = 15.5 * (0.45 + gFactor * 0.55);
     this.weaponFx.update(
       Math.min(deltaSec, 0.05),
       (x, z) => this.groundHeightAt(x, z),
       this.checkSurfaceBoltHit,
       this.handleVortexPull,
+      this.handleVortexDetonate,
       this.handleRadialExplosion,
-      this.handleRadialExplosion,
-      this.handleAntiGravLift
+      this.handleAntiGravLift,
+      this.staticColliders,
+      this.isGasGiant ? 31 : 52,
+      gravityAccel,
+      this.handleDiscBounce,
+      this.handleMiniNukeDetonate,
+      this.checkSurfaceDiscNpcHit,
+      this.getNpcAttachPos
     );
     this.updateSummitPlume(deltaSec);
     const vmYawDelta = wrapAngleDelta(this.yaw - this.prevVmYaw);
@@ -3682,7 +5268,9 @@ export class SurfaceWorldEngine {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
     if (e.code === 'Space') {
       e.preventDefault();
-      this.triggerJump();
+      if (!e.repeat) {
+        this.triggerJump();
+      }
     } else if (e.code === 'Tab') {
       e.preventDefault();
       this.togglePointerLock();
@@ -3691,9 +5279,19 @@ export class SurfaceWorldEngine {
       playWeaponSfx('planet-restore');
       this.resetColonists();
       return;
-    } else if (e.key >= '1' && e.key <= '8') {
+    } else if (e.key === 'c' || e.key === 'C') {
+      const curIdx = SURFACE_WEAPON_CATEGORIES.findIndex((c) => c.id === this.activeCategory);
+      const nextCat =
+        SURFACE_WEAPON_CATEGORIES[(curIdx + 1) % SURFACE_WEAPON_CATEGORIES.length];
+      if (nextCat) {
+        this.activeCategory = nextCat.id;
+        playWeaponSfx('ui-click');
+        this.callbacks.onCategorySelect?.(nextCat.id);
+      }
+      return;
+    } else if (e.key >= '1' && e.key <= '4') {
       const idx = Number(e.key) - 1;
-      const w = SURFACE_WEAPONS[idx];
+      const w = getSurfaceWeaponsByCategory(this.activeCategory)[idx];
       if (w) {
         this.callbacks.onWeaponSelect?.(w.id);
       }
@@ -3701,10 +5299,22 @@ export class SurfaceWorldEngine {
     } else if (e.key === '0' || e.key === '`') {
       this.callbacks.onWeaponSelect?.('none');
       return;
+    } else if (e.key === 'g' || e.key === 'G') {
+      if (this.weaponFx.getPlantedC4Count() > 0) {
+        e.preventDefault();
+        this.detonateStickyC4();
+      }
+      return;
     } else if (e.code === 'KeyF') {
       e.preventDefault();
-      this.isKeyFiring = true;
-      this.fireActiveWeapon(false);
+      if (!e.repeat && this.activeWeapon === 'force-shove') {
+        this.repulsorCharging = true;
+        this.repulsorChargeSec = 0;
+        this.repulsorChargeUseCursor = false;
+      } else if (!e.repeat || (this.activeWeapon !== 'force-shove' && this.activeWeapon !== 'sticky-c4')) {
+        this.isKeyFiring = true;
+        this.fireActiveWeapon(false);
+      }
     }
     this.pressedKeys.add(e.code);
   };
@@ -3712,17 +5322,29 @@ export class SurfaceWorldEngine {
   private handleKeyUp = (e: KeyboardEvent): void => {
     if (e.code === 'KeyF') {
       this.isKeyFiring = false;
+      if (this.repulsorCharging) {
+        this.releaseRepulsor();
+      }
     }
     this.pressedKeys.delete(e.code);
   };
 
   private handleWindowBlur = (): void => {
     this.pressedKeys.clear();
+    this.jetpackBtnHeld = false;
     this.padForward = 0;
     this.padRight = 0;
     this.isMouseFiring = false;
     this.isButtonFiring = false;
     this.isKeyFiring = false;
+    if (this.repulsorCharging) {
+      this.repulsorCharging = false;
+      this.repulsorChargeSec = 0;
+      if (this.lastReportedRepulsorCharge !== 0) {
+        this.lastReportedRepulsorCharge = 0;
+        this.callbacks.onRepulsorChargeChange?.(0);
+      }
+    }
     this.activePointers.clear();
     this.dragMode = 'none';
   };
@@ -3752,11 +5374,31 @@ export class SurfaceWorldEngine {
     if (isPointerLocked) {
       if (e.button === 0 && this.activeWeapon !== 'none') {
         this.aimPointerNdc.set(0, 0);
-        this.isMouseFiring = true;
-        this.fireActiveWeapon(false);
+        if (this.activeWeapon === 'force-shove') {
+          this.repulsorCharging = true;
+          this.repulsorChargeSec = 0;
+          this.repulsorChargeUseCursor = false;
+        } else {
+          this.isMouseFiring = true;
+          this.fireActiveWeapon(false);
+        }
       } else if (e.button === 2) {
-        document.exitPointerLock?.();
+        if (this.activeWeapon === 'sticky-c4' && this.weaponFx.getPlantedC4Count() > 0) {
+          this.detonateStickyC4();
+        } else {
+          document.exitPointerLock?.();
+        }
       }
+      return;
+    }
+
+    if (
+      this.activeWeapon === 'sticky-c4' &&
+      e.pointerType === 'mouse' &&
+      e.button === 2 &&
+      this.weaponFx.getPlantedC4Count() > 0
+    ) {
+      this.detonateStickyC4();
       return;
     }
 
@@ -3770,12 +5412,17 @@ export class SurfaceWorldEngine {
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
 
-      // PC armed weapon: Left-click immediately shoots & holds continuous fire along cursor ray!
       if (this.activeWeapon !== 'none' && e.pointerType === 'mouse' && e.button === 0) {
         this.updateAimNdc(e);
-        this.isMouseFiring = true;
         this.dragMode = 'none';
-        this.fireActiveWeapon(true);
+        if (this.activeWeapon === 'force-shove') {
+          this.repulsorCharging = true;
+          this.repulsorChargeSec = 0;
+          this.repulsorChargeUseCursor = true;
+        } else {
+          this.isMouseFiring = true;
+          this.fireActiveWeapon(true);
+        }
         return;
       }
 
@@ -3886,6 +5533,13 @@ export class SurfaceWorldEngine {
     if (wasMouseFiring) {
       this.isMouseFiring = false;
     }
+    const wasChargingRepulsor =
+      this.repulsorCharging &&
+      e.pointerType === 'mouse' &&
+      (e.button === 0 || e.type === 'pointercancel');
+    if (wasChargingRepulsor) {
+      this.releaseRepulsor();
+    }
 
     if (document.pointerLockElement === this.renderer.domElement) {
       return;
@@ -3932,6 +5586,10 @@ export class SurfaceWorldEngine {
       const idx = hits[0].object.userData?.personIndex as number | undefined;
       if (idx !== undefined && this.people[idx]) {
         const person = this.people[idx];
+        if (!person.combat.alive || person.combat.gibbed) {
+          this.callbacks.onSelectPerson(null);
+          return;
+        }
         person.waveTimer = 4.5;
         playWeaponSfx('colonist-greet');
         this.callbacks.onSelectPerson(person.info);

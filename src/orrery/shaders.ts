@@ -23,6 +23,16 @@ export interface PlanetSurfaceShaderUniforms {
   uCrackLevel: { value: number };
   uDamageMap: { value: THREE.Texture | null };
   uHasDamageMap: { value: number };
+  uIonCharge: { value: number };
+  uCloudBurn: { value: number };
+  uInfectionOrigin: { value: THREE.Vector3 };
+  uInfectionRadius: { value: number };
+  uSplitPlane: { value: THREE.Vector3 };
+  uSplitGap: { value: number };
+  uGasStrip: { value: number };
+  uMoonCount: { value: number };
+  uMoonShadowPos: { value: THREE.Vector3[] };
+  uMoonShadowRad: { value: number[] };
 }
 
 export interface PlanetCloudShaderUniforms {
@@ -30,6 +40,10 @@ export interface PlanetCloudShaderUniforms {
   uPlanetCenter: { value: THREE.Vector3 };
   uPlanetRadius: { value: number };
   uApproach: { value: number };
+  uCloudBurn: { value: number };
+  uMoonCount: { value: number };
+  uMoonShadowPos: { value: THREE.Vector3[] };
+  uMoonShadowRad: { value: number[] };
 }
 
 export interface PlanetAtmosphereHandle {
@@ -42,6 +56,7 @@ export interface PlanetAtmosphereHandle {
     uPlanetRadius: { value: number };
     uAtmoRadius: { value: number };
     uApproach: { value: number };
+    uIonCharge: { value: number };
   };
 }
 
@@ -52,10 +67,13 @@ export interface PlanetaryRingHandle {
     uOpacity: { value: number };
     uPlanetCenter: { value: THREE.Vector3 };
     uPlanetRadius: { value: number };
+    uRingDamageMap: { value: THREE.Texture | null };
+    uHasRingDamage: { value: number };
+    uRingDispersal: { value: number };
   };
 }
 
-const GLSL_NOISE_3D = /* glsl */ `
+const GLSL_NOISE_3D = `
   float oHash3(vec3 p) {
     p = fract(p * 0.3183099 + vec3(0.11, 0.17, 0.23));
     p *= 17.0;
@@ -134,21 +152,21 @@ const GLSL_NOISE_3D = /* glsl */ `
   }
 `;
 
-/**
- * Animated stellar photosphere with 3D procedural turbulent plasma granulation,
- * convective cells, sunspots, and realistic limb darkening.
- */
 export function createStarSurfaceMaterial(
   coreHex: string,
   surfaceHex: string,
-  coronaHex: string
+  coronaHex: string,
+  starRadius = 176.0
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
+      uStarRadius: { value: Math.max(1.0, starRadius) },
       uCoreColor: { value: new THREE.Color(coreHex) },
       uSurfaceColor: { value: new THREE.Color(surfaceHex) },
       uCoronaColor: { value: new THREE.Color(coronaHex) },
+      uInstability: { value: 0 },
+      uRemnant: { value: 0 },
     },
     vertexShader: `
       varying vec3 vNormal;
@@ -165,9 +183,12 @@ export function createStarSurfaceMaterial(
     `,
     fragmentShader: `
       uniform float uTime;
+      uniform float uStarRadius;
       uniform vec3 uCoreColor;
       uniform vec3 uSurfaceColor;
       uniform vec3 uCoronaColor;
+      uniform float uInstability;
+      uniform float uRemnant;
 
       varying vec3 vNormal;
       varying vec3 vPos;
@@ -187,24 +208,51 @@ export function createStarSurfaceMaterial(
       }
 
       void main() {
-        vec3 p = vPos * 4.8;
-        float t = uTime * 0.22;
+        float sCamAlt = length(cameraPosition) / max(1.0, uStarRadius);
+        float sNear = smoothstep(3.2, 1.04, sCamAlt);
+        vec3 p = vPos * (4.8 + uInstability * 3.2);
+        float t = uTime * (0.22 + uInstability * 1.35 + uRemnant * 2.2);
         float n1 = fbm(p + vec3(t, -t * 0.6, t * 0.4));
         float n2 = fbm(p * 2.1 - vec3(t * 0.8, t * 0.5, -t * 0.3) + n1 * 1.4);
         float granulation = clamp(n1 * 0.55 + n2 * 0.55, 0.0, 1.0);
 
+        if (sNear > 0.01 && uRemnant < 0.5) {
+          float superGran = oNoise3(vPos * 34.0 + vec3(t * 1.1, -t * 0.7, t * 0.5));
+          float spicule = oNoise3(vPos * 96.0 - vec3(t * 1.8, t * 1.2, -t * 0.9));
+          float cellEdge = 1.0 - abs(superGran * 2.0 - 1.0);
+          granulation = clamp(
+            granulation + (superGran - 0.5) * 0.28 * sNear + (spicule - 0.5) * 0.24 * sNear + pow(cellEdge, 3.0) * 0.16 * sNear,
+            0.0,
+            1.0
+          );
+        }
+
         float spotMask = smoothstep(0.24, 0.36, n1);
 
         float ndotv = clamp(dot(normalize(vNormal), normalize(vViewDir)), 0.0, 1.0);
-        float limb = pow(ndotv, 0.45);
-        float rimGlow = pow(1.0 - ndotv, 2.4);
+        float limb = pow(ndotv, mix(0.45, 0.32, sNear));
+        float rimGlow = pow(1.0 - ndotv, mix(2.4, 1.8, sNear));
 
         vec3 col = mix(uCoronaColor, uSurfaceColor, granulation);
         col = mix(col, uCoreColor, smoothstep(0.52, 0.92, granulation) * (0.45 + 0.55 * limb));
         col *= (0.68 + 0.32 * spotMask);
-        col += uCoronaColor * rimGlow * 0.92;
+        col += uCoronaColor * rimGlow * (0.92 + sNear * 0.65);
 
-        gl_FragColor = vec4(col * 1.42, 1.0);
+        if (uInstability > 0.01) {
+          float rift = smoothstep(0.14, 0.0, oVoronoiEdge(vPos * 5.2 + vec3(t * 0.4)));
+          vec3 plasmaFlare = mix(vec3(2.8, 0.65, 0.12), vec3(1.6, 2.6, 3.6), uInstability);
+          col = mix(col, col * 0.32, smoothstep(0.35, 0.8, n2) * uInstability * 0.55);
+          col += plasmaFlare * rift * uInstability * 1.85;
+        }
+
+        if (uRemnant > 0.01) {
+          float poleJet = smoothstep(0.76, 0.99, abs(vPos.y));
+          vec3 neutronCol = mix(vec3(0.45, 0.78, 1.6), vec3(2.8, 3.2, 4.0), limb * 0.7 + poleJet * 0.85);
+          neutronCol += vec3(0.35, 0.85, 1.8) * rimGlow * 1.8;
+          col = mix(col, neutronCol, uRemnant);
+        }
+
+        gl_FragColor = vec4(col * (1.42 + uInstability * 0.45), 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }
@@ -213,14 +261,13 @@ export function createStarSurfaceMaterial(
   });
 }
 
-/**
- * Additive Fresnel chromosphere shell around a host star.
- */
 export function createStarCoronaShellMaterial(coronaHex: string): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: {
       uColor: { value: new THREE.Color(coronaHex) },
       uTime: { value: 0 },
+      uInstability: { value: 0 },
+      uRemnant: { value: 0 },
     },
     vertexShader: `
       varying vec3 vNormal;
@@ -238,6 +285,8 @@ export function createStarCoronaShellMaterial(coronaHex: string): THREE.ShaderMa
     fragmentShader: `
       uniform vec3 uColor;
       uniform float uTime;
+      uniform float uInstability;
+      uniform float uRemnant;
       varying vec3 vNormal;
       varying vec3 vViewDir;
       varying vec3 vPos;
@@ -245,9 +294,11 @@ export function createStarCoronaShellMaterial(coronaHex: string): THREE.ShaderMa
       void main() {
         float ndotv = max(0.0, dot(normalize(vNormal), normalize(vViewDir)));
         float fresnel = pow(1.0 - ndotv, 3.0);
-        float shimmer = 0.86 + 0.14 * sin(vPos.y * 12.0 + uTime * 1.4) * cos(vPos.x * 10.0 - uTime);
-        float alpha = fresnel * 0.72 * shimmer;
-        gl_FragColor = vec4(uColor * 1.55, alpha);
+        float freq = 12.0 + uInstability * 10.0;
+        float shimmer = 0.86 + (0.14 + uInstability * 0.28) * sin(vPos.y * freq + uTime * (1.4 + uInstability * 5.0)) * cos(vPos.x * 10.0 - uTime * (1.0 + uInstability * 3.0));
+        vec3 baseCol = mix(uColor, vec3(0.55, 0.86, 1.5), clamp(uRemnant + uInstability * 0.35, 0.0, 1.0));
+        float alpha = clamp(fresnel * (0.72 + uInstability * 0.35) * shimmer, 0.0, 0.98);
+        gl_FragColor = vec4(baseCol * (1.55 + uInstability * 0.75), alpha);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }
@@ -281,6 +332,7 @@ export function createAtmosphereMaterial(
     uPlanetRadius: { value: planetRadius },
     uAtmoRadius: { value: atmoRadius },
     uApproach: { value: 0 },
+    uIonCharge: { value: 0 },
   };
 
   const material = new THREE.ShaderMaterial({
@@ -304,6 +356,7 @@ export function createAtmosphereMaterial(
       uniform float uPlanetRadius;
       uniform float uAtmoRadius;
       uniform float uApproach;
+      uniform float uIonCharge;
 
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
@@ -342,13 +395,15 @@ export function createAtmosphereMaterial(
           clamp(terminator * 0.82 + miePhase * 0.58, 0.0, 0.95)
         );
 
+        vec3 ionCol = mix(vec3(0.16, 0.86, 1.0), vec3(0.68, 0.34, 1.0), 0.5 + 0.5 * sin(sampleDir.y * 18.0 + sampleDir.x * 14.0));
+        vec3 finalScatter = mix(scatterCol, ionCol * 1.45, clamp(uIonCharge * 0.85, 0.0, 0.85));
         float alpha = (
-          limbFalloff * (daySide * 0.96 + terminator * 0.56) +
+          limbFalloff * (daySide * 0.96 + terminator * 0.56 + uIonCharge * 0.65) +
           skyDomeFill * (0.018 * insideAtmo + 0.98 * daySide)
-        ) * uIntensity * (0.98 + 0.48 * uApproach);
-        alpha = clamp(alpha, 0.0, 0.94);
+        ) * uIntensity * (0.98 + 0.48 * uApproach + uIonCharge * 0.38);
+        alpha = clamp(alpha, 0.0, 0.95);
 
-        gl_FragColor = vec4(scatterCol * (1.12 + 0.36 * miePhase), alpha);
+        gl_FragColor = vec4(finalScatter * (1.12 + 0.36 * miePhase), alpha);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }
@@ -370,24 +425,37 @@ export function createAtmosphereMaterial(
 export function createPlanetaryRingMaterial(
   ringTex: THREE.Texture,
   opacity: number,
-  planetRadius: number
+  planetRadius: number,
+  ringDamageMap?: THREE.Texture | null
 ): PlanetaryRingHandle {
   const uniforms = {
     uRingTex: { value: ringTex },
     uOpacity: { value: opacity },
     uPlanetCenter: { value: new THREE.Vector3() },
     uPlanetRadius: { value: Math.max(0.1, planetRadius) },
+    uRingDamageMap: { value: ringDamageMap ?? null },
+    uHasRingDamage: { value: ringDamageMap ? 1 : 0 },
+    uRingDispersal: { value: 0 },
   };
 
   const material = new THREE.ShaderMaterial({
     uniforms,
     vertexShader: `
+      uniform float uRingDispersal;
+      uniform float uPlanetRadius;
       varying vec2 vUv;
       varying vec3 vWorldPos;
 
       void main() {
         vUv = uv;
-        vec4 wPos = modelMatrix * vec4(position, 1.0);
+        vec3 p = position;
+        if (uRingDispersal > 0.001) {
+          float scatter = 1.0 + uRingDispersal * (0.75 + 0.55 * sin(uv.y * 56.0 + uv.x * 14.0));
+          p.x *= scatter;
+          p.z *= scatter;
+          p.y += sin(uv.y * 84.0 + uv.x * 9.0) * uRingDispersal * uPlanetRadius * 0.28;
+        }
+        vec4 wPos = modelMatrix * vec4(p, 1.0);
         vWorldPos = wPos.xyz;
         gl_Position = projectionMatrix * viewMatrix * wPos;
       }
@@ -397,6 +465,9 @@ export function createPlanetaryRingMaterial(
       uniform float uOpacity;
       uniform vec3 uPlanetCenter;
       uniform float uPlanetRadius;
+      uniform sampler2D uRingDamageMap;
+      uniform float uHasRingDamage;
+      uniform float uRingDispersal;
 
       varying vec2 vUv;
       varying vec3 vWorldPos;
@@ -405,10 +476,20 @@ export function createPlanetaryRingMaterial(
         vec4 tex = texture2D(uRingTex, vec2(vUv.x, 0.5));
         if (tex.a < 0.005) discard;
 
-        // Subtle radial micro-ringlet modulation close up
+        float carve = 0.0;
+        float edgeHeat = 0.0;
+        if (uHasRingDamage > 0.5) {
+          vec4 rDam = texture2D(uRingDamageMap, vUv);
+          carve = rDam.r;
+          edgeHeat = rDam.g;
+        }
+
+        float intactAlpha = (1.0 - smoothstep(0.22, 0.78, carve)) * max(0.0, 1.0 - uRingDispersal * 0.94);
+        float finalAlpha = clamp(tex.a * uOpacity * intactAlpha, 0.0, 0.98);
+        if (finalAlpha < 0.004 && edgeHeat < 0.04) discard;
+
         float fineBand = 0.92 + 0.08 * sin(vUv.x * 1600.0);
 
-        // Analytical ray-sphere eclipse shadow cast by host planet onto its own rings
         vec3 L = normalize(-vWorldPos);
         vec3 ro = vWorldPos - uPlanetCenter;
         float proj = dot(ro, L);
@@ -418,14 +499,18 @@ export function createPlanetaryRingMaterial(
           eclipse = smoothstep(uPlanetRadius * 0.975, uPlanetRadius * 1.032, dPerp);
         }
 
-        // Ice-crystal phase-angle opposition surge & forward scattering
         vec3 V = normalize(cameraPosition - vWorldPos);
         float cosPhase = dot(-V, L);
         float backScatter = 0.82 + 0.34 * pow(max(0.0, -cosPhase), 2.5);
         float forwardScatter = 0.58 * pow(max(0.0, cosPhase), 4.0);
 
         vec3 lit = tex.rgb * fineBand * (backScatter + forwardScatter) * (0.02 + 0.98 * eclipse);
-        gl_FragColor = vec4(lit, clamp(tex.a * uOpacity, 0.0, 0.98));
+        if (edgeHeat > 0.02) {
+          vec3 glowEdge = mix(vec3(2.4, 0.65, 0.12), vec3(0.9, 2.0, 2.8), 0.25);
+          lit += glowEdge * edgeHeat * 1.45;
+          finalAlpha = max(finalAlpha, edgeHeat * 0.65);
+        }
+        gl_FragColor = vec4(lit, clamp(finalAlpha, 0.0, 0.98));
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
       }
@@ -487,10 +572,27 @@ export function enhancePlanetSurfaceMaterial(
     uCrackLevel: { value: 0 },
     uDamageMap: { value: opts.damageMap ?? null },
     uHasDamageMap: { value: opts.damageMap ? 1 : 0 },
+    uIonCharge: { value: 0 },
+    uCloudBurn: { value: 0 },
+    uInfectionOrigin: { value: new THREE.Vector3(0, 1, 0) },
+    uInfectionRadius: { value: 0 },
+    uSplitPlane: { value: new THREE.Vector3(0.34, 0.88, 0.33) },
+    uSplitGap: { value: 0 },
+    uGasStrip: { value: 0 },
+    uMoonCount: { value: 0 },
+    uMoonShadowPos: {
+      value: [
+        new THREE.Vector3(),
+        new THREE.Vector3(),
+        new THREE.Vector3(),
+        new THREE.Vector3(),
+      ],
+    },
+    uMoonShadowRad: { value: [0, 0, 0, 0] },
   };
 
   material.customProgramCacheKey = () =>
-    `orrery-planet-v3-${opts.isWaterWorld ? 'w' : 'd'}-${opts.isGasGiant ? 'g' : 'r'}-${opts.atmoHex ? 'a' : 'v'}-${opts.cloudMap ? 'c' : 'n'}-${opts.cityLightsMap ? 'l' : 'n'}-${opts.ringTex ? 'k' : 'n'}`;
+    `orrery-planet-v7-${opts.isWaterWorld ? 'w' : 'd'}-${opts.isGasGiant ? 'g' : 'r'}-${opts.atmoHex ? 'a' : 'v'}-${opts.cloudMap ? 'c' : 'n'}-${opts.cityLightsMap ? 'l' : 'n'}-${opts.ringTex ? 'k' : 'n'}`;
 
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
@@ -501,6 +603,8 @@ export function enhancePlanetSurfaceMaterial(
         `#include <common>
         uniform float uPlanetRadius;
         uniform vec3 uPlanetCenter;
+        uniform vec3 uSplitPlane;
+        uniform float uSplitGap;
         varying vec3 vObjDir;
         varying vec3 vWorldPos;
         varying vec3 vWorldNormal;
@@ -513,10 +617,19 @@ export function enhancePlanetSurfaceMaterial(
         `#include <begin_vertex>
         vObjDir = position / max(0.01, uPlanetRadius);
         vPlanetUv = uv;
-        vec4 oWorldPos = modelMatrix * vec4(position, 1.0);
+        if (uSplitGap > 0.001) {
+          vec3 oUnitPos = normalize(position);
+          vec3 oNormPlane = normalize(uSplitPlane);
+          float oSideDist = dot(oUnitPos, oNormPlane);
+          float oSideSign = oSideDist >= 0.0 ? 1.0 : -1.0;
+          float oSeamPinch = smoothstep(0.15, 0.0, abs(oSideDist));
+          transformed += oNormPlane * (oSideSign * uSplitGap * uPlanetRadius);
+          transformed -= oUnitPos * (oSeamPinch * uSplitGap * uPlanetRadius * 0.32);
+        }
+        vec4 oWorldPos = modelMatrix * vec4(transformed, 1.0);
         vWorldPos = oWorldPos.xyz;
         vWorldNormal = normalize(mat3(modelMatrix) * normal);
-        vOrreryViewPos = (modelViewMatrix * vec4(position, 1.0)).xyz;
+        vOrreryViewPos = (modelViewMatrix * vec4(transformed, 1.0)).xyz;
         vec3 oSunWorld = length(uPlanetCenter) > 0.01 ? normalize(-uPlanetCenter) : vec3(0.0, 0.0, 1.0);
         vLocalSunDir = normalize(oSunWorld * mat3(modelMatrix));`
       );
@@ -547,6 +660,16 @@ export function enhancePlanetSurfaceMaterial(
         uniform float uCrackLevel;
         uniform sampler2D uDamageMap;
         uniform float uHasDamageMap;
+        uniform float uIonCharge;
+        uniform float uCloudBurn;
+        uniform vec3 uInfectionOrigin;
+        uniform float uInfectionRadius;
+        uniform vec3 uSplitPlane;
+        uniform float uSplitGap;
+        uniform float uGasStrip;
+        uniform int uMoonCount;
+        uniform vec3 uMoonShadowPos[4];
+        uniform float uMoonShadowRad[4];
         varying vec3 vObjDir;
         varying vec3 vWorldPos;
         varying vec3 vWorldNormal;
@@ -605,13 +728,13 @@ export function enhancePlanetSurfaceMaterial(
         }
         diffuseColor.rgb = clamp(diffuseColor.rgb * (1.0 + oGrit), 0.0, 1.32);
 
-        // Apply crisp fragment-level damage mask (charred obsidian craters, ejecta rims, frost coastlines)
         if (uHasDamageMap > 0.5) {
           if (oDamScorch > 0.01) {
             float oCharMask = smoothstep(0.05, 0.75, oDamScorch + (oMicro - 0.5) * 0.14);
-            diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.045, 0.038, 0.035), oCharMask * 0.88);
+            vec3 oScarCol = uIsGasGiant > 0.5 ? vec3(0.09, 0.04, 0.14) : vec3(0.045, 0.038, 0.035);
+            diffuseColor.rgb = mix(diffuseColor.rgb, oScarCol, oCharMask * (uIsGasGiant > 0.5 ? 0.72 : 0.88));
           }
-          if (oDamRim > 0.02) {
+          if (oDamRim > 0.02 && uIsGasGiant < 0.5) {
             diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.42, 0.39, 0.36), clamp(oDamRim * 0.45, 0.0, 0.45));
           }
           if (oDamFrost > 0.01) {
@@ -619,6 +742,11 @@ export function enhancePlanetSurfaceMaterial(
             vec3 oGlacial = mix(vec3(0.72, 0.91, 0.99), vec3(0.94, 0.98, 1.0), oMicro);
             diffuseColor.rgb = mix(diffuseColor.rgb, oGlacial, oFrostMask * 0.92);
           }
+        }
+        if (uIsGasGiant > 0.5 && uGasStrip > 0.01) {
+          float oSwirl = oFbm2(vec3(vObjDir.x * 4.2 + uTime * 0.38, vObjDir.y * 11.0, vObjDir.z * 4.2 - uTime * 0.28));
+          float oTear = smoothstep(0.86 - uGasStrip * 0.68, 0.96 - uGasStrip * 0.52, oSwirl);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.08, 0.03, 0.07), oTear * 0.82);
         }`
       )
       .replace(
@@ -695,7 +823,6 @@ export function enhancePlanetSurfaceMaterial(
           totalEmissiveRadiance += oBlackbodyHeat(oHeatVal);
         }
 
-        // Shader-driven Voronoi tectonic fissure crack network under critical structural damage
         if (uCrackLevel > 0.005) {
           vec3 oCrackWarp = vObjDir * 5.4 + vec3(oNoise3(vObjDir * 13.0) - 0.5) * 0.34;
           float oVEdge = oVoronoiEdge(oCrackWarp);
@@ -705,6 +832,47 @@ export function enhancePlanetSurfaceMaterial(
           vec3 oFissureCol = mix(vec3(1.45, 0.28, 0.03), vec3(3.2, 2.15, 0.85), oDeepCore);
           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.04, 0.03, 0.03), smoothstep(oCrackWidth * 1.4, oCrackWidth * 0.5, oVEdge) * 0.8);
           totalEmissiveRadiance += oFissureCol * oFissure * (0.45 + 0.85 * uCrackLevel);
+        }
+
+        if (uIonCharge > 0.01) {
+          float oArcNoise = oNoise3(vObjDir * 18.0 + vec3(uTime * 2.4, -uTime * 1.9, uTime * 1.3));
+          float oIonArc = smoothstep(0.76, 0.94, oArcNoise) * uIonCharge;
+          float oIonWash = (0.18 + 0.45 * oNoise3(vObjDir * 7.5 - vec3(0.0, uTime * 0.9, 0.0))) * uIonCharge;
+          vec3 oIonTint = mix(vec3(0.14, 0.82, 1.0), vec3(0.66, 0.32, 1.0), oArcNoise);
+          totalEmissiveRadiance += oIonTint * (oIonArc * 2.2 + oIonWash * 0.35);
+        }
+
+        if (uInfectionRadius > 0.01) {
+          vec3 oUnit = normalize(vObjDir);
+          float oAng = acos(clamp(dot(oUnit, normalize(uInfectionOrigin)), -1.0, 1.0));
+          float oJitter = (oNoise3(oUnit * 11.0 + vec3(uTime * 0.18)) - 0.5) * 0.24;
+          float oEdgeDist = uInfectionRadius - (oAng + oJitter);
+          if (oEdgeDist > -0.06) {
+            float oInfMask = smoothstep(-0.04, 0.08, oEdgeDist);
+            float oHex = oVoronoiEdge(oUnit * 16.0);
+            float oCircuit = smoothstep(0.11, 0.0, oHex);
+            float oFront = exp(-pow(oEdgeDist * 14.0, 2.0));
+            diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.14, 0.12, 0.20), oInfMask * 0.92);
+            vec3 oGooCol = mix(vec3(0.55, 0.22, 0.95), vec3(0.88, 0.78, 1.0), oCircuit);
+            totalEmissiveRadiance += oGooCol * (oCircuit * oInfMask * 0.95 + oFront * 2.4);
+          }
+        }
+
+        if (uSplitGap > 0.001) {
+          vec3 oUnitS = normalize(vObjDir);
+          float oCutNoise = (oNoise3(oUnitS * 14.0) - 0.5) * 0.055;
+          float oCutDist = abs(dot(oUnitS, normalize(uSplitPlane))) + oCutNoise;
+          float oRimChar = smoothstep(0.18, 0.05, oCutDist);
+          float oSeamGlow = smoothstep(0.13, 0.0, oCutDist);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.04, 0.025, 0.02), oRimChar * 0.88);
+          totalEmissiveRadiance += oBlackbodyHeat(clamp(oSeamGlow * 1.15, 0.0, 1.0)) * (0.9 + uSplitGap * 2.6);
+        }
+
+        if (uIsGasGiant > 0.5 && uGasStrip > 0.02) {
+          float oCoreStorm = oFbm2(vec3(vObjDir.x * 5.2 + uTime * 0.42, vObjDir.y * 10.5, vObjDir.z * 5.2 - uTime * 0.31));
+          float oCoreBleed = smoothstep(0.84 - uGasStrip * 0.62, 0.98 - uGasStrip * 0.45, oCoreStorm);
+          vec3 oCoreHue = mix(vec3(2.2, 0.62, 0.14), vec3(1.15, 2.25, 3.2), uGasStrip * 0.55);
+          totalEmissiveRadiance += oCoreHue * oCoreBleed * uGasStrip * 1.95;
         }`
       )
       .replace(
@@ -732,11 +900,10 @@ export function enhancePlanetSurfaceMaterial(
             );
             float cU = fract(atan(oPRot.z, -oPRot.x) / 6.28318530718);
             float cV = asin(clamp(oPRot.y, -1.0, 1.0)) / 3.14159265359 + 0.5;
-            float cAlpha = texture2D(uCloudMap, vec2(cU, cV)).a;
+            float cAlpha = texture2D(uCloudMap, vec2(cU, cV)).a * max(0.0, 1.0 - uCloudBurn);
             oDirectShadow *= (1.0 - cAlpha * 0.34 * smoothstep(-0.02, 0.22, oSurfNdotL));
           }
 
-          // Analytical planetary ring shadow projection onto Saturn/Uranus cloud tops
           if (uHasRings > 0.5 && oSurfNdotL > -0.08) {
             float rDenom = dot(oSurfSun, uRingNormal);
             if (abs(rDenom) > 1e-4) {
@@ -753,7 +920,24 @@ export function enhancePlanetSurfaceMaterial(
             }
           }
 
-          // Warm amber-red Rayleigh/Mie twilight filtering along terminator
+          if (uMoonCount > 0 && oSurfNdotL > -0.06) {
+            float oSunDist = length(vWorldPos);
+            for (int mi = 0; mi < 4; mi++) {
+              if (mi >= uMoonCount) break;
+              float mRad = uMoonShadowRad[mi];
+              if (mRad <= 0.01) continue;
+              vec3 mVec = uMoonShadowPos[mi] - vWorldPos;
+              float mProj = dot(mVec, oSurfSun);
+              if (mProj > 0.0 && mProj < oSunDist) {
+                float mPerp = length(mVec - oSurfSun * mProj);
+                float umbraR = mRad * 0.84;
+                float penumbraR = min(mRad * 1.92, mRad * 1.45 + mProj * 0.014);
+                float mOcc = 1.0 - smoothstep(umbraR, penumbraR, mPerp);
+                oDirectShadow *= (1.0 - mOcc * 0.88);
+              }
+            }
+          }
+
           if (uAtmoStrength > 0.001) {
             float oTermFilter = exp(-pow((oSurfNdotL - 0.02) * 4.5, 2.0)) * uAtmoStrength;
             vec3 oTermTint = mix(vec3(1.0), vec3(1.22, 0.62, 0.32), clamp(oTermFilter * 0.62, 0.0, 0.78));
@@ -802,23 +986,35 @@ export function enhancePlanetSurfaceMaterial(
   return uniforms;
 }
 
-/**
- * Enhances cloud strata materials with high-frequency 3D GPU fractal wisp detail,
- * crisp dark-side falloff (zero glowing night clouds!), and warm twilight terminator tint.
- */
 export function enhanceCloudLayerMaterial(
   material: THREE.MeshStandardMaterial,
   planetRadius: number,
-  layerTag: string
+  layerTag: string,
+  eclipseSource?: PlanetSurfaceShaderUniforms | null
 ): PlanetCloudShaderUniforms {
   const uniforms: PlanetCloudShaderUniforms = {
     uTime: { value: 0 },
     uPlanetCenter: { value: new THREE.Vector3() },
     uPlanetRadius: { value: Math.max(0.1, planetRadius) },
     uApproach: { value: 0 },
+    uCloudBurn: { value: 0 },
+    uMoonCount: eclipseSource ? eclipseSource.uMoonCount : { value: 0 },
+    uMoonShadowPos: eclipseSource
+      ? eclipseSource.uMoonShadowPos
+      : {
+          value: [
+            new THREE.Vector3(),
+            new THREE.Vector3(),
+            new THREE.Vector3(),
+            new THREE.Vector3(),
+          ],
+        },
+    uMoonShadowRad: eclipseSource
+      ? eclipseSource.uMoonShadowRad
+      : { value: [0, 0, 0, 0] },
   };
 
-  material.customProgramCacheKey = () => `orrery-cloud-billow-v2-${layerTag}`;
+  material.customProgramCacheKey = () => `orrery-cloud-billow-v5-${layerTag}`;
 
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
@@ -849,6 +1045,10 @@ export function enhanceCloudLayerMaterial(
         uniform vec3 uPlanetCenter;
         uniform float uPlanetRadius;
         uniform float uApproach;
+        uniform float uCloudBurn;
+        uniform int uMoonCount;
+        uniform vec3 uMoonShadowPos[4];
+        uniform float uMoonShadowRad[4];
         varying vec3 vCloudObjDir;
         varying vec3 vCloudWorldPos;
         varying vec3 vCloudWorldNorm;
@@ -858,14 +1058,15 @@ export function enhanceCloudLayerMaterial(
         '#include <map_fragment>',
         `#include <map_fragment>
         float oCloudNdotL = 1.0;
+        float oCloudEclipse = 1.0;
         {
           float cAlt = length(cameraPosition - uPlanetCenter) / max(0.01, uPlanetRadius);
           float cNear = cAlt < 2.2 ? smoothstep(2.2, 1.015, cAlt) : 0.0;
           vec3 cP = vCloudObjDir * 28.0 + vec3(uTime * 0.025, 0.0, -uTime * 0.015);
           float billow = oFbm2(cP);
           float fineWisp = cAlt < 2.2 ? oNoise3(cP * 11.5 + vec3(0.0, uTime * 0.02, 0.0)) * cNear : 0.0;
-          float cloudDensity = billow * 0.66 + fineWisp * 0.24 + diffuseColor.a * 0.38;
-          float carvedAlpha = smoothstep(0.54, 0.86, cloudDensity);
+          float cloudDensity = billow * 0.66 + fineWisp * 0.24 + diffuseColor.a * 0.38 - uCloudBurn * 0.72;
+          float carvedAlpha = smoothstep(0.54, 0.86, cloudDensity) * max(0.0, 1.0 - uCloudBurn * 0.92);
           float diveBoost = cAlt < 1.02 ? mix(1.0, 1.48, smoothstep(1.0085, 1.0055, cAlt)) : 1.0;
           vec3 cV = normalize(cameraPosition - vCloudWorldPos);
           vec3 cN = normalize(vCloudWorldNorm);
@@ -874,12 +1075,31 @@ export function enhanceCloudLayerMaterial(
 
           vec3 cL = normalize(-vCloudWorldPos);
           oCloudNdotL = dot(cN, cL);
+          if (uMoonCount > 0 && oCloudNdotL > -0.06) {
+            float cSunDist = length(vCloudWorldPos);
+            for (int mi = 0; mi < 4; mi++) {
+              if (mi >= uMoonCount) break;
+              float mRad = uMoonShadowRad[mi];
+              if (mRad <= 0.01) continue;
+              vec3 mVec = uMoonShadowPos[mi] - vCloudWorldPos;
+              float mProj = dot(mVec, cL);
+              if (mProj > 0.0 && mProj < cSunDist) {
+                float mPerp = length(mVec - cL * mProj);
+                float umbraR = mRad * 0.84;
+                float penumbraR = min(mRad * 1.92, mRad * 1.45 + mProj * 0.014);
+                float mOcc = 1.0 - smoothstep(umbraR, penumbraR, mPerp);
+                oCloudEclipse *= (1.0 - mOcc * 0.86);
+              }
+            }
+          }
           float dayCrest = smoothstep(-0.14, 0.44, oCloudNdotL);
           float cTerm = exp(-pow((oCloudNdotL + 0.02) * 4.2, 2.0));
-          float silver = pow(max(0.0, dot(cV, -cL)), 3.0) * 0.42 * smoothstep(-0.18, 0.25, oCloudNdotL);
+          float silver = pow(max(0.0, dot(cV, -cL)), 3.0) * 0.42 * smoothstep(-0.18, 0.25, oCloudNdotL) * oCloudEclipse;
           vec3 cloudTint = mix(vec3(0.95, 0.97, 1.0), vec3(1.0, 0.56, 0.26), cTerm * 0.72);
+          float burnRim = uCloudBurn > 0.02 ? smoothstep(0.42, 0.62, cloudDensity) * (1.0 - smoothstep(0.62, 0.78, cloudDensity)) * uCloudBurn : 0.0;
           diffuseColor.rgb = mix(diffuseColor.rgb * cloudTint, cloudTint, clamp(billow * dayCrest * 0.55, 0.0, 1.0))
-            + vec3(1.0, 0.85, 0.68) * silver;
+            + vec3(1.0, 0.85, 0.68) * silver
+            + vec3(0.28, 0.92, 1.0) * burnRim * 1.8;
         }`
       )
       .replace(
@@ -887,6 +1107,8 @@ export function enhanceCloudLayerMaterial(
         `#include <lights_fragment_end>
         {
           float cNightAtten = smoothstep(-0.16, 0.26, oCloudNdotL);
+          reflectedLight.directDiffuse *= oCloudEclipse;
+          reflectedLight.directSpecular *= oCloudEclipse;
           reflectedLight.indirectDiffuse *= (0.008 + 0.992 * cNightAtten);
           reflectedLight.indirectSpecular *= (0.015 + 0.985 * cNightAtten);
         }`
@@ -947,9 +1169,6 @@ export function createStarfieldMaterial(): {
   return { material, uniforms };
 }
 
-/**
- * Faint procedural Milky Way galactic plane band & dark dust rifts rendered behind the starfield.
- */
 export function createMilkyWayMaterial(): {
   material: THREE.ShaderMaterial;
   uniforms: { uBrightGlare: { value: number } };
@@ -973,7 +1192,6 @@ export function createMilkyWayMaterial(): {
       ${GLSL_NOISE_3D}
 
       void main() {
-        // Inclined galactic plane (~60 deg to ecliptic)
         vec3 gNorm = normalize(vec3(0.42, 0.56, -0.71));
         vec3 gCore = normalize(cross(gNorm, vec3(0.0, 1.0, 0.0)));
         float galLat = dot(vDir, gNorm);
@@ -981,7 +1199,6 @@ export function createMilkyWayMaterial(): {
 
         float n1 = oFbm3(vDir * 3.8);
         float n2 = oFbm2(vDir * 9.5 + vec3(n1 * 0.7));
-        // Dark Great Rift dust lanes bisecting the galactic plane
         float dustRift = exp(-pow(galLat * 14.0 + (n1 - 0.5) * 0.8, 2.0)) * smoothstep(0.32, 0.68, n2);
         float bulge = pow(max(0.0, dot(vDir, gCore)), 3.0) * 0.65;
 
@@ -1038,6 +1255,167 @@ export function createHabitableZoneMaterial(): THREE.ShaderMaterial {
     `,
     transparent: true,
     depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+}
+
+export function createBlackHoleLensingMaterial(isWhiteHole = false): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uIntensity: { value: 1 },
+      uIsWhite: { value: isWhiteHole ? 1 : 0 },
+    },
+    vertexShader: `
+      varying vec3 vNormalView;
+      varying vec3 vViewPos;
+      varying vec3 vLocalPos;
+      void main() {
+        vLocalPos = normalize(position);
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        vViewPos = -mv.xyz;
+        vNormalView = normalize(normalMatrix * normal);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform float uIntensity;
+      uniform float uIsWhite;
+      varying vec3 vNormalView;
+      varying vec3 vViewPos;
+      varying vec3 vLocalPos;
+
+      void main() {
+        float ndotv = abs(dot(normalize(vNormalView), normalize(vViewPos)));
+        float photonRing = exp(-pow((ndotv - 0.52) * 11.5, 2.0));
+        float outerLens = pow(clamp(1.0 - ndotv, 0.0, 1.0), 2.4);
+        float doppler = 0.68 + 0.32 * sin(atan(vLocalPos.z, vLocalPos.x) * 3.0 - uTime * 5.2 + vLocalPos.y * 4.0);
+        if (uIsWhite > 0.5) {
+          float core = smoothstep(0.2, 0.85, ndotv);
+          vec3 col = mix(vec3(0.75, 0.92, 1.0), vec3(1.0, 0.98, 0.88), core + photonRing * 0.6);
+          float alpha = clamp((core * 0.95 + photonRing * 0.9 + outerLens * 0.55) * uIntensity, 0.0, 1.0);
+          gl_FragColor = vec4(col * 1.85, alpha);
+        } else {
+          vec3 ringCol = mix(vec3(0.62, 0.25, 1.0), vec3(1.0, 0.72, 0.38), photonRing * doppler);
+          vec3 col = ringCol * (photonRing * 2.2 + outerLens * 0.75) * doppler;
+          float alpha = clamp((photonRing * 0.95 + outerLens * 0.45) * uIntensity, 0.0, 0.96);
+          gl_FragColor = vec4(col, alpha);
+        }
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+  });
+}
+
+export function createPlanetaryShieldMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uHealthRatio: { value: 1 },
+      uImpactDir: { value: new THREE.Vector3(0, 1, 0) },
+      uImpactRipple: { value: 0 },
+    },
+    vertexShader: `
+      varying vec3 vObjDir;
+      varying vec3 vNormalView;
+      varying vec3 vViewPos;
+      void main() {
+        vObjDir = normalize(position);
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        vViewPos = -mv.xyz;
+        vNormalView = normalize(normalMatrix * normal);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform float uHealthRatio;
+      uniform vec3 uImpactDir;
+      uniform float uImpactRipple;
+      varying vec3 vObjDir;
+      varying vec3 vNormalView;
+      varying vec3 vViewPos;
+      ${GLSL_NOISE_3D}
+
+      void main() {
+        float fresnel = pow(clamp(1.0 - abs(dot(normalize(vNormalView), normalize(vViewPos))), 0.0, 1.0), 2.1);
+        float hexEdge = oVoronoiEdge(vObjDir * 11.5);
+        float hexLine = smoothstep(0.085, 0.0, hexEdge);
+        float scan = 0.75 + 0.25 * sin(vObjDir.y * 22.0 - uTime * 3.4);
+
+        float rippleGlow = 0.0;
+        if (uImpactRipple > 0.01) {
+          float ang = acos(clamp(dot(normalize(vObjDir), normalize(uImpactDir)), -1.0, 1.0));
+          float ringPos = (1.0 - uImpactRipple) * 1.45;
+          float d = abs(ang - ringPos);
+          rippleGlow = exp(-(d * d) / 0.016) * uImpactRipple * 1.85;
+        }
+
+        vec3 healthyCol = vec3(0.15, 0.9, 0.82);
+        vec3 warnCol = vec3(0.98, 0.56, 0.16);
+        vec3 critCol = vec3(0.98, 0.22, 0.42);
+        vec3 baseCol = uHealthRatio > 0.45
+          ? mix(warnCol, healthyCol, (uHealthRatio - 0.45) / 0.55)
+          : mix(critCol, warnCol, uHealthRatio / 0.45);
+
+        vec3 col = mix(baseCol, vec3(0.95, 1.0, 1.0), clamp(hexLine * 0.45 + rippleGlow * 0.55, 0.0, 1.0));
+        float alpha = clamp((fresnel * 0.52 + hexLine * (0.14 + fresnel * 0.42)) * scan + rippleGlow * 0.65, 0.0, 0.92);
+        gl_FragColor = vec4(col * 1.25, alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+  });
+}
+
+export function createWormholePortalMaterial(
+  primaryHex: string,
+  secondaryHex: string
+): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uPrimary: { value: new THREE.Color(primaryHex) },
+      uSecondary: { value: new THREE.Color(secondaryHex) },
+      uPulse: { value: 0 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform vec3 uPrimary;
+      uniform vec3 uSecondary;
+      uniform float uPulse;
+      varying vec2 vUv;
+
+      void main() {
+        vec2 p = vUv * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+        float ang = atan(p.y, p.x);
+        float swirl = sin(ang * 4.0 - uTime * 6.5 + r * 10.0) * 0.5 + 0.5;
+        float rim = exp(-pow((r - 0.78) * 6.5, 2.0));
+        float inner = smoothstep(0.48, 0.08, r);
+        vec3 col = mix(uPrimary, uSecondary, swirl * 0.7 + rim * 0.3);
+        col = mix(col * (1.2 + uPulse * 0.9), vec3(0.02, 0.01, 0.05), inner * 0.88);
+        float alpha = clamp(rim * 0.95 + (1.0 - r) * (0.55 + swirl * 0.35), 0.0, 0.98);
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
     side: THREE.DoubleSide,
   });
 }

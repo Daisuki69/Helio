@@ -10,20 +10,32 @@ export type AnyActiveWeaponId = OrbitalWeaponId | Exclude<SurfaceWeaponId, 'none
 export type ViewmodelArchetype =
   | 'pulse-blaster'
   | 'scatter-shot'
-  | 'gravity-wave'
+  | 'flamethrower'
+  | 'sticky-c4'
+  | 'bounce-cannon'
+  | 'grapple-hook'
   | 'force-shove'
   | 'vortex-gun'
   | 'cryo-beam'
   | 'anti-grav'
-  | 'meteor-strike'
+  | 'arc-taser'
+  | 'mini-nuke'
   | 'solar-lance'
-  | 'plasma-gatling'
   | 'railgun'
+  | 'death-beam'
   | 'meteor-barrage'
-  | 'homing-swarm'
+  | 'moon-throw'
+  | 'black-hole'
+  | 'mirv-nukes'
+  | 'invasion-fleet'
   | 'nova-bomb'
   | 'cryo-ray'
-  | 'black-hole';
+  | 'solar-flare'
+  | 'terra-shield'
+  | 'wormhole-rift'
+  | 'space-worm'
+  | 'grey-goo'
+  | 'lightning-storm';
 
 export interface ViewmodelRecoilProfile {
   archetype: ViewmodelArchetype;
@@ -80,7 +92,6 @@ export interface ViewmodelPose {
 }
 
 const PROFILES: Record<AnyActiveWeaponId, ViewmodelRecoilProfile> = {
-  // Surface (8)
   'pulse-blaster': {
     archetype: 'pulse-blaster',
     accentHex: '#38BDF8',
@@ -101,15 +112,25 @@ const PROFILES: Record<AnyActiveWeaponId, ViewmodelRecoilProfile> = {
     spinBoost: 0,
     idleSpin: 0.6,
   },
-  'gravity-wave': {
-    archetype: 'gravity-wave',
-    accentHex: '#F59E0B',
-    kickZ: 0.095,
-    kickPitch: 0.15,
-    kickRoll: 0.05,
-    flashDuration: 0.12,
-    spinBoost: 12,
-    idleSpin: 2.2,
+  flamethrower: {
+    archetype: 'flamethrower',
+    accentHex: '#F97316',
+    kickZ: 0.025,
+    kickPitch: 0.03,
+    kickRoll: -0.015,
+    flashDuration: 0.09,
+    spinBoost: 5,
+    idleSpin: 1.5,
+  },
+  'sticky-c4': {
+    archetype: 'sticky-c4',
+    accentHex: '#EF4444',
+    kickZ: -0.075,
+    kickPitch: 0.14,
+    kickRoll: 0.06,
+    flashDuration: 0.08,
+    spinBoost: 3,
+    idleSpin: 0.4,
   },
   'force-shove': {
     archetype: 'force-shove',
@@ -151,18 +172,47 @@ const PROFILES: Record<AnyActiveWeaponId, ViewmodelRecoilProfile> = {
     spinBoost: 11,
     idleSpin: 2.8,
   },
-  'meteor-strike': {
-    archetype: 'meteor-strike',
-    accentHex: '#F97316',
-    kickZ: 0.04,
-    kickPitch: 0.07,
-    kickRoll: -0.03,
-    flashDuration: 0.1,
-    spinBoost: 5,
-    idleSpin: 1.2,
+  'bounce-cannon': {
+    archetype: 'bounce-cannon',
+    accentHex: '#F59E0B',
+    kickZ: 0.085,
+    kickPitch: 0.11,
+    kickRoll: -0.07,
+    flashDuration: 0.09,
+    spinBoost: 22,
+    idleSpin: 3.4,
+  },
+  'grapple-hook': {
+    archetype: 'grapple-hook',
+    accentHex: '#2DD4BF',
+    kickZ: -0.06,
+    kickPitch: 0.08,
+    kickRoll: 0.04,
+    flashDuration: 0.085,
+    spinBoost: 18,
+    idleSpin: 0.9,
+  },
+  'arc-taser': {
+    archetype: 'arc-taser',
+    accentHex: '#60A5FA',
+    kickZ: 0.045,
+    kickPitch: 0.065,
+    kickRoll: 0.035,
+    flashDuration: 0.095,
+    spinBoost: 14,
+    idleSpin: 2.6,
+  },
+  'mini-nuke': {
+    archetype: 'mini-nuke',
+    accentHex: '#FACC15',
+    kickZ: 0.17,
+    kickPitch: 0.26,
+    kickRoll: -0.09,
+    flashDuration: 0.15,
+    spinBoost: 6,
+    idleSpin: 0.7,
   },
 
-  // Orbital (8)
   'solar-lance': {
     archetype: 'solar-lance',
     accentHex: '#F59E0B',
@@ -172,16 +222,6 @@ const PROFILES: Record<AnyActiveWeaponId, ViewmodelRecoilProfile> = {
     flashDuration: 0.09,
     spinBoost: 4,
     idleSpin: 1.6,
-  },
-  'plasma-gatling': {
-    archetype: 'plasma-gatling',
-    accentHex: '#38BDF8',
-    kickZ: 0.042,
-    kickPitch: 0.05,
-    kickRoll: -0.03,
-    flashDuration: 0.065,
-    spinBoost: 24,
-    idleSpin: 0.6,
   },
   railgun: {
     archetype: 'railgun',
@@ -203,15 +243,25 @@ const PROFILES: Record<AnyActiveWeaponId, ViewmodelRecoilProfile> = {
     spinBoost: 10,
     idleSpin: 0.9,
   },
-  'homing-swarm': {
-    archetype: 'homing-swarm',
-    accentHex: '#34D399',
-    kickZ: 0.075,
-    kickPitch: 0.11,
-    kickRoll: -0.04,
-    flashDuration: 0.1,
-    spinBoost: 6,
+  'mirv-nukes': {
+    archetype: 'mirv-nukes',
+    accentHex: '#FDE047',
+    kickZ: 0.115,
+    kickPitch: 0.16,
+    kickRoll: -0.06,
+    flashDuration: 0.11,
+    spinBoost: 8,
     idleSpin: 1.4,
+  },
+  'invasion-fleet': {
+    archetype: 'invasion-fleet',
+    accentHex: '#60A5FA',
+    kickZ: 0.05,
+    kickPitch: 0.07,
+    kickRoll: -0.02,
+    flashDuration: 0.09,
+    spinBoost: 12,
+    idleSpin: 2.1,
   },
   'nova-bomb': {
     archetype: 'nova-bomb',
@@ -242,6 +292,86 @@ const PROFILES: Record<AnyActiveWeaponId, ViewmodelRecoilProfile> = {
     flashDuration: 0.13,
     spinBoost: 18,
     idleSpin: 4.0,
+  },
+  'death-beam': {
+    archetype: 'death-beam',
+    accentHex: '#A3E635',
+    kickZ: 0.15,
+    kickPitch: 0.19,
+    kickRoll: -0.06,
+    flashDuration: 0.15,
+    spinBoost: 16,
+    idleSpin: 2.2,
+  },
+  'moon-throw': {
+    archetype: 'moon-throw',
+    accentHex: '#FBBF24',
+    kickZ: 0.16,
+    kickPitch: 0.25,
+    kickRoll: -0.1,
+    flashDuration: 0.14,
+    spinBoost: 9,
+    idleSpin: 0.8,
+  },
+  'solar-flare': {
+    archetype: 'solar-flare',
+    accentHex: '#F97316',
+    kickZ: 0.07,
+    kickPitch: 0.09,
+    kickRoll: -0.03,
+    flashDuration: 0.13,
+    spinBoost: 12,
+    idleSpin: 2.0,
+  },
+  'terra-shield': {
+    archetype: 'terra-shield',
+    accentHex: '#2DD4BF',
+    kickZ: 0.02,
+    kickPitch: 0.025,
+    kickRoll: 0.015,
+    flashDuration: 0.1,
+    spinBoost: 9,
+    idleSpin: 2.4,
+  },
+  'wormhole-rift': {
+    archetype: 'wormhole-rift',
+    accentHex: '#818CF8',
+    kickZ: 0.06,
+    kickPitch: 0.08,
+    kickRoll: 0.06,
+    flashDuration: 0.11,
+    spinBoost: 19,
+    idleSpin: 3.6,
+  },
+  'space-worm': {
+    archetype: 'space-worm',
+    accentHex: '#EC4899',
+    kickZ: 0.09,
+    kickPitch: 0.13,
+    kickRoll: -0.05,
+    flashDuration: 0.12,
+    spinBoost: 11,
+    idleSpin: 1.7,
+  },
+  'grey-goo': {
+    archetype: 'grey-goo',
+    accentHex: '#C084FC',
+    kickZ: 0.045,
+    kickPitch: 0.06,
+    kickRoll: 0.03,
+    flashDuration: 0.09,
+    spinBoost: 14,
+    idleSpin: 2.9,
+  },
+  'lightning-storm': {
+    archetype: 'lightning-storm',
+    accentHex: '#38BDF8',
+    kickZ: 0.065,
+    kickPitch: 0.095,
+    kickRoll: -0.04,
+    flashDuration: 0.1,
+    spinBoost: 13,
+    idleSpin: 2.6,
   },
 };
 

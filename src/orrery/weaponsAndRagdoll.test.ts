@@ -12,20 +12,35 @@ import {
   createNpcPhysicsState,
   createPlanetIntegrity,
   getOrbitalWeapon,
+  getOrbitalWeaponsByCategory,
   getSurfaceWeapon,
+  getSurfaceWeaponsByCategory,
+  ORBITAL_WEAPON_CATEGORIES,
   ORBITAL_WEAPONS,
   stepNpcPhysics,
+  SURFACE_WEAPON_CATEGORIES,
   SURFACE_WEAPONS,
   triggerNpcRagdoll,
 } from './weaponsAndRagdoll';
 
 describe('orbital weapons, planet destruction, and black hole physics', () => {
-  it('exposes differentiated 8 orbital Solar Smash weapons (including zero-damage Freeze) and 8 surface weapons', () => {
-    assert.equal(ORBITAL_WEAPONS.length, 8);
-    assert.equal(SURFACE_WEAPONS.length, 8);
-    assert.equal(getOrbitalWeapon('homing-swarm').continuous, true);
+  it('exposes 16 deduplicated orbital weapons (4 categories x 4) and 12 categorized surface weapons (3 x 4)', () => {
+    assert.equal(ORBITAL_WEAPON_CATEGORIES.length, 4);
+    assert.equal(ORBITAL_WEAPONS.length, 16);
+    assert.equal(SURFACE_WEAPON_CATEGORIES.length, 3);
+    assert.equal(SURFACE_WEAPONS.length, 12);
+    for (const cat of ORBITAL_WEAPON_CATEGORIES) {
+      assert.equal(getOrbitalWeaponsByCategory(cat.id).length, 4);
+    }
+    for (const cat of SURFACE_WEAPON_CATEGORIES) {
+      assert.equal(getSurfaceWeaponsByCategory(cat.id).length, 4);
+    }
+    assert.equal(getOrbitalWeapon('mirv-nukes').continuous, true);
+    assert.equal(getOrbitalWeapon('invasion-fleet').category, 'warfare');
     assert.equal(getOrbitalWeapon('cryo-ray').continuous, true);
     assert.equal(getOrbitalWeapon('cryo-ray').damage, 0, 'Freeze ray must not destroy planets');
+    assert.equal(getOrbitalWeapon('terra-shield').damage, 0, 'Terra-Shield must repair rather than damage');
+    assert.equal(getOrbitalWeapon('wormhole-rift').damage, 0, 'Quantum Portal must be a utility weapon');
     assert.ok(
       getOrbitalWeapon('solar-lance').damage < 20,
       'Laser should carve trenches without instantly popping planets'

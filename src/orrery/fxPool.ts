@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { createSharedOrbitalModelKit } from './orbitalWeaponModels';
+import { createBlackHoleLensingMaterial } from './shaders';
 
 /**
  * Reusable zero-allocation object pool for Three.js FX objects & pre-compiled materials.
@@ -83,10 +85,11 @@ export interface PooledOrbitalBeam {
 }
 
 export type OrbitalProjectileWeaponId =
-  | 'plasma-gatling'
   | 'railgun'
   | 'meteor-barrage'
-  | 'homing-swarm'
+  | 'moon-throw'
+  | 'mirv-carrier'
+  | 'mirv-nukes'
   | 'nova-bomb';
 
 export interface PooledOrbitalProjectile {
@@ -94,6 +97,7 @@ export interface PooledOrbitalProjectile {
   weaponId: OrbitalProjectileWeaponId;
   mesh: THREE.Group;
   innerMesh?: THREE.Mesh;
+  trailMesh?: THREE.Mesh;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
   age: number;
@@ -106,6 +110,10 @@ export interface PooledOrbitalProjectile {
   piercing: boolean;
   hitIds: Set<string>;
   homingSpeed: number;
+  gravityCurved: boolean;
+  mirvSplitTimer: number;
+  railgunCharge: number;
+  teleportedCooldown: number;
 }
 
 export interface PooledEjectaBurst {
@@ -132,11 +140,19 @@ export interface PooledOrbitalShockwave {
   isSphericalSurface: boolean;
 }
 
+export const TIDAL_STREAM_COUNT = 36;
+
 export interface PooledOrbitalBlackHole {
   mesh: THREE.Group;
   ringMesh: THREE.Mesh;
   outerRingMesh: THREE.Mesh;
   coreMesh: THREE.Mesh;
+  lensingMesh: THREE.Mesh;
+  lensingMat: THREE.ShaderMaterial;
+  tidalPoints: THREE.Points;
+  tidalMat: THREE.PointsMaterial;
+  tidalPos: Float32Array;
+  tidalPhase: Float32Array;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
   age: number;
@@ -145,6 +161,58 @@ export interface PooledOrbitalBlackHole {
   pullRange: number;
   pullStrength: number;
   dps: number;
+  isWhiteHole: boolean;
+}
+
+export interface PooledBurrowBeacon {
+  mesh: THREE.Group;
+  coreMat: THREE.MeshBasicMaterial;
+  ringMesh: THREE.Mesh;
+  planetId: string;
+  localDir: THREE.Vector3;
+  elapsed: number;
+  duration: number;
+  nextPulseIdx: number;
+  damage: number;
+  accentHex: string;
+}
+
+export interface PooledSuperlaser {
+  group: THREE.Group;
+  tributaries: THREE.Mesh[];
+  coreMesh: THREE.Mesh;
+  lensMesh: THREE.Mesh;
+  coreMat: THREE.MeshBasicMaterial;
+  tribMat: THREE.MeshBasicMaterial;
+  origin: THREE.Vector3;
+  focalPoint: THREE.Vector3;
+  endPoint: THREE.Vector3;
+  targetPlanetId: string | null;
+  elapsed: number;
+  duration: number;
+  damageApplied: boolean;
+  damage: number;
+  accentHex: string;
+}
+
+export interface PooledMushroomDome {
+  group: THREE.Group;
+  capMesh: THREE.Mesh;
+  stemMesh: THREE.Mesh;
+  capMat: THREE.MeshBasicMaterial;
+  stemMat: THREE.MeshBasicMaterial;
+  pos: THREE.Vector3;
+  normal: THREE.Vector3;
+  baseScale: number;
+  elapsed: number;
+  duration: number;
+}
+
+export interface PooledThermalCone {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  elapsed: number;
+  duration: number;
 }
 
 export interface PooledSurfaceBolt {
@@ -208,6 +276,121 @@ export interface PooledSurfaceSkyMeteor {
   impulse: number;
 }
 
+export interface PooledSurfaceDisc {
+  mesh: THREE.Group;
+  ringMesh: THREE.Mesh;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  bouncesLeft: number;
+  radius: number;
+  age: number;
+  maxAge: number;
+  impulse: number;
+  splashRadius: number;
+  hitCooldown: number;
+}
+
+export interface PooledSurfaceArcBolt {
+  line: THREE.Line;
+  mat: THREE.LineBasicMaterial;
+  positions: Float32Array;
+  age: number;
+  duration: number;
+}
+
+export interface PooledSurfaceMiniNuke {
+  mesh: THREE.Group;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  age: number;
+  maxAge: number;
+  blastRadius: number;
+  impulse: number;
+}
+
+export const MAX_BLOOD_BURST_DROPLETS = 18;
+
+export interface PooledSurfaceMushroom {
+  group: THREE.Group;
+  capMesh: THREE.Mesh;
+  stemMesh: THREE.Mesh;
+  capMat: THREE.MeshBasicMaterial;
+  stemMat: THREE.MeshBasicMaterial;
+  age: number;
+  duration: number;
+  baseScale: number;
+}
+
+export interface PooledBloodBurst {
+  instanced: THREE.InstancedMesh;
+  material: THREE.MeshBasicMaterial;
+  count: number;
+  pos: Float32Array;
+  vel: Float32Array;
+  scales: Float32Array;
+  age: number;
+  duration: number;
+}
+
+export interface PooledBloodPool {
+  x: number;
+  y: number;
+  z: number;
+  rotY: number;
+  age: number;
+  targetScale: number;
+}
+
+export interface PooledSurfaceDebris {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  rotX: number;
+  rotY: number;
+  rotZ: number;
+  rx: number;
+  ry: number;
+  rz: number;
+  sx: number;
+  sy: number;
+  sz: number;
+  colorHex: number;
+  age: number;
+  maxAge: number;
+  settled: boolean;
+}
+
+export interface PooledFlamePuff {
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  age: number;
+  duration: number;
+  startScale: number;
+  endScale: number;
+  jetTint: boolean;
+}
+
+export interface PooledStickyC4 {
+  group: THREE.Group;
+  ledMat: THREE.MeshBasicMaterial;
+  x: number;
+  y: number;
+  z: number;
+  attachedNpcIdx: number;
+  age: number;
+}
+
 export interface OrbitalPoolGeometries {
   beamCoreGeo: THREE.BufferGeometry;
   beamSheathGeo: THREE.BufferGeometry;
@@ -257,58 +440,16 @@ function disposeGroupMaterials(group: THREE.Object3D): void {
 }
 
 export function createOrbitalFxPools(geos: OrbitalPoolGeometries) {
-  // Shared stateless projectile materials (no per-instance fade animation)
-  const plasmaBoltMat = new THREE.MeshBasicMaterial({
-    color: 0x22d3ee,
+  const models = createSharedOrbitalModelKit();
+  const meteorTrailMat = new THREE.MeshBasicMaterial({
+    color: 0xfb923c,
     transparent: true,
-    opacity: 0.98,
-    blending: THREE.AdditiveBlending,
-  });
-  const railSlugMat = new THREE.MeshBasicMaterial({
-    color: 0x7dd3fc,
-    transparent: true,
-    opacity: 0.98,
-    blending: THREE.AdditiveBlending,
-  });
-  const railHaloMat = new THREE.MeshBasicMaterial({
-    color: 0xe0f2fe,
-    transparent: true,
-    opacity: 0.9,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  const meteorRockMat = new THREE.MeshStandardMaterial({
-    color: 0x7c2d12,
-    roughness: 0.78,
-    emissive: 0xf97316,
-    emissiveIntensity: 2.1,
-  });
-  const homingBodyMat = new THREE.MeshBasicMaterial({
-    color: 0x34d399,
-    transparent: true,
-    opacity: 0.96,
-    blending: THREE.AdditiveBlending,
-  });
-  const homingTailMat = new THREE.MeshBasicMaterial({
-    color: 0xa7f3d0,
-    transparent: true,
-    opacity: 0.85,
-    blending: THREE.AdditiveBlending,
-  });
-  const novaCoreMat = new THREE.MeshBasicMaterial({
-    color: 0xfb7185,
-    transparent: true,
-    opacity: 0.96,
-    blending: THREE.AdditiveBlending,
-  });
-  const novaRingMat = new THREE.MeshBasicMaterial({
-    color: 0xfda4af,
-    transparent: true,
-    opacity: 0.86,
+    opacity: 0.62,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
   const bhCoreMat = new THREE.MeshBasicMaterial({ color: 0x05020a });
+  const whCoreMat = new THREE.MeshBasicMaterial({ color: 0xfffef0 });
   const bhRingMat = new THREE.MeshBasicMaterial({
     color: 0xc084fc,
     transparent: true,
@@ -323,6 +464,21 @@ export function createOrbitalFxPools(geos: OrbitalPoolGeometries) {
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
+  const whRingMat = new THREE.MeshBasicMaterial({
+    color: 0xfef08a,
+    transparent: true,
+    opacity: 0.9,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const trailConeGeo = new THREE.ConeGeometry(0.95, 7.5, 8, 1, true);
+  trailConeGeo.translate(0, -4.2, 0);
+  const mushroomCapGeo = new THREE.SphereGeometry(1, 18, 14, 0, Math.PI * 2, 0, Math.PI * 0.62);
+  const mushroomStemGeo = new THREE.CylinderGeometry(0.22, 0.42, 1.35, 12, 1, true);
+  mushroomStemGeo.translate(0, 0.68, 0);
+  const thermalConeGeo = new THREE.ConeGeometry(1, 1, 18, 1, true);
+  thermalConeGeo.translate(0, -0.5, 0);
+  thermalConeGeo.rotateX(Math.PI);
 
   const beams = new FxPool<PooledOrbitalBeam>(
     () => {
@@ -374,16 +530,17 @@ export function createOrbitalFxPools(geos: OrbitalPoolGeometries) {
   const makeProjPool = (
     weaponId: OrbitalProjectileWeaponId,
     prewarm: number,
-    buildMesh: () => { mesh: THREE.Group; innerMesh?: THREE.Mesh }
+    buildMesh: () => { mesh: THREE.Group; innerMesh?: THREE.Mesh; trailMesh?: THREE.Mesh }
   ) =>
     new FxPool<PooledOrbitalProjectile>(
       () => {
-        const { mesh, innerMesh } = buildMesh();
+        const { mesh, innerMesh, trailMesh } = buildMesh();
         return {
           kind: 'projectile',
           weaponId,
           mesh,
           innerMesh,
+          trailMesh,
           pos: new THREE.Vector3(),
           vel: new THREE.Vector3(),
           age: 0,
@@ -396,6 +553,10 @@ export function createOrbitalFxPools(geos: OrbitalPoolGeometries) {
           piercing: false,
           hitIds: new Set<string>(),
           homingSpeed: 0,
+          gravityCurved: false,
+          mirvSplitTimer: 0,
+          railgunCharge: 0,
+          teleportedCooldown: 0,
         };
       },
       prewarm,
@@ -404,11 +565,17 @@ export function createOrbitalFxPools(geos: OrbitalPoolGeometries) {
           p.mesh.visible = true;
           p.mesh.rotation.set(0, 0, 0);
           p.mesh.quaternion.identity();
+          p.mesh.scale.setScalar(1);
           p.age = 0;
           p.piercing = false;
           p.homingSpeed = 0;
           p.splashRadius = 0;
+          p.gravityCurved = false;
+          p.mirvSplitTimer = 0;
+          p.railgunCharge = 0;
+          p.teleportedCooldown = 0;
           p.hitIds.clear();
+          if (p.trailMesh) p.trailMesh.visible = true;
         },
         onRelease: (p) => hideObject(p.mesh),
         onDispose: (p) => p.mesh.parent?.remove(p.mesh),
@@ -416,41 +583,26 @@ export function createOrbitalFxPools(geos: OrbitalPoolGeometries) {
     );
 
   const projectiles: Record<OrbitalProjectileWeaponId, FxPool<PooledOrbitalProjectile>> = {
-    'plasma-gatling': makeProjPool('plasma-gatling', 16, () => {
+    railgun: makeProjPool('railgun', 4, () => models.buildRailgunSabot()),
+    'meteor-barrage': makeProjPool('meteor-barrage', 14, () => {
       const mesh = new THREE.Group();
-      mesh.add(new THREE.Mesh(geos.boltGeo, plasmaBoltMat));
-      return { mesh };
+      const rock = new THREE.Mesh(models.volcanicAsteroidGeo, models.matAsteroidVertex);
+      const trail = new THREE.Mesh(trailConeGeo, meteorTrailMat);
+      trail.scale.setScalar(0.95);
+      mesh.add(rock, trail);
+      return { mesh, innerMesh: rock, trailMesh: trail };
     }),
-    railgun: makeProjPool('railgun', 4, () => {
+    'moon-throw': makeProjPool('moon-throw', 3, () => {
       const mesh = new THREE.Group();
-      const halo = new THREE.Mesh(geos.warheadCoreGeo, railHaloMat);
-      halo.scale.setScalar(0.75);
-      mesh.add(new THREE.Mesh(geos.slugGeo, railSlugMat), halo);
-      return { mesh };
+      const moon = new THREE.Mesh(models.crateredMoonGeo, models.matMoonVertex);
+      const trail = new THREE.Mesh(trailConeGeo, meteorTrailMat);
+      trail.scale.set(1.5, 2.3, 1.5);
+      mesh.add(moon, trail);
+      return { mesh, innerMesh: moon, trailMesh: trail };
     }),
-    'meteor-barrage': makeProjPool('meteor-barrage', 10, () => {
-      const mesh = new THREE.Group();
-      const rock = new THREE.Mesh(geos.meteorGeo, meteorRockMat);
-      mesh.add(rock);
-      return { mesh, innerMesh: rock };
-    }),
-    'homing-swarm': makeProjPool('homing-swarm', 12, () => {
-      const mesh = new THREE.Group();
-      const cone = new THREE.Mesh(geos.missileGeo, homingBodyMat);
-      const tail = new THREE.Mesh(geos.warheadCoreGeo, homingTailMat);
-      tail.scale.setScalar(0.36);
-      tail.position.y = -1.05;
-      mesh.add(cone, tail);
-      return { mesh };
-    }),
-    'nova-bomb': makeProjPool('nova-bomb', 4, () => {
-      const mesh = new THREE.Group();
-      const ring1 = new THREE.Mesh(geos.warheadRingGeo, novaRingMat);
-      const ring2 = new THREE.Mesh(geos.warheadRingGeo, novaRingMat);
-      ring2.rotation.x = Math.PI * 0.5;
-      mesh.add(new THREE.Mesh(geos.warheadCoreGeo, novaCoreMat), ring1, ring2);
-      return { mesh };
-    }),
+    'mirv-carrier': makeProjPool('mirv-carrier', 4, () => models.buildMirvCarrier()),
+    'mirv-nukes': makeProjPool('mirv-nukes', 16, () => models.buildNukeWarhead()),
+    'nova-bomb': makeProjPool('nova-bomb', 4, () => models.buildCoreBurrower()),
   };
 
   const _initColor = new THREE.Color(0xffffff);
@@ -629,16 +781,45 @@ export function createOrbitalFxPools(geos: OrbitalPoolGeometries) {
     () => {
       const mesh = new THREE.Group();
       const coreMesh = new THREE.Mesh(geos.vortexCoreGeo, bhCoreMat);
+      const lensingMat = createBlackHoleLensingMaterial(false);
+      const lensingMesh = new THREE.Mesh(geos.shockSphereGeo, lensingMat);
+      lensingMesh.scale.setScalar(2.45);
       const ringMesh = new THREE.Mesh(geos.vortexRingGeo, bhRingMat);
       const outerRingMesh = new THREE.Mesh(geos.vortexOuterGeo, bhOuterRingMat);
       ringMesh.rotation.x = Math.PI * 0.36;
       outerRingMesh.rotation.x = -Math.PI * 0.28;
-      mesh.add(coreMesh, ringMesh, outerRingMesh);
+      mesh.add(coreMesh, lensingMesh, ringMesh, outerRingMesh);
+
+      const tidalPos = new Float32Array(TIDAL_STREAM_COUNT * 3);
+      const tidalPhase = new Float32Array(TIDAL_STREAM_COUNT);
+      for (let i = 0; i < TIDAL_STREAM_COUNT; i++) {
+        tidalPhase[i] = i / TIDAL_STREAM_COUNT;
+      }
+      const tidalGeo = new THREE.BufferGeometry();
+      tidalGeo.setAttribute('position', new THREE.BufferAttribute(tidalPos, 3));
+      const tidalMat = new THREE.PointsMaterial({
+        color: 0xfb923c,
+        size: 3.6,
+        sizeAttenuation: true,
+        transparent: true,
+        opacity: 0.85,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const tidalPoints = new THREE.Points(tidalGeo, tidalMat);
+      tidalPoints.frustumCulled = false;
+
       return {
         mesh,
         ringMesh,
         outerRingMesh,
         coreMesh,
+        lensingMesh,
+        lensingMat,
+        tidalPoints,
+        tidalMat,
+        tidalPos,
+        tidalPhase,
         pos: new THREE.Vector3(),
         vel: new THREE.Vector3(),
         age: 0,
@@ -647,51 +828,261 @@ export function createOrbitalFxPools(geos: OrbitalPoolGeometries) {
         pullRange: 760,
         pullStrength: 420,
         dps: 0,
+        isWhiteHole: false,
+      };
+    },
+    4,
+    {
+      onAcquire: (bh) => {
+        bh.mesh.visible = true;
+        bh.tidalPoints.visible = false;
+        bh.ringMesh.rotation.set(Math.PI * 0.36, 0, 0);
+        bh.outerRingMesh.rotation.set(-Math.PI * 0.28, 0, 0);
+        bh.age = 0;
+        bh.isWhiteHole = false;
+        bh.coreMesh.material = bhCoreMat;
+        bh.ringMesh.material = bhRingMat;
+        bh.outerRingMesh.material = bhOuterRingMat;
+        bh.lensingMat.uniforms.uIsWhite.value = 0;
+        bh.lensingMat.uniforms.uIntensity.value = 1;
+      },
+      onRelease: (bh) => {
+        hideObject(bh.mesh);
+        hideObject(bh.tidalPoints);
+      },
+      onDispose: (bh) => {
+        bh.mesh.parent?.remove(bh.mesh);
+        bh.tidalPoints.parent?.remove(bh.tidalPoints);
+        bh.lensingMat.dispose();
+        bh.tidalPoints.geometry.dispose();
+        bh.tidalMat.dispose();
+      },
+    }
+  );
+
+  const burrowBeacons = new FxPool<PooledBurrowBeacon>(
+    () => {
+      const coreMat = new THREE.MeshBasicMaterial({
+        color: 0xf43f5e,
+        transparent: true,
+        opacity: 0.96,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const { mesh, ringMesh } = models.buildBurrowBeaconRig(coreMat);
+      return {
+        mesh,
+        coreMat,
+        ringMesh,
+        planetId: '',
+        localDir: new THREE.Vector3(0, 1, 0),
+        elapsed: 0,
+        duration: 2.2,
+        nextPulseIdx: 0,
+        damage: 210,
+        accentHex: '#F43F5E',
       };
     },
     3,
     {
-      onAcquire: (bh) => {
-        bh.mesh.visible = true;
-        bh.ringMesh.rotation.set(Math.PI * 0.36, 0, 0);
-        bh.outerRingMesh.rotation.set(-Math.PI * 0.28, 0, 0);
-        bh.age = 0;
+      onAcquire: (b) => {
+        b.mesh.visible = true;
+        b.elapsed = 0;
+        b.nextPulseIdx = 0;
       },
-      onRelease: (bh) => hideObject(bh.mesh),
-      onDispose: (bh) => bh.mesh.parent?.remove(bh.mesh),
+      onRelease: (b) => hideObject(b.mesh),
+      onDispose: (b) => {
+        b.mesh.parent?.remove(b.mesh);
+        b.coreMat.dispose();
+      },
+    }
+  );
+
+  const superlasers = new FxPool<PooledSuperlaser>(
+    () => {
+      const group = new THREE.Group();
+      const coreMat = new THREE.MeshBasicMaterial({
+        color: 0xecfccb,
+        transparent: true,
+        opacity: 0.96,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const tribMat = new THREE.MeshBasicMaterial({
+        color: 0x84cc16,
+        transparent: true,
+        opacity: 0.78,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const tributaries: THREE.Mesh[] = [];
+      for (let i = 0; i < 5; i++) {
+        const m = new THREE.Mesh(geos.beamCoreGeo, tribMat);
+        group.add(m);
+        tributaries.push(m);
+      }
+      const coreMesh = new THREE.Mesh(geos.beamSheathGeo, coreMat);
+      const lensMesh = new THREE.Mesh(geos.warheadCoreGeo, tribMat);
+      group.add(coreMesh, lensMesh);
+      return {
+        group,
+        tributaries,
+        coreMesh,
+        lensMesh,
+        coreMat,
+        tribMat,
+        origin: new THREE.Vector3(),
+        focalPoint: new THREE.Vector3(),
+        endPoint: new THREE.Vector3(),
+        targetPlanetId: null,
+        elapsed: 0,
+        duration: 1.55,
+        damageApplied: false,
+        damage: 95,
+        accentHex: '#84CC16',
+      };
+    },
+    2,
+    {
+      onAcquire: (sl) => {
+        sl.group.visible = true;
+        sl.elapsed = 0;
+        sl.damageApplied = false;
+        sl.targetPlanetId = null;
+      },
+      onRelease: (sl) => hideObject(sl.group),
+      onDispose: (sl) => {
+        sl.group.parent?.remove(sl.group);
+        sl.coreMat.dispose();
+        sl.tribMat.dispose();
+      },
+    }
+  );
+
+  const mushroomDomes = new FxPool<PooledMushroomDome>(
+    () => {
+      const group = new THREE.Group();
+      const capMat = new THREE.MeshBasicMaterial({
+        color: 0xfef08a,
+        transparent: true,
+        opacity: 0.92,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const stemMat = new THREE.MeshBasicMaterial({
+        color: 0xf97316,
+        transparent: true,
+        opacity: 0.78,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const capMesh = new THREE.Mesh(mushroomCapGeo, capMat);
+      const stemMesh = new THREE.Mesh(mushroomStemGeo, stemMat);
+      group.add(stemMesh, capMesh);
+      return {
+        group,
+        capMesh,
+        stemMesh,
+        capMat,
+        stemMat,
+        pos: new THREE.Vector3(),
+        normal: new THREE.Vector3(0, 1, 0),
+        baseScale: 8,
+        elapsed: 0,
+        duration: 1.45,
+      };
+    },
+    6,
+    {
+      onAcquire: (m) => {
+        m.group.visible = true;
+        m.elapsed = 0;
+      },
+      onRelease: (m) => hideObject(m.group),
+      onDispose: (m) => {
+        m.group.parent?.remove(m.group);
+        m.capMat.dispose();
+        m.stemMat.dispose();
+      },
+    }
+  );
+
+  const thermalCones = new FxPool<PooledThermalCone>(
+    () => {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xf97316,
+        transparent: true,
+        opacity: 0.24,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(thermalConeGeo, mat);
+      return { mesh, mat, elapsed: 0, duration: 0.48 };
+    },
+    3,
+    {
+      onAcquire: (tc) => {
+        tc.mesh.visible = true;
+        tc.elapsed = 0;
+        tc.mat.opacity = 0.24;
+      },
+      onRelease: (tc) => hideObject(tc.mesh),
+      onDispose: (tc) => {
+        tc.mesh.parent?.remove(tc.mesh);
+        tc.mat.dispose();
+      },
     }
   );
 
   return {
+    models,
     beams,
     projectiles,
     ejectaBursts,
     sphericalShockwaves,
     freeShockwaves,
     blackHoles,
+    burrowBeacons,
+    superlasers,
+    mushroomDomes,
+    thermalCones,
+    materials: {
+      bhCoreMat,
+      whCoreMat,
+      bhRingMat,
+      bhOuterRingMat,
+      whRingMat,
+    },
     dispose: () => {
       beams.disposeAll();
-      projectiles['plasma-gatling'].disposeAll();
       projectiles.railgun.disposeAll();
       projectiles['meteor-barrage'].disposeAll();
-      projectiles['homing-swarm'].disposeAll();
+      projectiles['moon-throw'].disposeAll();
+      projectiles['mirv-carrier'].disposeAll();
+      projectiles['mirv-nukes'].disposeAll();
       projectiles['nova-bomb'].disposeAll();
       ejectaBursts.disposeAll();
       sphericalShockwaves.disposeAll();
       freeShockwaves.disposeAll();
       blackHoles.disposeAll();
+      burrowBeacons.disposeAll();
+      superlasers.disposeAll();
+      mushroomDomes.disposeAll();
+      thermalCones.disposeAll();
 
-      plasmaBoltMat.dispose();
-      railSlugMat.dispose();
-      railHaloMat.dispose();
-      meteorRockMat.dispose();
-      homingBodyMat.dispose();
-      homingTailMat.dispose();
-      novaCoreMat.dispose();
-      novaRingMat.dispose();
+      trailConeGeo.dispose();
+      mushroomCapGeo.dispose();
+      mushroomStemGeo.dispose();
+      thermalConeGeo.dispose();
+
+      meteorTrailMat.dispose();
       bhCoreMat.dispose();
+      whCoreMat.dispose();
       bhRingMat.dispose();
       bhOuterRingMat.dispose();
+      whRingMat.dispose();
+      models.dispose();
     },
   };
 }
@@ -714,10 +1105,10 @@ export function createSurfaceFxPools(geos: SurfacePoolGeometries) {
     depthWrite: false,
   });
   const meteorRockMat = new THREE.MeshStandardMaterial({
-    color: 0x451a03,
-    roughness: 0.85,
+    vertexColors: true,
+    roughness: 0.84,
     emissive: 0xf97316,
-    emissiveIntensity: 2.1,
+    emissiveIntensity: 1.85,
   });
   const meteorGlowMat = new THREE.MeshBasicMaterial({
     color: 0xfb923c,
@@ -725,6 +1116,67 @@ export function createSurfaceFxPools(geos: SurfacePoolGeometries) {
     opacity: 0.48,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
+  });
+  const discCoreGeo = new THREE.CylinderGeometry(0.42, 0.42, 0.08, 16);
+  const discRingGeo = new THREE.TorusGeometry(0.48, 0.055, 8, 22);
+  discRingGeo.rotateX(Math.PI * 0.5);
+  const discCoreMat = new THREE.MeshBasicMaterial({
+    color: 0xfef08a,
+    transparent: true,
+    opacity: 0.95,
+    blending: THREE.AdditiveBlending,
+  });
+  const discRingMat = new THREE.MeshBasicMaterial({
+    color: 0xf59e0b,
+    transparent: true,
+    opacity: 0.92,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+
+  const miniBodyGeo = new THREE.CylinderGeometry(0.14, 0.16, 0.62, 10);
+  const miniNoseGeo = new THREE.ConeGeometry(0.14, 0.34, 10);
+  const miniCollarGeo = new THREE.CylinderGeometry(0.165, 0.165, 0.1, 10);
+  const miniFinGeo = new THREE.BoxGeometry(0.36, 0.18, 0.03);
+  const miniPlumeGeo = new THREE.ConeGeometry(0.12, 0.52, 8, 1, true);
+  miniPlumeGeo.rotateX(Math.PI);
+  const miniBodyMat = new THREE.MeshStandardMaterial({
+    color: 0x334155,
+    metalness: 0.8,
+    roughness: 0.32,
+  });
+  const miniCollarMat = new THREE.MeshStandardMaterial({
+    color: 0xfacc15,
+    emissive: 0xca8a04,
+    emissiveIntensity: 0.5,
+  });
+  const miniNoseMat = new THREE.MeshStandardMaterial({
+    color: 0xe11d48,
+    emissive: 0xbe123c,
+    emissiveIntensity: 0.65,
+  });
+  const miniPlumeMat = new THREE.MeshBasicMaterial({
+    color: 0xfb923c,
+    transparent: true,
+    opacity: 0.88,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const surfCapGeo = new THREE.SphereGeometry(1, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.6);
+  const surfStemGeo = new THREE.CylinderGeometry(0.24, 0.44, 1.4, 12, 1, true);
+  surfStemGeo.translate(0, 0.7, 0);
+
+  const dropletGeo = new THREE.IcosahedronGeometry(0.085, 0);
+  const poolGeo = new THREE.CircleGeometry(0.85, 14);
+  poolGeo.rotateX(-Math.PI * 0.5);
+  const debrisGeo = new THREE.DodecahedronGeometry(0.24, 0);
+  const flamePuffGeo = new THREE.IcosahedronGeometry(0.32, 1);
+  const c4PackGeo = new THREE.BoxGeometry(0.28, 0.14, 0.22);
+  const c4LedGeo = new THREE.SphereGeometry(0.045, 8, 6);
+  const c4PackMat = new THREE.MeshStandardMaterial({
+    color: 0x1e293b,
+    metalness: 0.45,
+    roughness: 0.55,
   });
 
   const bolts = new FxPool<PooledSurfaceBolt>(
@@ -946,6 +1398,314 @@ export function createSurfaceFxPools(geos: SurfacePoolGeometries) {
     }
   );
 
+  const ricochetDiscs = new FxPool<PooledSurfaceDisc>(
+    () => {
+      const mesh = new THREE.Group();
+      const core = new THREE.Mesh(discCoreGeo, discCoreMat);
+      const ringMesh = new THREE.Mesh(discRingGeo, discRingMat);
+      mesh.add(core, ringMesh);
+      return {
+        mesh,
+        ringMesh,
+        x: 0,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        bouncesLeft: 4,
+        radius: 0.46,
+        age: 0,
+        maxAge: 3.4,
+        impulse: 20,
+        splashRadius: 3.6,
+        hitCooldown: 0,
+      };
+    },
+    8,
+    {
+      onAcquire: (d) => {
+        d.mesh.visible = true;
+        d.age = 0;
+        d.bouncesLeft = 4;
+        d.hitCooldown = 0;
+      },
+      onRelease: (d) => hideObject(d.mesh),
+      onDispose: (d) => d.mesh.parent?.remove(d.mesh),
+    }
+  );
+
+  const arcBolts = new FxPool<PooledSurfaceArcBolt>(
+    () => {
+      const positions = new Float32Array(9 * 3);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      const mat = new THREE.LineBasicMaterial({
+        color: 0x93c5fd,
+        transparent: true,
+        opacity: 0.96,
+        blending: THREE.AdditiveBlending,
+      });
+      const line = new THREE.Line(geo, mat);
+      line.frustumCulled = false;
+      return { line, mat, positions, age: 0, duration: 0.22 };
+    },
+    8,
+    {
+      onAcquire: (a) => {
+        a.line.visible = true;
+        a.age = 0;
+        a.mat.opacity = 0.96;
+      },
+      onRelease: (a) => hideObject(a.line),
+      onDispose: (a) => {
+        a.line.parent?.remove(a.line);
+        a.line.geometry.dispose();
+        a.mat.dispose();
+      },
+    }
+  );
+
+  const miniNukes = new FxPool<PooledSurfaceMiniNuke>(
+    () => {
+      const mesh = new THREE.Group();
+      const body = new THREE.Mesh(miniBodyGeo, miniBodyMat);
+      const collar = new THREE.Mesh(miniCollarGeo, miniCollarMat);
+      collar.position.y = 0.22;
+      const nose = new THREE.Mesh(miniNoseGeo, miniNoseMat);
+      nose.position.y = 0.48;
+      const finA = new THREE.Mesh(miniFinGeo, miniBodyMat);
+      finA.position.y = -0.22;
+      const finB = new THREE.Mesh(miniFinGeo, miniBodyMat);
+      finB.position.y = -0.22;
+      finB.rotation.y = Math.PI * 0.5;
+      const plume = new THREE.Mesh(miniPlumeGeo, miniPlumeMat);
+      plume.position.y = -0.58;
+      mesh.add(body, collar, nose, finA, finB, plume);
+      return {
+        mesh,
+        x: 0,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        age: 0,
+        maxAge: 4.5,
+        blastRadius: 22,
+        impulse: 30,
+      };
+    },
+    3,
+    {
+      onAcquire: (n) => {
+        n.mesh.visible = true;
+        n.age = 0;
+      },
+      onRelease: (n) => hideObject(n.mesh),
+      onDispose: (n) => n.mesh.parent?.remove(n.mesh),
+    }
+  );
+
+  const surfaceMushrooms = new FxPool<PooledSurfaceMushroom>(
+    () => {
+      const group = new THREE.Group();
+      const capMat = new THREE.MeshBasicMaterial({
+        color: 0xfef08a,
+        transparent: true,
+        opacity: 0.92,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const stemMat = new THREE.MeshBasicMaterial({
+        color: 0xf97316,
+        transparent: true,
+        opacity: 0.78,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const capMesh = new THREE.Mesh(surfCapGeo, capMat);
+      const stemMesh = new THREE.Mesh(surfStemGeo, stemMat);
+      group.add(stemMesh, capMesh);
+      return { group, capMesh, stemMesh, capMat, stemMat, age: 0, duration: 1.65, baseScale: 5 };
+    },
+    3,
+    {
+      onAcquire: (m) => {
+        m.group.visible = true;
+        m.age = 0;
+      },
+      onRelease: (m) => hideObject(m.group),
+      onDispose: (m) => {
+        m.group.parent?.remove(m.group);
+        m.capMat.dispose();
+        m.stemMat.dispose();
+      },
+    }
+  );
+
+  const bloodBursts = new FxPool<PooledBloodBurst>(
+    () => {
+      const material = new THREE.MeshBasicMaterial({
+        color: 0x991b1b,
+        transparent: true,
+        opacity: 0.96,
+      });
+      const instanced = new THREE.InstancedMesh(dropletGeo, material, MAX_BLOOD_BURST_DROPLETS);
+      instanced.frustumCulled = false;
+      return {
+        instanced,
+        material,
+        count: MAX_BLOOD_BURST_DROPLETS,
+        pos: new Float32Array(MAX_BLOOD_BURST_DROPLETS * 3),
+        vel: new Float32Array(MAX_BLOOD_BURST_DROPLETS * 3),
+        scales: new Float32Array(MAX_BLOOD_BURST_DROPLETS),
+        age: 0,
+        duration: 0.65,
+      };
+    },
+    12,
+    {
+      onAcquire: (b) => {
+        b.instanced.visible = true;
+        b.material.opacity = 0.96;
+        b.age = 0;
+      },
+      onRelease: (b) => hideObject(b.instanced),
+      onDispose: (b) => {
+        b.instanced.parent?.remove(b.instanced);
+        b.material.dispose();
+        b.instanced.dispose();
+      },
+    }
+  );
+
+  const bloodPoolMat = new THREE.MeshStandardMaterial({
+    color: 0x5c070f,
+    roughness: 0.16,
+    metalness: 0.12,
+    transparent: true,
+    opacity: 0.88,
+    depthWrite: false,
+  });
+  const bloodPoolBatch = new THREE.InstancedMesh(poolGeo, bloodPoolMat, 48);
+  bloodPoolBatch.count = 0;
+  bloodPoolBatch.frustumCulled = false;
+  bloodPoolBatch.renderOrder = 2;
+
+  const debrisMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    roughness: 0.56,
+    metalness: 0.15,
+  });
+  const debrisBatch = new THREE.InstancedMesh(debrisGeo, debrisMat, 96);
+  debrisBatch.count = 0;
+  debrisBatch.frustumCulled = false;
+  const initCol = new THREE.Color(0xffffff);
+  for (let i = 0; i < 96; i++) debrisBatch.setColorAt(i, initCol);
+  if (debrisBatch.instanceColor) debrisBatch.instanceColor.needsUpdate = true;
+
+  const flamePuffMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.82,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const flamePuffBatch = new THREE.InstancedMesh(flamePuffGeo, flamePuffMat, 28);
+  flamePuffBatch.count = 0;
+  flamePuffBatch.frustumCulled = false;
+  for (let i = 0; i < 28; i++) flamePuffBatch.setColorAt(i, initCol);
+  if (flamePuffBatch.instanceColor) flamePuffBatch.instanceColor.needsUpdate = true;
+
+  const bloodPools = new FxPool<PooledBloodPool>(
+    () => ({ x: 0, y: 0, z: 0, rotY: 0, age: 0, targetScale: 1.0 }),
+    48,
+    {
+      onAcquire: (p) => {
+        p.age = 0;
+      },
+    }
+  );
+
+  const debrisChunks = new FxPool<PooledSurfaceDebris>(
+    () => ({
+      x: 0,
+      y: 0,
+      z: 0,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      rotX: 0,
+      rotY: 0,
+      rotZ: 0,
+      rx: 0,
+      ry: 0,
+      rz: 0,
+      sx: 1,
+      sy: 1,
+      sz: 1,
+      colorHex: 0x7f1d1d,
+      age: 0,
+      maxAge: 14,
+      settled: false,
+    }),
+    96,
+    {
+      onAcquire: (d) => {
+        d.age = 0;
+        d.settled = false;
+        d.rotX = 0;
+        d.rotY = 0;
+        d.rotZ = 0;
+      },
+    }
+  );
+
+  const flamePuffs = new FxPool<PooledFlamePuff>(
+    () => ({
+      pos: new THREE.Vector3(),
+      vel: new THREE.Vector3(),
+      age: 0,
+      duration: 0.42,
+      startScale: 0.5,
+      endScale: 2.2,
+      jetTint: false,
+    }),
+    28,
+    {
+      onAcquire: (f) => {
+        f.age = 0;
+        f.jetTint = false;
+      },
+    }
+  );
+
+  const c4Charges = new FxPool<PooledStickyC4>(
+    () => {
+      const group = new THREE.Group();
+      const pack = new THREE.Mesh(c4PackGeo, c4PackMat);
+      const ledMat = new THREE.MeshBasicMaterial({ color: 0xef4444 });
+      const led = new THREE.Mesh(c4LedGeo, ledMat);
+      led.position.set(0, 0.08, 0);
+      group.add(pack, led);
+      return { group, ledMat, x: 0, y: 0, z: 0, attachedNpcIdx: -1, age: 0 };
+    },
+    8,
+    {
+      onAcquire: (c) => {
+        c.group.visible = true;
+        c.age = 0;
+        c.attachedNpcIdx = -1;
+      },
+      onRelease: (c) => hideObject(c.group),
+      onDispose: (c) => {
+        c.group.parent?.remove(c.group);
+        c.ledMat.dispose();
+      },
+    }
+  );
+
   return {
     bolts,
     rings,
@@ -953,6 +1713,18 @@ export function createSurfaceFxPools(geos: SurfacePoolGeometries) {
     vortexOrbs,
     antiGravFields,
     meteors,
+    ricochetDiscs,
+    arcBolts,
+    miniNukes,
+    surfaceMushrooms,
+    bloodBursts,
+    bloodPools,
+    debrisChunks,
+    flamePuffs,
+    bloodPoolBatch,
+    debrisBatch,
+    flamePuffBatch,
+    c4Charges,
     dispose: () => {
       bolts.disposeAll();
       rings.disposeAll();
@@ -960,12 +1732,53 @@ export function createSurfaceFxPools(geos: SurfacePoolGeometries) {
       vortexOrbs.disposeAll();
       antiGravFields.disposeAll();
       meteors.disposeAll();
+      ricochetDiscs.disposeAll();
+      arcBolts.disposeAll();
+      miniNukes.disposeAll();
+      surfaceMushrooms.disposeAll();
+      bloodBursts.disposeAll();
+      bloodPools.disposeAll();
+      debrisChunks.disposeAll();
+      flamePuffs.disposeAll();
+      c4Charges.disposeAll();
+
+      bloodPoolBatch.parent?.remove(bloodPoolBatch);
+      debrisBatch.parent?.remove(debrisBatch);
+      flamePuffBatch.parent?.remove(flamePuffBatch);
+      bloodPoolBatch.dispose();
+      debrisBatch.dispose();
+      flamePuffBatch.dispose();
+      bloodPoolMat.dispose();
+      debrisMat.dispose();
+      flamePuffMat.dispose();
 
       vortexCoreMat.dispose();
       vortexRingMat.dispose();
       antiGravRingMat.dispose();
       meteorRockMat.dispose();
       meteorGlowMat.dispose();
+      discCoreGeo.dispose();
+      discRingGeo.dispose();
+      discCoreMat.dispose();
+      discRingMat.dispose();
+      miniBodyGeo.dispose();
+      miniNoseGeo.dispose();
+      miniCollarGeo.dispose();
+      miniFinGeo.dispose();
+      miniPlumeGeo.dispose();
+      miniBodyMat.dispose();
+      miniCollarMat.dispose();
+      miniNoseMat.dispose();
+      miniPlumeMat.dispose();
+      surfCapGeo.dispose();
+      surfStemGeo.dispose();
+      dropletGeo.dispose();
+      poolGeo.dispose();
+      debrisGeo.dispose();
+      flamePuffGeo.dispose();
+      c4PackGeo.dispose();
+      c4LedGeo.dispose();
+      c4PackMat.dispose();
     },
   };
 }

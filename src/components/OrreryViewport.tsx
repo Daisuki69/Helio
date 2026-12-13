@@ -7,6 +7,8 @@ import {
   type ProximityApproach,
   type TelemetrySnapshot,
 } from '../orrery/OrreryEngine';
+import type { SurfaceArrivalState } from '../orrery/step4Mechanics';
+import { prewarmPlanetSurface } from '../orrery/surfacePrewarm';
 import type { OrbitalWeaponId, PlanetIntegrityState } from '../orrery/weaponsAndRagdoll';
 
 export interface OrbitalWeaponActions {
@@ -30,8 +32,9 @@ interface OrreryViewportProps {
   onSelectBody: (bodyId: string | null) => void;
   onTelemetryTick: (snapshot: TelemetrySnapshot) => void;
   onProximityChange: (approach: ProximityApproach | null) => void;
-  onEnterPlanetSurface: (planet: PlanetData) => void;
+  onEnterPlanetSurface: (planet: PlanetData, arrival?: SurfaceArrivalState) => void;
   onPlanetIntegrityChange?: (integrity: Record<string, PlanetIntegrityState>) => void;
+  onWeaponChargeChange?: (charge: number) => void;
 }
 
 export function OrreryViewport({
@@ -50,6 +53,7 @@ export function OrreryViewport({
   onProximityChange,
   onEnterPlanetSurface,
   onPlanetIntegrityChange,
+  onWeaponChargeChange,
 }: OrreryViewportProps) {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<OrreryEngine | null>(null);
@@ -60,13 +64,13 @@ export function OrreryViewport({
   const isWeaponArmedRef = useRef(isWeaponArmed);
   isWeaponArmedRef.current = isWeaponArmed;
 
-  // Keep latest callbacks in refs so the WebGL canvas is mounted exactly once
   const callbacksRef = useRef({
     onSelectBody,
     onTelemetryTick,
     onProximityChange,
     onEnterPlanetSurface,
     onPlanetIntegrityChange,
+    onWeaponChargeChange,
   });
   callbacksRef.current = {
     onSelectBody,
@@ -74,6 +78,7 @@ export function OrreryViewport({
     onProximityChange,
     onEnterPlanetSurface,
     onPlanetIntegrityChange,
+    onWeaponChargeChange,
   };
 
   const initialSystemRef = useRef(system);
@@ -92,9 +97,13 @@ export function OrreryViewport({
         onHoverBody: (id) => setHoveredId(id),
         onTelemetryTick: (snap) => callbacksRef.current.onTelemetryTick(snap),
         onProximityChange: (approach) => callbacksRef.current.onProximityChange(approach),
-        onEnterPlanetSurface: (planet) => callbacksRef.current.onEnterPlanetSurface(planet),
+        onEnterPlanetSurface: (planet, arrival) =>
+          callbacksRef.current.onEnterPlanetSurface(planet, arrival),
+        onPrewarmPlanet: (planet) => prewarmPlanetSurface(planet),
         onPlanetIntegrityChange: (integrity) =>
           callbacksRef.current.onPlanetIntegrityChange?.(integrity),
+        onWeaponChargeChange: (charge) =>
+          callbacksRef.current.onWeaponChargeChange?.(charge),
         onLabelsProject: (projections: LabelProjection[]) => {
           const allowPointer = !isWeaponArmedRef.current;
           for (let i = 0; i < projections.length; i++) {

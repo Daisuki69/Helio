@@ -638,3 +638,204 @@ export function resetDamageMask(mask: DamageMaskBuffer): void {
   mask.hasActiveHeat = false;
   mask.dirty = true;
 }
+
+export function sampleFrostAt(
+  buf: PlanetCrustBuffer,
+  dirX: number,
+  dirY: number,
+  dirZ: number
+): number {
+  const len = Math.hypot(dirX, dirY, dirZ);
+  if (len < 1e-6) return 0;
+  const ix = dirX / len;
+  const iy = dirY / len;
+  const iz = dirZ / len;
+  const { cosLim, minY, maxY } = computeLatitudeBounds(iy, 0.22);
+  let bestFrost = 0;
+  for (let i = 0; i < buf.vertexCount; i++) {
+    const f = buf.frost[i];
+    if (f <= bestFrost) continue;
+    const i3 = i * 3;
+    const ny = buf.unitNormals[i3 + 1];
+    if (ny < minY || ny > maxY) continue;
+    const dot =
+      buf.unitNormals[i3] * ix +
+      ny * iy +
+      buf.unitNormals[i3 + 2] * iz;
+    if (dot >= cosLim) {
+      bestFrost = f;
+    }
+  }
+  return bestFrost;
+}
+
+export function applyTrenchSlice(
+  buf: PlanetCrustBuffer,
+  mask: DamageMaskBuffer,
+  samples: readonly { x: number; y: number; z: number }[],
+  angularRadiusRad: number,
+  depthStrength: number,
+  scorchStrength: number,
+  outPositions: Float32Array,
+  outColors: Float32Array,
+  outFrostPositions?: Float32Array
+): CrustDeformResult {
+  let affectedCount = 0;
+  let maxDepth = 0;
+  let coreExposed = false;
+  let frostChanged = false;
+  for (let s = 0; s < samples.length; s++) {
+    const p = samples[s];
+    const res = applySurfaceCrater(
+      buf,
+      p.x,
+      p.y,
+      p.z,
+      angularRadiusRad,
+      depthStrength,
+      scorchStrength,
+      outPositions,
+      outColors,
+      outFrostPositions
+    );
+    paintDamageCrater(mask, p.x, p.y, p.z, angularRadiusRad, scorchStrength, 1.0);
+    affectedCount += res.affectedCount;
+    if (res.maxDepth > maxDepth) maxDepth = res.maxDepth;
+    if (res.coreExposed) coreExposed = true;
+    if (res.frostChanged) frostChanged = true;
+  }
+  return { affectedCount, maxDepth, coreExposed, frostChanged };
+}
+
+export function paintThermalWave(
+  mask: DamageMaskBuffer,
+  dirX: number,
+  dirY: number,
+  dirZ: number,
+  angularRadiusRad: number,
+  heatStrength = 0.85
+): boolean {
+  const len = Math.hypot(dirX, dirY, dirZ);
+  if (len < 1e-6) return false;
+  const ix = dirX / len;
+  const iy = dirY / len;
+  const iz = dirZ / len;
+  const { cosLim, minY, maxY } = computeLatitudeBounds(iy, angularRadiusRad);
+  let changed = false;
+
+  for (let y = 0; y < mask.height; y++) {
+    const rowBase = y * mask.width;
+    const sampleY = mask.unitNormals[rowBase * 3 + 1];
+    if (sampleY < minY || sampleY > maxY) continue;
+
+    for (let x = 0; x < mask.width; x++) {
+      const i = rowBase + x;
+      const i3 = i * 3;
+      const dot =
+        mask.unitNormals[i3] * ix +
+        mask.unitNormals[i3 + 1] * iy +
+        mask.unitNormals[i3 + 2] * iz;
+      if (dot < cosLim) continue;
+
+      const angle = Math.acos(clamp(dot, -1, 1));
+      if (angle > angularRadiusRad) continue;
+      const u = angle / Math.max(1e-4, angularRadiusRad);
+      const falloff = 0.5 * (1 + Math.cos(u * Math.PI));
+      const addHeat = falloff * heatStrength;
+      mask.thermalHeat[i] = clamp(Math.max(mask.thermalHeat[i], addHeat), 0, 1);
+      mask.scorch[i] = clamp(Math.max(mask.scorch[i], falloff * 0.42), 0, 1);
+      if (mask.frost[i] > 0) {
+        mask.frost[i] = Math.max(0, mask.frost[i] - falloff * 1.35);
+      }
+      trackActiveHeatTexel(mask, i);
+      syncMaskTexel(mask, i);
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    mask.hasActiveHeat = mask.activeHeatCount > 0;
+    mask.dirty = true;
+  }
+  return changed;
+}
+
+export function repairSurfacePatch(
+  buf: PlanetCrustBuffer,
+  mask: DamageMaskBuffer,
+  dirX: number,
+  dirY: number,
+  dirZ: number,
+  angularRadiusRad: number,
+  repairStrength: number,
+  outPositions: Float32Array,
+  outColors: Float32Array,
+  outFrostPositions?: Float32Array
+): { affectedCount: number; frostChanged: boolean } {
+  const len = Math.hypot(dirX, dirY, dirZ);
+  if (len < 1e-6) return { affectedCount: 0, frostChanged: false };
+  const ix = dirX / len;
+  const iy = dirY / len;
+  const iz = dirZ / len;
+  const { cosLim, minY, maxY } = computeLatitudeBounds(iy, angularRadiusRad);
+  let affectedCount = 0;
+  let frostChanged = false;
+
+  for (let i = 0; i < buf.vertexCount; i++) {
+    const i3 = i * 3;
+    const ny = buf.unitNormals[i3 + 1];
+    if (ny < minY || ny > maxY) continue;
+    const dot =
+      buf.unitNormals[i3] * ix +
+      ny * iy +
+      buf.unitNormals[i3 + 2] * iz;
+    if (dot < cosLim) continue;
+    const angle = Math.acos(clamp(dot, -1, 1));
+    if (angle > angularRadiusRad) continue;
+    const u = angle / Math.max(1e-4, angularRadiusRad);
+    const falloff = 0.5 * (1 + Math.cos(u * Math.PI)) * repairStrength;
+    if (
+      Math.abs(buf.craterDepth[i]) > 1e-4 ||
+      buf.scorch[i] > 1e-4 ||
+      buf.frost[i] > 1e-4
+    ) {
+      buf.craterDepth[i] *= Math.max(0, 1 - falloff);
+      buf.scorch[i] = Math.max(0, buf.scorch[i] - falloff * 1.1);
+      if (buf.frost[i] > 0) {
+        buf.frost[i] = Math.max(0, buf.frost[i] - falloff * 1.1);
+        frostChanged = true;
+      }
+      writeVertexState(buf, i, outPositions, outColors, outFrostPositions);
+      affectedCount++;
+    }
+  }
+
+  let maskChanged = false;
+  for (let y = 0; y < mask.height; y++) {
+    const rowBase = y * mask.width;
+    const sampleY = mask.unitNormals[rowBase * 3 + 1];
+    if (sampleY < minY || sampleY > maxY) continue;
+    for (let x = 0; x < mask.width; x++) {
+      const i = rowBase + x;
+      const i3 = i * 3;
+      const dot =
+        mask.unitNormals[i3] * ix +
+        mask.unitNormals[i3 + 1] * iy +
+        mask.unitNormals[i3 + 2] * iz;
+      if (dot < cosLim) continue;
+      const angle = Math.acos(clamp(dot, -1, 1));
+      if (angle > angularRadiusRad) continue;
+      const u = angle / Math.max(1e-4, angularRadiusRad);
+      const falloff = 0.5 * (1 + Math.cos(u * Math.PI)) * repairStrength;
+      mask.scorch[i] = Math.max(0, mask.scorch[i] - falloff * 1.2);
+      mask.thermalHeat[i] = Math.max(0, mask.thermalHeat[i] - falloff * 1.5);
+      mask.frost[i] = Math.max(0, mask.frost[i] - falloff * 1.2);
+      mask.rimMask[i] = Math.max(0, mask.rimMask[i] - falloff * 1.2);
+      syncMaskTexel(mask, i);
+      maskChanged = true;
+    }
+  }
+  if (maskChanged) mask.dirty = true;
+
+  return { affectedCount, frostChanged };
+}

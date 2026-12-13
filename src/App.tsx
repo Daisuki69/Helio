@@ -12,13 +12,17 @@ import type {
 } from './orrery/OrreryEngine';
 import { audioEngine } from './orrery/audioEngine';
 import { playWeaponSfx } from './orrery/sfx';
+import type { SurfaceArrivalState } from './orrery/step4Mechanics';
 import {
   getOrbitalWeapon,
-  ORBITAL_WEAPONS,
+  getOrbitalWeaponsByCategory,
+  ORBITAL_WEAPON_CATEGORIES,
+  type OrbitalWeaponCategoryId,
   type OrbitalWeaponId,
   type PlanetIntegrityState,
 } from './orrery/weaponsAndRagdoll';
 import { useIsMobile } from './utils/useIsMobile';
+import { loadUserPrefs, saveUserPrefs } from './utils/userPrefs';
 
 const SurfaceWorldView = lazy(() =>
   import('./components/SurfaceWorldView').then((m) => ({ default: m.SurfaceWorldView }))
@@ -28,37 +32,75 @@ export default function App() {
   const isMobile = useIsMobile();
   const solarSystem = STAR_SYSTEMS[0];
 
-  const [focusedBodyId, setFocusedBodyId] = useState<string | null>(null);
-  const [isHudCollapsed, setIsHudCollapsed] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth < 640 : false
+  const initialPrefs = useMemo(
+    () =>
+      loadUserPrefs(typeof window !== 'undefined' ? window.localStorage : null, {
+        showOrbits: true,
+        showHabitableZone: true,
+        showEclipticGrid: true,
+        showLabels: true,
+        isPlaying: true,
+        timeScaleDaysPerSec: solarSystem.defaultTimeScaleDaysPerSec,
+        isAudioMuted: audioEngine.isMuted(),
+        isHudCollapsed: typeof window !== 'undefined' ? window.innerWidth < 640 : false,
+      }),
+    [solarSystem.defaultTimeScaleDaysPerSec]
   );
+
+  const [focusedBodyId, setFocusedBodyId] = useState<string | null>(null);
+  const [isHudCollapsed, setIsHudCollapsed] = useState(() => initialPrefs.isHudCollapsed);
   const [isPadCollapsed, setIsPadCollapsed] = useState(false);
   const [epochResetToken, setEpochResetToken] = useState(0);
 
-  // Free-aim armed orbital weapon (null = Free Cam) & planetary integrity state
+  const [activeOrbitalCategory, setActiveOrbitalCategory] =
+    useState<OrbitalWeaponCategoryId>('energy');
   const [armedOrbitalWeapon, setArmedOrbitalWeapon] = useState<OrbitalWeaponId | null>(null);
+  const [weaponCharge, setWeaponCharge] = useState(0);
   const [planetIntegrity, setPlanetIntegrity] = useState<Record<string, PlanetIntegrityState>>({});
-  const [isAudioMuted, setIsAudioMuted] = useState(() => audioEngine.isMuted());
+  const [isAudioMuted, setIsAudioMuted] = useState(() => initialPrefs.isAudioMuted);
 
-  // Orbital <-> Surface World state & atmospheric cloud dive veil
   const [viewMode, setViewMode] = useState<'orbital' | 'surface'>('orbital');
   const [surfacePlanet, setSurfacePlanet] = useState<PlanetData | null>(null);
+  const [surfaceArrival, setSurfaceArrival] = useState<SurfaceArrivalState | null>(null);
   const [returnedPlanetId, setReturnedPlanetId] = useState<string | null>(null);
   const [proximityApproach, setProximityApproach] = useState<ProximityApproach | null>(null);
   const [entryFlashOpacity, setEntryFlashOpacity] = useState(0);
   const [showPerfOverlay, setShowPerfOverlay] = useState(false);
 
+  const reentryTimerRef = useRef<number | null>(null);
   const movePadHandlerRef = useRef<((f: number, r: number, v?: number) => void) | null>(null);
   const weaponActionsRef = useRef<OrbitalWeaponActions | null>(null);
 
   const [options, setOptions] = useState<OrreryOptions>({
-    showOrbits: true,
-    showHabitableZone: true,
-    showEclipticGrid: true,
-    showLabels: true,
-    isPlaying: true,
-    timeScaleDaysPerSec: solarSystem.defaultTimeScaleDaysPerSec,
+    showOrbits: initialPrefs.showOrbits,
+    showHabitableZone: initialPrefs.showHabitableZone,
+    showEclipticGrid: initialPrefs.showEclipticGrid,
+    showLabels: initialPrefs.showLabels,
+    isPlaying: initialPrefs.isPlaying,
+    timeScaleDaysPerSec: initialPrefs.timeScaleDaysPerSec,
   });
+
+  useEffect(() => {
+    saveUserPrefs(typeof window !== 'undefined' ? window.localStorage : null, {
+      showOrbits: options.showOrbits,
+      showHabitableZone: options.showHabitableZone,
+      showEclipticGrid: options.showEclipticGrid,
+      showLabels: options.showLabels,
+      isPlaying: options.isPlaying,
+      timeScaleDaysPerSec: options.timeScaleDaysPerSec,
+      isAudioMuted,
+      isHudCollapsed,
+    });
+  }, [
+    options.showOrbits,
+    options.showHabitableZone,
+    options.showEclipticGrid,
+    options.showLabels,
+    options.isPlaying,
+    options.timeScaleDaysPerSec,
+    isAudioMuted,
+    isHudCollapsed,
+  ]);
 
   // Sync armed orbital weapon to Three.js engine
   useEffect(() => {
@@ -66,13 +108,25 @@ export default function App() {
     weaponActionsRef.current?.setArmedWeapon(active);
   }, [armedOrbitalWeapon, viewMode]);
 
-  // Bind passive first-gesture audio unlock & keep mute state synchronized
   useEffect(() => {
+    const preventContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('contextmenu', preventContextMenu);
+    return () => {
+      window.removeEventListener('contextmenu', preventContextMenu);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (audioEngine.isMuted() !== initialPrefs.isAudioMuted) {
+      audioEngine.setMuted(initialPrefs.isAudioMuted);
+    }
     audioEngine.bindAutoUnlock();
     return audioEngine.subscribe((snap) => {
       setIsAudioMuted(snap.muted);
     });
-  }, []);
+  }, [initialPrefs.isAudioMuted]);
 
   // Seamlessly adapt background soundtrack & wind bed between Orbital Space and Planetary Surfaces
   useEffect(() => {
@@ -122,6 +176,14 @@ export default function App() {
   const handleSelectOrbitalWeapon = useCallback((id: string | null) => {
     playWeaponSfx(id ? 'ui-weapon-equip' : 'ui-weapon-holster');
     setArmedOrbitalWeapon(id as OrbitalWeaponId | null);
+    if (id) {
+      setActiveOrbitalCategory(getOrbitalWeapon(id as OrbitalWeaponId).category);
+    }
+  }, []);
+
+  const handleSelectOrbitalCategory = useCallback((catId: string) => {
+    playWeaponSfx('ui-click');
+    setActiveOrbitalCategory(catId as OrbitalWeaponCategoryId);
   }, []);
 
   const handleOrbitalFireHeld = useCallback((held: boolean) => {
@@ -132,30 +194,57 @@ export default function App() {
     weaponActionsRef.current?.restoreAll();
   }, []);
 
+  const clearReentryTimer = useCallback(() => {
+    if (reentryTimerRef.current !== null) {
+      window.clearTimeout(reentryTimerRef.current);
+      reentryTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearReentryTimer(), [clearReentryTimer]);
+
+  const handleSurfaceReady = useCallback(() => {
+    clearReentryTimer();
+    setEntryFlashOpacity(0);
+  }, [clearReentryTimer]);
+
   const handleEnterPlanetSurface = useCallback(
-    (planet: PlanetData) => {
+    (planet: PlanetData, arrival?: SurfaceArrivalState) => {
       if (planetIntegrity[planet.id]?.destroyed) return;
+      clearReentryTimer();
+      playWeaponSfx('reentry-whoosh');
       playWeaponSfx('enter-atmosphere');
       setProximityApproach(null);
       setArmedOrbitalWeapon(null);
       setFocusedBodyId(planet.id);
-      setEntryFlashOpacity(0.92);
+      setEntryFlashOpacity(0.96);
+      setSurfaceArrival(arrival ?? null);
       setSurfacePlanet(planet);
       setViewMode('surface');
-      window.setTimeout(() => setEntryFlashOpacity(0), 120);
+      reentryTimerRef.current = window.setTimeout(() => {
+        setEntryFlashOpacity(0);
+        reentryTimerRef.current = null;
+      }, 2400);
     },
-    [planetIntegrity]
+    [clearReentryTimer, planetIntegrity]
   );
 
   const handleLaunchToOrbit = useCallback(() => {
+    clearReentryTimer();
     playWeaponSfx('launch-orbit');
     if (surfacePlanet) {
       setReturnedPlanetId(surfacePlanet.id);
       setFocusedBodyId(surfacePlanet.id);
     }
+    setEntryFlashOpacity(0.76);
     setViewMode('orbital');
     setSurfacePlanet(null);
-  }, [surfacePlanet]);
+    setSurfaceArrival(null);
+    reentryTimerRef.current = window.setTimeout(() => {
+      setEntryFlashOpacity(0);
+      reentryTimerRef.current = null;
+    }, 110);
+  }, [clearReentryTimer, surfacePlanet]);
 
   const handleOrbitalMovePad = useCallback((forward: number, right: number, vertical: number) => {
     movePadHandlerRef.current?.(forward, right, vertical);
@@ -185,9 +274,26 @@ export default function App() {
         return;
       }
 
-      if (e.key >= '1' && e.key <= '8') {
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const curIdx = ORBITAL_WEAPON_CATEGORIES.findIndex(
+          (c) => c.id === activeOrbitalCategory
+        );
+        const step = e.shiftKey ? -1 : 1;
+        const nextCat =
+          ORBITAL_WEAPON_CATEGORIES[
+            (curIdx + step + ORBITAL_WEAPON_CATEGORIES.length) %
+              ORBITAL_WEAPON_CATEGORIES.length
+          ];
+        if (nextCat) {
+          handleSelectOrbitalCategory(nextCat.id);
+        }
+        return;
+      }
+
+      if (e.key >= '1' && e.key <= '4') {
         const idx = Number(e.key) - 1;
-        const weapon = ORBITAL_WEAPONS[idx];
+        const weapon = getOrbitalWeaponsByCategory(activeOrbitalCategory)[idx];
         if (weapon) {
           handleSelectOrbitalWeapon(weapon.id);
         }
@@ -232,33 +338,44 @@ export default function App() {
       window.removeEventListener('keyup', onKeyUp);
     };
   }, [
+    activeOrbitalCategory,
     armedOrbitalWeapon,
     focusedBodyId,
     handleLaunchToOrbit,
+    handleSelectOrbitalCategory,
     handleSelectOrbitalWeapon,
     handleStepBody,
     handleToggleAudioMute,
     viewMode,
   ]);
 
+  const orbitalCategoryItems = useMemo(
+    () =>
+      ORBITAL_WEAPON_CATEGORIES.map((c) => ({
+        id: c.id,
+        label: c.label,
+        accentHex: c.accentHex,
+      })),
+    []
+  );
+
   const orbitalWeaponItems = useMemo(
     () =>
-      ORBITAL_WEAPONS.map((w) => ({
+      getOrbitalWeaponsByCategory(activeOrbitalCategory).map((w) => ({
         id: w.id,
         label: w.shortLabel,
         accentHex: w.accentHex,
         description: w.description,
       })),
-    []
+    [activeOrbitalCategory]
   );
 
   const affectedPlanetsCount = useMemo(
     () =>
-      solarSystem.planets.filter((p) => {
-        const st = planetIntegrity[p.id];
-        return Boolean(st && (st.destroyed || st.scarCount > 0));
-      }).length,
-    [planetIntegrity, solarSystem.planets]
+      Object.values(planetIntegrity).filter(
+        (st) => Boolean(st && (st.destroyed || st.scarCount > 0))
+      ).length,
+    [planetIntegrity]
   );
 
   const armedOrbitalSpec = armedOrbitalWeapon ? getOrbitalWeapon(armedOrbitalWeapon) : null;
@@ -290,6 +407,7 @@ export default function App() {
         onProximityChange={setProximityApproach}
         onEnterPlanetSurface={handleEnterPlanetSurface}
         onPlanetIntegrityChange={setPlanetIntegrity}
+        onWeaponChargeChange={setWeaponCharge}
       />
 
       {viewMode === 'orbital' && (
@@ -319,9 +437,46 @@ export default function App() {
             </div>
           )}
 
-          {/* Vertical Left-Side Orbital Weapon Sidebar */}
+          {armedOrbitalSpec && (
+            <div
+              aria-live="polite"
+              className="fixed top-14 left-1/2 -translate-x-1/2 z-30 pointer-events-none flex flex-col items-center gap-1"
+            >
+              <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-[#090d16]/88 border border-slate-700/80 text-[11px] text-slate-200 max-w-[90vw]">
+                <span
+                  aria-hidden="true"
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: armedOrbitalSpec.accentHex }}
+                />
+                <span className="font-semibold text-white whitespace-nowrap">
+                  {armedOrbitalSpec.name}
+                </span>
+                {!isMobile && (
+                  <span className="text-slate-400 truncate max-w-[290px]">
+                    {armedOrbitalSpec.description}
+                  </span>
+                )}
+              </div>
+              {armedOrbitalSpec.id === 'railgun' && (
+                <div className="w-40 h-1.5 rounded-full bg-slate-900/90 border border-slate-700/80 overflow-hidden">
+                  <div
+                    className="h-full transition-[width] duration-75"
+                    style={{
+                      width: `${Math.round(weaponCharge * 100)}%`,
+                      backgroundColor:
+                        weaponCharge >= 0.92 ? '#fde047' : armedOrbitalSpec.accentHex,
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
           <WeaponSidebar
             mode="orbital"
+            categories={orbitalCategoryItems}
+            activeCategoryId={activeOrbitalCategory}
+            onSelectCategory={handleSelectOrbitalCategory}
             items={orbitalWeaponItems}
             activeWeaponId={armedOrbitalWeapon}
             isMobile={isMobile}
@@ -375,26 +530,25 @@ export default function App() {
         </>
       )}
 
-      {/* Dedicated Biome-Matched 3D Planet Surface World (lazy-loaded on landing) */}
       {viewMode === 'surface' && surfacePlanet && (
         <Suspense fallback={null}>
           <SurfaceWorldView
             planet={surfacePlanet}
             star={solarSystem.star}
+            arrival={surfaceArrival}
             isMobile={isMobile}
             isPadCollapsed={isPadCollapsed}
             isAudioMuted={isAudioMuted}
             onToggleAudioMute={handleToggleAudioMute}
             onTogglePadCollapse={() => setIsPadCollapsed((v) => !v)}
             onLaunchToOrbit={handleLaunchToOrbit}
+            onSurfaceReady={handleSurfaceReady}
           />
         </Suspense>
       )}
 
-      {/* Toggleable Renderer Performance Overlay (P key) */}
       {showPerfOverlay && <PerfOverlay />}
 
-      {/* Luminous Volumetric Cloud Mist Veil + Rushing Reentry Streaks during Atmospheric Descent */}
       {activeVeilOpacity > 0.005 && (
         <div
           aria-hidden="true"

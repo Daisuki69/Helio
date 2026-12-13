@@ -31,6 +31,12 @@ import {
   type DamageMaskBuffer,
   type PlanetCrustBuffer,
 } from './planetDamage';
+import {
+  createBeltDestructionState,
+  createRingDamageMask,
+  type BeltDestructionState,
+  type RingDamageMask,
+} from './spaceDestruction';
 import { VaginaOrbitSimulator, type VaginaMoonPose } from './vaginaOrbit';
 
 export interface VaginaMoonParts {
@@ -48,6 +54,7 @@ export interface BuiltMoon {
   data: MoonData;
   orbitPivot: THREE.Group;
   mesh: THREE.Object3D;
+  material?: THREE.MeshStandardMaterial;
   vaginaParts?: VaginaMoonParts;
   orbitSim?: VaginaOrbitSimulator;
   trailPositions?: Float32Array;
@@ -80,6 +87,11 @@ export interface BuiltPlanet {
   cloudUniforms?: PlanetCloudShaderUniforms[];
   atmoHandle?: PlanetAtmosphereHandle;
   ringHandle?: PlanetaryRingHandle;
+  ringMesh?: THREE.Mesh;
+  ringDamageMask?: RingDamageMask;
+  ringDamageTexture?: THREE.DataTexture;
+  ringInnerRadius?: number;
+  ringOuterRadius?: number;
   maxTerrainScale: number;
   focusRingMesh: THREE.Mesh;
   axisGroup: THREE.Group;
@@ -93,11 +105,23 @@ export interface BuiltPlanet {
 export interface BuiltStar {
   data: StarData;
   rootGroup: THREE.Group;
+  surfaceMesh: THREE.Mesh;
+  coronaMesh: THREE.Mesh;
+  glowSprite: THREE.Sprite;
+  glowMat: THREE.SpriteMaterial;
+  baseGlowScale: number;
+  pulsarJetGroup: THREE.Group;
   surfaceMat: THREE.ShaderMaterial;
   coronaMat: THREE.ShaderMaterial;
   gimbalGroup: THREE.Group;
   gimbalMaterials: { mat: THREE.Material; baseOpacity: number }[];
   proxyMesh: THREE.Mesh;
+}
+
+export interface BuiltBelt {
+  mesh: THREE.InstancedMesh;
+  state: BeltDestructionState;
+  initMatrices: THREE.Matrix4[];
 }
 
 export interface BuiltSystem {
@@ -109,6 +133,7 @@ export interface BuiltSystem {
   eclipticGroup: THREE.Group;
   eclipticMaterials: { mat: THREE.Material; baseOpacity: number }[];
   beltMesh?: THREE.InstancedMesh;
+  beltData?: BuiltBelt;
   beltAngularSpeed: number;
   raycastProxies: THREE.Object3D[];
   disposables: { dispose: () => void }[];
@@ -210,19 +235,47 @@ function buildStarAssembly(
   const rootGroup = new THREE.Group();
   rootGroup.name = `star-${star.id}`;
 
-  // 1. Animated Photosphere
-  const sphereGeo = new THREE.SphereGeometry(star.radiusVisual, 40, 32);
+  const sphereGeo = new THREE.SphereGeometry(star.radiusVisual, 96, 64);
   const surfaceMat = createStarSurfaceMaterial(
     star.coreColor,
     star.surfaceColor,
-    star.coronaColor
+    star.coronaColor,
+    star.radiusVisual
   );
   const surfaceMesh = new THREE.Mesh(sphereGeo, surfaceMat);
   rootGroup.add(surfaceMesh);
   disposables.push(sphereGeo, surfaceMat);
 
-  // 2. Chromosphere Fresnel Corona Shell
-  const coronaGeo = new THREE.SphereGeometry(star.radiusVisual * 1.13, 32, 24);
+  const promGeo = new THREE.TorusGeometry(star.radiusVisual * 0.16, star.radiusVisual * 0.014, 10, 28, Math.PI);
+  const promMat = new THREE.MeshBasicMaterial({
+    color: new THREE.Color(star.coronaColor),
+    transparent: true,
+    opacity: 0.62,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  for (let pIdx = 0; pIdx < 6; pIdx++) {
+    const lat = (pIdx % 2 === 0 ? 1 : -1) * (0.22 + (pIdx * 0.14));
+    const lon = pIdx * 1.08 + 0.3;
+    const arch = new THREE.Mesh(promGeo, promMat);
+    const nx = Math.cos(lat) * Math.cos(lon);
+    const ny = Math.sin(lat);
+    const nz = Math.cos(lat) * Math.sin(lon);
+    arch.position.set(
+      nx * star.radiusVisual * 0.96,
+      ny * star.radiusVisual * 0.96,
+      nz * star.radiusVisual * 0.96
+    );
+    arch.lookAt(nx * star.radiusVisual * 2, ny * star.radiusVisual * 2, nz * star.radiusVisual * 2);
+    arch.rotateX(Math.PI * 0.5);
+    arch.rotateZ(pIdx * 0.9);
+    const archScale = 0.8 + (pIdx % 3) * 0.32;
+    arch.scale.set(archScale, archScale * 0.85, archScale);
+    surfaceMesh.add(arch);
+  }
+  disposables.push(promGeo, promMat);
+
+  const coronaGeo = new THREE.SphereGeometry(star.radiusVisual * 1.09, 64, 48);
   const coronaMat = createStarCoronaShellMaterial(star.coronaColor);
   const coronaMesh = new THREE.Mesh(coronaGeo, coronaMat);
   coronaMesh.renderOrder = 2;
@@ -299,9 +352,36 @@ function buildStarAssembly(
   rootGroup.add(proxyMesh);
   disposables.push(proxyGeo, proxyMat);
 
+  const pulsarJetGroup = new THREE.Group();
+  const jetGeo = new THREE.ConeGeometry(star.radiusVisual * 0.22, star.radiusVisual * 6.5, 16, 1, true);
+  const jetMat = new THREE.MeshBasicMaterial({
+    color: 0x7dd3fc,
+    transparent: true,
+    opacity: 0.62,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const northJet = new THREE.Mesh(jetGeo, jetMat);
+  northJet.position.y = star.radiusVisual * 3.35;
+  northJet.rotation.x = Math.PI;
+  const southJet = new THREE.Mesh(jetGeo, jetMat);
+  southJet.position.y = -star.radiusVisual * 3.35;
+  pulsarJetGroup.add(northJet, southJet);
+  pulsarJetGroup.rotation.z = 0.28;
+  pulsarJetGroup.visible = false;
+  rootGroup.add(pulsarJetGroup);
+  disposables.push(jetGeo, jetMat);
+
   return {
     data: star,
     rootGroup,
+    surfaceMesh,
+    coronaMesh,
+    glowSprite,
+    glowMat,
+    baseGlowScale: glowScale,
+    pulsarJetGroup,
     surfaceMat,
     coronaMat,
     gimbalGroup,
@@ -696,7 +776,14 @@ function buildPlanetAssembly(
       side: THREE.FrontSide,
       depthWrite: false,
     });
-    cloudUniforms.push(enhanceCloudLayerMaterial(cloudMat, planet.radiusVisual, 'lower'));
+    cloudUniforms.push(
+      enhanceCloudLayerMaterial(
+        cloudMat,
+        planet.radiusVisual,
+        'lower',
+        surfaceUniforms
+      )
+    );
     cloudMesh = new THREE.Mesh(cloudGeo, cloudMat);
     cloudMesh.renderOrder = 2;
 
@@ -794,17 +881,40 @@ function buildPlanetAssembly(
     }
   }
 
-  // 4. Annular Planetary Rings (analytical ray-sphere planet eclipse shadow + phase scattering)
+  let ringMesh: THREE.Mesh | undefined;
+  let ringDamageMask: RingDamageMask | undefined;
+  let ringDamageTexture: THREE.DataTexture | undefined;
+  let ringInnerRadius: number | undefined;
+  let ringOuterRadius: number | undefined;
   if (planet.rings && ringTex) {
     const ringInner = planet.radiusVisual * planet.rings.innerFactor;
     const ringOuter = planet.radiusVisual * planet.rings.outerFactor;
+    ringInnerRadius = ringInner;
+    ringOuterRadius = ringOuter;
     const ringGeo = createRadialRingGeometry(ringInner, ringOuter, 128);
     ringGeo.rotateX(-Math.PI / 2);
-    ringHandle = createPlanetaryRingMaterial(ringTex, planet.rings.opacity, planet.radiusVisual);
-    const ringMesh = new THREE.Mesh(ringGeo, ringHandle.material);
+    ringDamageMask = createRingDamageMask(32, 128);
+    ringDamageTexture = new THREE.DataTexture(
+      ringDamageMask.data,
+      ringDamageMask.radialRes,
+      ringDamageMask.angularRes,
+      THREE.RGBAFormat
+    );
+    ringDamageTexture.wrapS = THREE.ClampToEdgeWrapping;
+    ringDamageTexture.wrapT = THREE.RepeatWrapping;
+    ringDamageTexture.magFilter = THREE.LinearFilter;
+    ringDamageTexture.minFilter = THREE.LinearFilter;
+    ringDamageTexture.needsUpdate = true;
+    ringHandle = createPlanetaryRingMaterial(
+      ringTex,
+      planet.rings.opacity,
+      planet.radiusVisual,
+      ringDamageTexture
+    );
+    ringMesh = new THREE.Mesh(ringGeo, ringHandle.material);
     ringMesh.renderOrder = 4;
     tiltGroup.add(ringMesh);
-    disposables.push(ringGeo, ringHandle.material);
+    disposables.push(ringGeo, ringHandle.material, ringDamageTexture);
   }
 
   // 5. Axial Spin Pole Spindle & Focus Reticle Ring (instrument accent shown when focused)
@@ -905,6 +1015,7 @@ function buildPlanetAssembly(
       disposables.push(mOrbitGeo, mOrbitMat);
 
       let mMesh: THREE.Object3D;
+      let mMaterial: THREE.MeshStandardMaterial | undefined;
       let vaginaParts: VaginaMoonParts | undefined;
       if (isVaginaMoon && orbitSim) {
         const builtMoon = buildVaginaMoonAssembly(
@@ -946,6 +1057,7 @@ function buildPlanetAssembly(
           roughness: 0.9,
           metalness: 0.05,
         });
+        mMaterial = mMat;
         mMesh = new THREE.Mesh(mGeo, mMat);
         mMesh.position.set(
           Math.cos(mData.initialAngleRad) * mData.orbitRadiusVisual,
@@ -956,7 +1068,6 @@ function buildPlanetAssembly(
       }
 
       orbitPivot.add(mMesh);
-      // Vagina Moon orbits coaxially inside tiltGroup so its entry lines up directly with Dick Planet's tip
       if (isVaginaMoon) {
         tiltGroup.add(orbitPivot);
       } else {
@@ -967,6 +1078,7 @@ function buildPlanetAssembly(
         data: mData,
         orbitPivot,
         mesh: mMesh,
+        material: mMaterial,
         vaginaParts,
         orbitSim,
         trailPositions,
@@ -1011,6 +1123,11 @@ function buildPlanetAssembly(
     cloudUniforms: cloudUniforms.length > 0 ? cloudUniforms : undefined,
     atmoHandle,
     ringHandle,
+    ringMesh,
+    ringDamageMask,
+    ringDamageTexture,
+    ringInnerRadius,
+    ringOuterRadius,
     maxTerrainScale,
     focusRingMesh,
     axisGroup,
@@ -1141,13 +1258,10 @@ function buildEclipticStage(
   return { eclipticGroup, eclipticMaterials, habitableZoneMesh };
 }
 
-/**
- * Builds an instanced asteroid or debris belt with mineral color & scale variation.
- */
 function buildAsteroidBelt(
   belt: BeltConfig,
   disposables: { dispose: () => void }[]
-): THREE.InstancedMesh {
+): BuiltBelt {
   const geo = new THREE.DodecahedronGeometry(2.6, 0);
   const mat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
@@ -1162,8 +1276,10 @@ function buildAsteroidBelt(
   const cA = new THREE.Color(belt.colorA);
   const cB = new THREE.Color(belt.colorB);
   const tmpColor = new THREE.Color();
+  const localPositions = new Float32Array(instanceCount * 3);
+  const radii = new Float32Array(instanceCount);
+  const initMatrices: THREE.Matrix4[] = [];
 
-  // Deterministic pseudo-random distribution
   let s = 13379;
   const rand = () => {
     s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
@@ -1172,11 +1288,13 @@ function buildAsteroidBelt(
 
   for (let i = 0; i < instanceCount; i++) {
     const angle = rand() * Math.PI * 2;
-    const radialT = (rand() + rand()) * 0.5; // Gaussian-like concentration near belt center
+    const radialT = (rand() + rand()) * 0.5;
     const r = belt.innerRadiusVisual + radialT * (belt.outerRadiusVisual - belt.innerRadiusVisual);
     const y = (rand() - 0.5) * 2 * belt.verticalSpread;
+    const px = Math.cos(angle) * r;
+    const pz = Math.sin(angle) * r;
 
-    dummy.position.set(Math.cos(angle) * r, y, Math.sin(angle) * r);
+    dummy.position.set(px, y, pz);
     dummy.rotation.set(rand() * Math.PI, rand() * Math.PI, rand() * Math.PI);
     const sx = 0.55 + rand() * 1.35;
     const sy = 0.45 + rand() * 0.95;
@@ -1184,6 +1302,12 @@ function buildAsteroidBelt(
     dummy.scale.set(sx, sy, sz);
     dummy.updateMatrix();
     mesh.setMatrixAt(i, dummy.matrix);
+    initMatrices.push(dummy.matrix.clone());
+
+    localPositions[i * 3] = px;
+    localPositions[i * 3 + 1] = y;
+    localPositions[i * 3 + 2] = pz;
+    radii[i] = Math.max(sx, sy, sz) * 3.4;
 
     tmpColor.copy(cA).lerp(cB, rand());
     mesh.setColorAt(i, tmpColor);
@@ -1191,10 +1315,19 @@ function buildAsteroidBelt(
 
   mesh.instanceMatrix.needsUpdate = true;
   if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-  mesh.frustumCulled = false; // Belt rotates dynamically
-  disposables.push(geo, mat);
+  mesh.frustumCulled = false;
+  disposables.push(mesh, geo, mat);
 
-  return mesh;
+  return {
+    mesh,
+    state: createBeltDestructionState(
+      belt.innerRadiusVisual,
+      belt.outerRadiusVisual,
+      localPositions,
+      radii
+    ),
+    initMatrices,
+  };
 }
 
 /**
@@ -1301,11 +1434,12 @@ export function buildStarSystem(
   systemGroup.add(eclipticGroup);
   systemGroup.add(habitableZoneMesh);
 
-  // Optional Asteroid / Debris Belt
   let beltMesh: THREE.InstancedMesh | undefined;
+  let beltData: BuiltBelt | undefined;
   let beltAngularSpeed = 0;
   if (system.belt) {
-    beltMesh = buildAsteroidBelt(system.belt, disposables);
+    beltData = buildAsteroidBelt(system.belt, disposables);
+    beltMesh = beltData.mesh;
     beltAngularSpeed = system.belt.angularSpeed;
     systemGroup.add(beltMesh);
   }
@@ -1319,6 +1453,7 @@ export function buildStarSystem(
     eclipticGroup,
     eclipticMaterials,
     beltMesh,
+    beltData,
     beltAngularSpeed,
     raycastProxies,
     disposables,

@@ -14,6 +14,7 @@ export interface DescentMetrics {
 
 export const BASE_SPACE_FOV_DEG = 28;
 export const MIN_DIVE_FOV_DEG = 16;
+export const MIN_SUN_SKIM_FOV_DEG = 10.5;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -97,4 +98,38 @@ export function computeOrbitFocusPosition(
     y: centerY + distance * Math.sin(el),
     z: centerZ + distance * cosEl * Math.cos(azimuthRad),
   };
+}
+
+export function computeSunlitOrbitAzimuth(
+  planetX: number,
+  planetZ: number,
+  reliefOffsetRad = 0.16
+): number {
+  if (Math.hypot(planetX, planetZ) <= 0.01) {
+    return 0.65;
+  }
+  return Math.atan2(-planetX, -planetZ) + reliefOffsetRad;
+}
+
+export interface StarApproachMetrics {
+  warnRadius: number;
+  minRadius: number;
+  progress: number;
+  targetFovDeg: number;
+}
+
+export function computeStarApproachMetrics(
+  distanceFromCenter: number,
+  starRadius: number
+): StarApproachMetrics {
+  const safeR = Math.max(0.1, starRadius);
+  const warnRadius = safeR * 3.6;
+  const minRadius = safeR * 1.028;
+  const span = Math.max(0.01, warnRadius - minRadius);
+  const progress = clamp((warnRadius - distanceFromCenter) / span, 0, 1);
+  const fovT = clamp((progress - 0.04) / 0.84, 0, 1);
+  const smoothFovT = fovT * fovT * (3 - 2 * fovT);
+  const targetFovDeg =
+    BASE_SPACE_FOV_DEG - smoothFovT * (BASE_SPACE_FOV_DEG - MIN_SUN_SKIM_FOV_DEG);
+  return { warnRadius, minRadius, progress, targetFovDeg };
 }

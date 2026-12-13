@@ -105,6 +105,29 @@ describe('surface cylindrical collision solver', () => {
     assert.equal(isSurfacePointClear(0, 0, 0.5, [dome]), false);
     assert.equal(isSurfacePointClear(0, 10, 0.5, [dome]), true);
   });
+
+  it('completely ignores deactivated destroyed colliders with zero radius', () => {
+    const destroyedDome: SurfaceCylinderCollider = {
+      x: 0,
+      z: 0,
+      radius: 0,
+      baseY: 0,
+      topY: -999,
+      standable: true,
+    };
+    const agentPos = new THREE.Vector2(0.05, 0.05);
+    assert.equal(resolveAgent2DCollisions(agentPos, 0.42, [destroyedDome]), false);
+    assert.equal(agentPos.x, 0.05);
+    assert.equal(agentPos.y, 0.05);
+    assert.equal(isSurfacePointClear(0, 0, 0.5, [destroyedDome]), true);
+
+    const playerPos = new THREE.Vector3(0, 1.72, 0);
+    const playerVel = new THREE.Vector3(0, 0, -4);
+    const out: SurfaceCollisionResult = { collided: false, supportY: -Infinity };
+    resolveSurfaceMovement(playerPos, playerVel, 0, -0.2, 0, 0.52, 1.8, [destroyedDome], out);
+    assert.equal(out.collided, false);
+    assert.equal(out.supportY, -Infinity);
+  });
 });
 
 describe('orbital 3D sphere collision solver', () => {

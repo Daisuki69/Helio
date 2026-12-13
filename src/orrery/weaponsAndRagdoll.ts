@@ -1,126 +1,47 @@
 import type { SurfaceCylinderCollider } from './collisions';
+export {
+  getOrbitalWeapon,
+  getOrbitalWeaponsByCategory,
+  ORBITAL_WEAPON_CATEGORIES,
+  ORBITAL_WEAPONS,
+  type OrbitalWeaponCategoryId,
+  type OrbitalWeaponCategorySpec,
+  type OrbitalWeaponId,
+  type OrbitalWeaponSpec,
+} from './orbitalWeaponCatalog';
 
-// ---------------------------------------------------------------------------
-// 1. Expanded Orbital & Surface Weapon Catalogs (Free-Aim + Continuous Fire)
-// ---------------------------------------------------------------------------
+export type SurfaceWeaponCategoryId = 'guns' | 'physics' | 'chaos';
 
-export type OrbitalWeaponId =
-  | 'solar-lance'
-  | 'plasma-gatling'
-  | 'railgun'
-  | 'meteor-barrage'
-  | 'homing-swarm'
-  | 'cryo-ray'
-  | 'nova-bomb'
-  | 'black-hole';
-
-export interface OrbitalWeaponSpec {
-  id: OrbitalWeaponId;
-  name: string;
-  shortLabel: string;
-  damage: number;
-  cooldownSec: number;
-  continuous: boolean;
+export interface SurfaceWeaponCategorySpec {
+  id: SurfaceWeaponCategoryId;
+  label: string;
   accentHex: string;
-  description: string;
 }
 
-export const ORBITAL_WEAPONS: readonly OrbitalWeaponSpec[] = [
-  {
-    id: 'solar-lance',
-    name: 'Solar Laser',
-    shortLabel: 'Laser',
-    damage: 6,
-    cooldownSec: 0.085,
-    continuous: true,
-    accentHex: '#F59E0B',
-    description: 'Carves molten crust trenches',
-  },
-  {
-    id: 'plasma-gatling',
-    name: 'Plasma Cannon',
-    shortLabel: 'Plasma',
-    damage: 4,
-    cooldownSec: 0.08,
-    continuous: true,
-    accentHex: '#22D3EE',
-    description: 'Rapid surface crater barrage',
-  },
-  {
-    id: 'railgun',
-    name: 'Core Railgun',
-    shortLabel: 'Railgun',
-    damage: 24,
-    cooldownSec: 0.42,
-    continuous: true,
-    accentHex: '#38BDF8',
-    description: 'Bores entry & exit craters through planet',
-  },
-  {
-    id: 'meteor-barrage',
-    name: 'Meteor Strike',
-    shortLabel: 'Meteors',
-    damage: 10,
-    cooldownSec: 0.46,
-    continuous: true,
-    accentHex: '#FB923C',
-    description: 'Impact crater asteroid volley',
-  },
-  {
-    id: 'homing-swarm',
-    name: 'Swarm Missiles',
-    shortLabel: 'Swarm',
-    damage: 9,
-    cooldownSec: 0.48,
-    continuous: true,
-    accentHex: '#34D399',
-    description: 'Curving hemisphere blast cluster',
-  },
-  {
-    id: 'cryo-ray',
-    name: 'Freeze Ray',
-    shortLabel: 'Freeze',
-    damage: 0,
-    cooldownSec: 0.085,
-    continuous: true,
-    accentHex: '#67E8F9',
-    description: 'Flash-freezes crust & cools lava',
-  },
-  {
-    id: 'nova-bomb',
-    name: 'Planet Nova',
-    shortLabel: 'Nova',
-    damage: 210,
-    cooldownSec: 0.82,
-    continuous: true,
-    accentHex: '#F43F5E',
-    description: 'Planet-shattering core warhead',
-  },
-  {
-    id: 'black-hole',
-    name: 'Black Hole',
-    shortLabel: 'Hole',
-    damage: 85,
-    cooldownSec: 0.9,
-    continuous: true,
-    accentHex: '#A855F7',
-    description: 'Orbit-warping gravity singularity',
-  },
+export const SURFACE_WEAPON_CATEGORIES: readonly SurfaceWeaponCategorySpec[] = [
+  { id: 'guns', label: 'Guns', accentHex: '#EF4444' },
+  { id: 'physics', label: 'Physics', accentHex: '#A855F7' },
+  { id: 'chaos', label: 'Chaos', accentHex: '#F97316' },
 ] as const;
 
 export type SurfaceWeaponId =
   | 'none'
   | 'pulse-blaster'
   | 'scatter-shot'
-  | 'gravity-wave'
+  | 'flamethrower'
+  | 'sticky-c4'
   | 'force-shove'
+  | 'bounce-cannon'
+  | 'grapple-hook'
   | 'vortex-gun'
   | 'cryo-beam'
+  | 'arc-taser'
   | 'anti-grav'
-  | 'meteor-strike';
+  | 'mini-nuke';
 
 export interface SurfaceWeaponSpec {
   id: SurfaceWeaponId;
+  category: SurfaceWeaponCategoryId;
   name: string;
   shortLabel: string;
   cooldownSec: number;
@@ -134,61 +55,103 @@ export interface SurfaceWeaponSpec {
 export const SURFACE_WEAPONS: readonly SurfaceWeaponSpec[] = [
   {
     id: 'pulse-blaster',
-    name: 'Pulse Blaster',
-    shortLabel: 'Blaster',
+    category: 'guns',
+    name: 'Kinetic Rifle',
+    shortLabel: 'Rifle',
     cooldownSec: 0.11,
-    impulse: 16.5,
-    radius: 4.2,
+    impulse: 15.0,
+    radius: 64.0,
     continuous: true,
     accentHex: '#38BDF8',
-    description: 'Rapid plasma bolts',
+    description: 'Lethal hitscan rifle with 2.6x headshots',
   },
   {
     id: 'scatter-shot',
-    name: 'Scatter Shot',
-    shortLabel: 'Shotgun',
-    cooldownSec: 0.42,
-    impulse: 19.5,
-    radius: 3.2,
-    continuous: true,
-    accentHex: '#FBBF24',
-    description: '7-pellet plasma blast',
-  },
-  {
-    id: 'gravity-wave',
-    name: 'Shockwave',
-    shortLabel: 'Wave',
-    cooldownSec: 0.54,
-    impulse: 16.2,
+    category: 'guns',
+    name: 'Breacher Shotgun',
+    shortLabel: 'Breacher',
+    cooldownSec: 0.44,
+    impulse: 21.0,
     radius: 26.0,
     continuous: true,
-    accentHex: '#F59E0B',
-    description: '360° seismic pulse',
+    accentHex: '#FBBF24',
+    description: 'Close-range gibbing & biodome glass shatter',
+  },
+  {
+    id: 'flamethrower',
+    category: 'guns',
+    name: 'Incendiary Flamer',
+    shortLabel: 'Flamer',
+    cooldownSec: 0.065,
+    impulse: 6.5,
+    radius: 15.0,
+    continuous: true,
+    accentHex: '#F97316',
+    description: 'Ignites colonists & sets colony ablaze',
+  },
+  {
+    id: 'sticky-c4',
+    category: 'guns',
+    name: 'Sticky C4',
+    shortLabel: 'C4',
+    cooldownSec: 0.34,
+    impulse: 26.0,
+    radius: 14.0,
+    continuous: false,
+    accentHex: '#EF4444',
+    description: 'Stick to domes or NPCs; RMB / G to detonate',
   },
   {
     id: 'force-shove',
-    name: 'Repulsor',
+    category: 'physics',
+    name: 'Seismic Repulsor',
     shortLabel: 'Repulsor',
-    cooldownSec: 0.28,
-    impulse: 21.0,
-    radius: 20.0,
-    continuous: true,
+    cooldownSec: 0.32,
+    impulse: 22.0,
+    radius: 24.0,
+    continuous: false,
     accentHex: '#F43F5E',
-    description: 'Directional sonic cannon',
+    description: 'Tap = directional shove; Hold = 360° slam',
+  },
+  {
+    id: 'bounce-cannon',
+    category: 'physics',
+    name: 'Ricochet Saw',
+    shortLabel: 'Saw Disc',
+    cooldownSec: 0.28,
+    impulse: 20.5,
+    radius: 3.6,
+    continuous: true,
+    accentHex: '#F59E0B',
+    description: 'Wall-bouncing energy blade that dismembers',
+  },
+  {
+    id: 'grapple-hook',
+    category: 'physics',
+    name: 'Grapple Launcher',
+    shortLabel: 'Grapple',
+    cooldownSec: 0.52,
+    impulse: 24.0,
+    radius: 36.0,
+    continuous: false,
+    accentHex: '#2DD4BF',
+    description: 'Slingshot to domes or yank colonists',
   },
   {
     id: 'vortex-gun',
+    category: 'physics',
     name: 'Vortex Orb',
     shortLabel: 'Vortex',
     cooldownSec: 0.82,
-    impulse: 17.5,
+    impulse: 21.0,
     radius: 15.0,
     continuous: true,
     accentHex: '#A855F7',
-    description: 'Swirling gravity well',
+    description: 'Gravity well implodes & gibs targets',
   },
   {
     id: 'cryo-beam',
+    category: 'chaos',
     name: 'Cryo Ray',
     shortLabel: 'Cryo',
     cooldownSec: 0.11,
@@ -196,10 +159,23 @@ export const SURFACE_WEAPONS: readonly SurfaceWeaponSpec[] = [
     radius: 24.0,
     continuous: true,
     accentHex: '#67E8F9',
-    description: 'Ice-slide freeze beam',
+    description: 'Freezes solid; shoot frozen for brittle shatter',
+  },
+  {
+    id: 'arc-taser',
+    category: 'chaos',
+    name: 'Chain Lightning',
+    shortLabel: 'Tesla',
+    cooldownSec: 0.24,
+    impulse: 15.5,
+    radius: 24.0,
+    continuous: true,
+    accentHex: '#60A5FA',
+    description: '4-hop lethal arc (supercharged on Cryo)',
   },
   {
     id: 'anti-grav',
+    category: 'chaos',
     name: 'Zero-G Field',
     shortLabel: 'Zero-G',
     cooldownSec: 0.78,
@@ -207,28 +183,31 @@ export const SURFACE_WEAPONS: readonly SurfaceWeaponSpec[] = [
     radius: 14.0,
     continuous: true,
     accentHex: '#34D399',
-    description: 'Levitating zero-G bubble',
+    description: 'Floats targets weightlessly for mid-air kills',
   },
   {
-    id: 'meteor-strike',
-    name: 'Meteor Strike',
-    shortLabel: 'Meteors',
-    cooldownSec: 0.36,
-    impulse: 22.5,
-    radius: 9.0,
-    continuous: true,
-    accentHex: '#FB923C',
-    description: 'Sky meteor bombardment',
+    id: 'mini-nuke',
+    category: 'chaos',
+    name: 'Pocket Nuke',
+    shortLabel: 'Nuke',
+    cooldownSec: 1.05,
+    impulse: 32.0,
+    radius: 22.0,
+    continuous: false,
+    accentHex: '#FACC15',
+    description: 'Carves deep walkable craters & levels domes',
   },
 ] as const;
-
-export function getOrbitalWeapon(id: OrbitalWeaponId): OrbitalWeaponSpec {
-  return ORBITAL_WEAPONS.find((w) => w.id === id) ?? ORBITAL_WEAPONS[0];
-}
 
 export function getSurfaceWeapon(id: SurfaceWeaponId): SurfaceWeaponSpec | null {
   if (id === 'none') return null;
   return SURFACE_WEAPONS.find((w) => w.id === id) ?? null;
+}
+
+export function getSurfaceWeaponsByCategory(
+  category: SurfaceWeaponCategoryId
+): SurfaceWeaponSpec[] {
+  return SURFACE_WEAPONS.filter((w) => w.category === category);
 }
 
 // ---------------------------------------------------------------------------
@@ -754,7 +733,8 @@ export function stepNpcPhysics(
   groundHeightAt: (x: number, z: number) => number,
   staticColliders: readonly SurfaceCylinderCollider[],
   agentRadius: number,
-  maxWorldRadius: number
+  maxWorldRadius: number,
+  allowRecovery = true
 ): { bouncedGround: boolean; bouncedWall: boolean } {
   let bouncedGround = false;
   let bouncedWall = false;
@@ -897,7 +877,7 @@ export function stepNpcPhysics(
     }
 
     const speed = Math.hypot(state.vx, state.vy, state.vz);
-    if (!inAir && !isFrozen && speed < 0.28) {
+    if (allowRecovery && !inAir && !isFrozen && speed < 0.28) {
       state.settledTime += dt;
       if (state.settledTime >= 2.2) {
         state.mode = 'recovering';
@@ -906,7 +886,7 @@ export function stepNpcPhysics(
         state.vy = 0;
         state.vz = 0;
       }
-    } else if (!isFrozen && state.ragdollTime > 7.5) {
+    } else if (allowRecovery && !isFrozen && state.ragdollTime > 7.5) {
       state.mode = 'recovering';
       state.recoverProgress = 0;
     }
