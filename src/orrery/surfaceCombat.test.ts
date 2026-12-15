@@ -32,7 +32,15 @@ describe('surface brutal combat, mortality, gore, and panic AI', () => {
     assert.equal(npc.alive, false);
   });
 
-  it('gibs colonists on explosive overkill or shooting Cryo-frozen targets', () => {
+  it('keeps gun and sniper headshot corpses intact instead of vanishing them, reserving gibs for explosives and cryo', () => {
+    const sniped = createColonistCombatState(100);
+    const sniperHead = evaluateSurfaceHit(sniped, 125, 1.5, false, false, true);
+    assert.equal(sniperHead.killed, true);
+    assert.equal(sniperHead.isHeadshot, true);
+    assert.equal(sniperHead.gibbed, false);
+    assert.equal(sniped.gibbed, false);
+    assert.equal(sniperHead.dismemberedPart, 'head');
+
     const blown = createColonistCombatState(100);
     const nukeHit = evaluateSurfaceHit(blown, 145, 0.9, true, false, true);
     assert.equal(nukeHit.killed, true);

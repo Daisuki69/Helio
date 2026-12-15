@@ -15,6 +15,10 @@ export interface SurfaceMoonLiveSnapshot {
   stretchAmount: number;
   thrustPulse: number;
   engulfmentFactor?: number;
+  localX?: number;
+  localY?: number;
+  localZ?: number;
+  rimClearance?: number;
   quatX: number;
   quatY: number;
   quatZ: number;
@@ -89,6 +93,24 @@ export interface SurfaceVaginaEngulfmentState {
   sunVisibilityFactor: number;
 }
 
+export interface SurfaceVaginaPure3DTransform {
+  posX: number;
+  posY: number;
+  posZ: number;
+  hasQuat: boolean;
+  quatX: number;
+  quatY: number;
+  quatZ: number;
+  quatW: number;
+  engulfCover: number;
+  eclipseDim: number;
+  sunVisibilityFactor: number;
+  canopyOpacity: number;
+}
+
+export const VAGINA_SKY_PLANET_SCALE = 260;
+const VAGINA_TIP_APEX_Y = 1.43;
+
 export interface SurfaceCatastropheStatus {
   planetExplodedNow: boolean;
   deathCause: string;
@@ -118,34 +140,20 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
-const LOG_MIN_SPEED = Math.log(0.05);
-const LOG_MAX_SPEED = Math.log(365);
-
 export function computeEffectiveSurfaceDayDays(rotationPeriodHours: number): number {
   const rawDays = Math.abs(rotationPeriodHours) / 24;
-  return clamp(rawDays, 0.42, 2.2);
+  return clamp(rawDays, 0.25, 10.0);
 }
 
 export function computeSurfaceSimDaysPerSec(
   orbitalTimeScaleDaysPerSec: number,
-  rotationPeriodHours: number,
-  isPhallicDockingWorld = false
+  _rotationPeriodHours = 24,
+  _isPhallicDockingWorld = false
 ): number {
   if (orbitalTimeScaleDaysPerSec === 0) return 0;
   const sign = orbitalTimeScaleDaysPerSec < 0 ? -1 : 1;
-  const abs = clamp(Math.abs(orbitalTimeScaleDaysPerSec), 0.05, 365);
-  const norm = clamp(
-    (Math.log(abs) - LOG_MIN_SPEED) / (LOG_MAX_SPEED - LOG_MIN_SPEED),
-    0,
-    1
-  );
-  const localCyclesPerSec = 0.0024 * Math.pow(98, norm);
-  const effDayDays = computeEffectiveSurfaceDayDays(rotationPeriodHours);
-  const baseSimDaysPerSec = localCyclesPerSec * effDayDays;
-  if (isPhallicDockingWorld) {
-    return sign * Math.max(baseSimDaysPerSec, localCyclesPerSec * 4.2);
-  }
-  return sign * baseSimDaysPerSec;
+  const abs = clamp(Math.abs(orbitalTimeScaleDaysPerSec), 0, 365);
+  return sign * abs;
 }
 
 export function computeSurfaceSolarCycle(
@@ -242,15 +250,72 @@ export function formatLocalClock(localHour: number): string {
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
 }
 
+export function computeVaginaPure3DSkyTransform(
+  liveSnapshot: Pick<
+    SurfaceMoonLiveSnapshot,
+    'localX' | 'localY' | 'localZ' | 'rimClearance' | 'quatX' | 'quatY' | 'quatZ' | 'quatW' | 'destroyed'
+  > | null | undefined,
+  simDays: number,
+  skyScale = VAGINA_SKY_PLANET_SCALE
+): SurfaceVaginaPure3DTransform {
+  const lx = typeof liveSnapshot?.localX === 'number' ? liveSnapshot.localX : Math.sin(simDays * 0.6) * 2.1;
+  const ly = typeof liveSnapshot?.localY === 'number' ? liveSnapshot.localY : 2.95;
+  const lz = typeof liveSnapshot?.localZ === 'number' ? liveSnapshot.localZ : Math.cos(simDays * 0.6) * 2.1;
+  const rimClearance = typeof liveSnapshot?.rimClearance === 'number' ? liveSnapshot.rimClearance : ly - 1.07 - VAGINA_TIP_APEX_Y;
+  const hasQuat =
+    typeof liveSnapshot?.quatX === 'number' &&
+    typeof liveSnapshot?.quatY === 'number' &&
+    typeof liveSnapshot?.quatZ === 'number' &&
+    typeof liveSnapshot?.quatW === 'number' &&
+    Math.hypot(liveSnapshot.quatX, liveSnapshot.quatY, liveSnapshot.quatZ, liveSnapshot.quatW) > 0.5;
+
+  const engulfCover = 1 - smoothstep(-0.52, 0.04, rimClearance);
+  const eclipseDim = rimClearance > 0.08 ? 0 : 1 - smoothstep(-0.48, 0.08, rimClearance);
+  const sunVisibilityFactor = 1 - smoothstep(0.06, -0.06, rimClearance);
+
+  return {
+    posX: lx * skyScale,
+    posY: (ly - VAGINA_TIP_APEX_Y) * skyScale,
+    posZ: lz * skyScale,
+    hasQuat,
+    quatX: hasQuat ? liveSnapshot!.quatX! : 0,
+    quatY: hasQuat ? liveSnapshot!.quatY! : 0,
+    quatZ: hasQuat ? liveSnapshot!.quatZ! : 0,
+    quatW: hasQuat ? liveSnapshot!.quatW! : 1,
+    engulfCover,
+    eclipseDim,
+    sunVisibilityFactor,
+    canopyOpacity: 0,
+  };
+}
+
 export function computeVaginaSkyEngulfment(
   relX: number,
   relY: number,
   relZ: number,
-  engulfmentFactor: number
+  engulfmentFactor: number,
+  rimClearance?: number
 ): SurfaceVaginaEngulfmentState {
   const e = clamp(engulfmentFactor, 0, 1);
   const dist = Math.max(40, Math.hypot(relX, relY, relZ));
-  const baseLoom = clamp(185 / dist, 0.72, 1.42);
+  const baseLoom = clamp(185 / dist, 0.72, 1.48);
+
+  if (typeof rimClearance === 'number') {
+    const approach = 1 - smoothstep(0.0, 1.35, rimClearance);
+    const loomingScale = clamp(baseLoom + Math.pow(approach, 1.7) * 4.4, 0.72, 5.8);
+    const engulfCover = 1 - smoothstep(-0.52, 0.04, rimClearance);
+    const eclipseDim = rimClearance > 0.08 ? 0 : 1 - smoothstep(-0.48, 0.08, rimClearance);
+    const sunVisibilityFactor = 1 - smoothstep(0.06, -0.06, rimClearance);
+    return {
+      canopyOpacity: 0,
+      canopyDropProgress: 0,
+      eclipseDim,
+      ambientGlowFactor: engulfCover,
+      loomingScale,
+      sunVisibilityFactor,
+    };
+  }
+
   if (e <= 0.005) {
     return {
       canopyOpacity: 0,
@@ -261,17 +326,15 @@ export function computeVaginaSkyEngulfment(
       sunVisibilityFactor: 1,
     };
   }
-  const loomingScale = clamp(baseLoom + smoothstep(0, 0.56, e) * 3.55, 0.72, 4.95);
-  const eclipseDim = smoothstep(0.02, 0.56, e) * 0.94;
-  const canopyDropProgress = smoothstep(0.22, 0.9, e);
-  const canopyOpacity = smoothstep(0.26, 0.78, e);
-  const ambientGlowFactor = smoothstep(0.28, 0.92, e);
-  const sunVisibilityFactor = 1 - smoothstep(0.32, 0.72, e);
+  const loomingScale = clamp(baseLoom + smoothstep(0, 0.65, e) * 4.1, 0.72, 5.8);
+  const engulfCover = smoothstep(0.35, 0.92, e);
+  const eclipseDim = smoothstep(0.25, 0.92, e);
+  const sunVisibilityFactor = 1 - smoothstep(0.45, 0.85, e);
   return {
-    canopyOpacity,
-    canopyDropProgress,
+    canopyOpacity: 0,
+    canopyDropProgress: 0,
     eclipseDim,
-    ambientGlowFactor,
+    ambientGlowFactor: engulfCover,
     loomingScale,
     sunVisibilityFactor,
   };
@@ -289,8 +352,10 @@ export function computeSurfaceMoonSkyPose(
   sunDirZ: number,
   liveSnapshot?: Pick<
     SurfaceMoonLiveSnapshot,
-    'relX' | 'relY' | 'relZ' | 'destroyed' | 'engulfmentFactor'
-  > | null
+    'relX' | 'relY' | 'relZ' | 'destroyed' | 'engulfmentFactor' | 'localX' | 'localY' | 'localZ' | 'rimClearance'
+  > | null,
+  planetX = 0,
+  planetZ = 0
 ): SurfaceMoonSkyPose {
   if (liveSnapshot?.destroyed) {
     return {
@@ -310,21 +375,40 @@ export function computeSurfaceMoonSkyPose(
     const ry = liveSnapshot ? liveSnapshot.relY : 145;
     const rz = liveSnapshot ? liveSnapshot.relZ : Math.cos(simDays * 0.6) * 110;
     const engulf = clamp(liveSnapshot?.engulfmentFactor ?? 0, 0, 1);
-    const engulfState = computeVaginaSkyEngulfment(rx, ry, rz, engulf);
+    const rimClearance = liveSnapshot?.rimClearance;
+    const engulfState = computeVaginaSkyEngulfment(rx, ry, rz, engulf, rimClearance);
 
-    const orbLen = Math.max(1, Math.hypot(rx, ry, rz));
-    const ux = rx / orbLen;
-    const uy = clamp(ry / orbLen, 0.14, 1.0);
-    const uz = rz / orbLen;
+    let dx: number;
+    let dy: number;
+    let dz: number;
+    if (
+      typeof liveSnapshot?.localX === 'number' &&
+      typeof liveSnapshot?.localY === 'number' &&
+      typeof liveSnapshot?.localZ === 'number'
+    ) {
+      const tipRelX = liveSnapshot.localX;
+      const tipRelY = Math.max(0.06, liveSnapshot.localY - 1.43);
+      const tipRelZ = liveSnapshot.localZ;
+      const sLen = Math.max(1e-5, Math.hypot(tipRelX, tipRelY, tipRelZ));
+      dx = tipRelX / sLen;
+      dy = tipRelY / sLen;
+      dz = tipRelZ / sLen;
+    } else {
+      const orbLen = Math.max(1, Math.hypot(rx, ry, rz));
+      const ux = rx / orbLen;
+      const uy = clamp(ry / orbLen, 0.14, 1.0);
+      const uz = rz / orbLen;
+      const dirX = ux * (1 - engulf);
+      const dirY = uy + (1 - uy) * engulf;
+      const dirZ = uz * (1 - engulf) - 0.18 * (1 - engulf);
+      const sLen = Math.max(1e-5, Math.hypot(dirX, dirY, dirZ));
+      dx = dirX / sLen;
+      dy = dirY / sLen;
+      dz = dirZ / sLen;
+    }
 
-    const dirX = ux * (1 - engulf);
-    const dirY = uy + (1 - uy) * engulf;
-    const dirZ = uz * (1 - engulf) - 0.18 * (1 - engulf);
-    const sLen = Math.max(1e-5, Math.hypot(dirX, dirY, dirZ));
-    const dx = dirX / sLen;
-    const dy = dirY / sLen;
-    const dz = dirZ / sLen;
-
+    const approach =
+      typeof rimClearance === 'number' ? 1 - smoothstep(-0.02, 1.35, rimClearance) : engulf;
     const sunDot = dx * sunDirX + dy * sunDirY + dz * sunDirZ;
     const alignmentEclipse = sunDirY > 0.04 ? smoothstep(0.95, 0.996, sunDot) : 0;
     const eclipseFactor = Math.max(alignmentEclipse, engulfState.eclipseDim);
@@ -332,7 +416,7 @@ export function computeSurfaceMoonSkyPose(
       dirX: dx,
       dirY: dy,
       dirZ: dz,
-      skyRadius: clamp(470 - engulf * 165, 305, 480),
+      skyRadius: clamp(540 - approach * 310, 220, 540),
       apparentScale: engulfState.loomingScale,
       aboveHorizon: dy > -0.1,
       eclipseFactor,
@@ -361,7 +445,11 @@ export function computeSurfaceMoonSkyPose(
   const oy = wy / orbDist;
   const oz = wz / orbDist;
 
-  const skyAngle = Math.atan2(oz, ox) - planetRotationRad + 1.15;
+  const moonOrbitAngle = Math.atan2(oz, ox);
+  const hasHeliocentricPos = liveSnapshot && Math.hypot(planetX, planetZ) > 1;
+  const sunWorldAngle = hasHeliocentricPos ? Math.atan2(-planetZ, -planetX) : 0;
+  const elongation = moonOrbitAngle - sunWorldAngle;
+  const skyAngle = planetRotationRad - elongation;
   const elevAngle = 0.22 + oy * 0.42;
   const dirX = Math.sin(skyAngle) * Math.cos(elevAngle);
   const dirY = Math.cos(skyAngle) * Math.cos(elevAngle) * 0.88 + 0.14;

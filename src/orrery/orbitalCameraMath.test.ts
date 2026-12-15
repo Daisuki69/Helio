@@ -10,6 +10,7 @@ import {
   getPlanetEntryThreshold,
   MIN_DIVE_FOV_DEG,
   MIN_SUN_SKIM_FOV_DEG,
+  stepCriticallyDampedSpring,
 } from './orbitalCameraMath';
 
 describe('orbital camera scale, logarithmic zoom, and telephoto cloud-dive math', () => {
@@ -104,5 +105,19 @@ describe('orbital camera scale, logarithmic zoom, and telephoto cloud-dive math'
     const close = computeStarApproachMetrics(starR * 1.028, starR);
     assert.equal(close.progress, 1);
     assert.ok(Math.abs(close.targetFovDeg - MIN_SUN_SKIM_FOV_DEG) < 0.05);
+  });
+
+  it('converges critically-damped lens FOV springs monotonically with zero overshoot', () => {
+    let val = BASE_SPACE_FOV_DEG;
+    let vel = 0;
+    const target = MIN_DIVE_FOV_DEG;
+    for (let i = 0; i < 120; i++) {
+      const next = stepCriticallyDampedSpring(val, vel, target, 6.0, 1 / 60);
+      assert.ok(next.value <= val + 1e-6);
+      assert.ok(next.value >= target - 1e-4, `overshot target: ${next.value} < ${target}`);
+      val = next.value;
+      vel = next.velocity;
+    }
+    assert.ok(Math.abs(val - target) < 0.01);
   });
 });

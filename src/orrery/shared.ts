@@ -45,8 +45,7 @@ export function wrapAngleDelta(delta: number): number {
   return d;
 }
 
-// Logarithmic time-scale slider mapping: slider 0..100 -> 0.05..365 days/sec
-const MIN_SPEED = 0.05;
+const MIN_SPEED = 1 / 1440;
 const MAX_SPEED = 365;
 const LOG_MIN = Math.log(MIN_SPEED);
 const LOG_MAX = Math.log(MAX_SPEED);
@@ -67,7 +66,8 @@ export function formatTimeScale(daysPerSec: number): string {
   if (abs >= 360) return `${sign}${(abs / 365.25).toFixed(1)} yr/s`;
   if (abs >= 10) return `${sign}${abs.toFixed(0)} d/s`;
   if (abs >= 1) return `${sign}${abs.toFixed(1)} d/s`;
-  return `${sign}${(abs * 24).toFixed(1)} hr/s`;
+  if (abs >= 1 / 24) return `${sign}${(abs * 24).toFixed(1)} hr/s`;
+  return `${sign}${Math.max(1, Math.round(abs * 1440))} min/s`;
 }
 
 let cachedSoftwareGl: boolean | null = null;

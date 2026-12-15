@@ -7,6 +7,7 @@ import {
   resolveOrbitalMovement,
   resolveSurfaceMovement,
   type OrbitalSphereCollider,
+  type SurfaceBoxCollider,
   type SurfaceCollisionResult,
   type SurfaceCylinderCollider,
 } from './collisions';
@@ -127,6 +128,57 @@ describe('surface cylindrical collision solver', () => {
     resolveSurfaceMovement(playerPos, playerVel, 0, -0.2, 0, 0.52, 1.8, [destroyedDome], out);
     assert.equal(out.collided, false);
     assert.equal(out.supportY, -Infinity);
+  });
+
+  it('resolves exact rotated AABB/OBB building walls, tight corners, rooftop landing, and deactivation', () => {
+    const tower: SurfaceBoxCollider = {
+      cx: 0,
+      cz: 0,
+      halfW: 5,
+      halfD: 2,
+      rotY: 0,
+      baseY: 0,
+      topY: 18,
+      standable: true,
+    };
+    const pos = new THREE.Vector3(0, 1.72, 3.2);
+    const vel = new THREE.Vector3(4, 0, -5);
+    const out: SurfaceCollisionResult = { collided: false, supportY: -Infinity };
+    resolveSurfaceMovement(pos, vel, 0.8, -2.0, 0, 0.5, 1.8, [], out, undefined, [tower]);
+    assert.equal(out.collided, true);
+    assert.ok(pos.z >= 2.5 - 1e-3, `Expected z >= 2.5 along flat face, got ${pos.z}`);
+    assert.ok(vel.x > 0, 'Expected tangential wall slide along flat building wall');
+
+    assert.equal(isSurfacePointClear(5.8, 2.8, 0.5, [], [tower]), true);
+    assert.equal(isSurfacePointClear(4.2, 1.4, 0.5, [], [tower]), false);
+
+    const roofPos = new THREE.Vector3(0, 19.8, 0);
+    const roofVel = new THREE.Vector3(2, 0, 0);
+    resolveSurfaceMovement(roofPos, roofVel, 0.4, 0, 18.1, 0.5, 1.8, [], out, undefined, [tower]);
+    assert.equal(out.collided, false);
+    assert.equal(out.supportY, 18);
+
+    const rotatedBox: SurfaceBoxCollider = {
+      cx: 10,
+      cz: 10,
+      halfW: 4,
+      halfD: 1.5,
+      rotY: Math.PI / 4,
+      baseY: 0,
+      topY: 12,
+      standable: true,
+    };
+    const rPos = new THREE.Vector3(10, 1.72, 10);
+    const rVel = new THREE.Vector3(0, 0, 0);
+    resolveSurfaceMovement(rPos, rVel, 0.1, 0.1, 0, 0.5, 1.8, [], out, undefined, [rotatedBox]);
+    assert.equal(out.collided, true);
+    const agent = new THREE.Vector2(10.2, 10.1);
+    assert.equal(resolveAgent2DCollisions(agent, 0.45, [], [rotatedBox]), true);
+
+    const deadBox: SurfaceBoxCollider = { ...tower, halfW: 0, halfD: 0, topY: -999 };
+    const dPos = new THREE.Vector3(0, 1.72, 0);
+    resolveSurfaceMovement(dPos, roofVel, 0.2, 0, 0, 0.5, 1.8, [], out, undefined, [deadBox]);
+    assert.equal(out.collided, false);
   });
 });
 

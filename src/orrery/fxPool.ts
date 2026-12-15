@@ -347,6 +347,7 @@ export interface PooledBloodPool {
   rotY: number;
   age: number;
   targetScale: number;
+  colorHex: number;
 }
 
 export interface PooledSurfaceDebris {
@@ -1581,7 +1582,7 @@ export function createSurfaceFxPools(geos: SurfacePoolGeometries) {
   );
 
   const bloodPoolMat = new THREE.MeshStandardMaterial({
-    color: 0x5c070f,
+    color: 0xffffff,
     roughness: 0.16,
     metalness: 0.12,
     transparent: true,
@@ -1592,6 +1593,9 @@ export function createSurfaceFxPools(geos: SurfacePoolGeometries) {
   bloodPoolBatch.count = 0;
   bloodPoolBatch.frustumCulled = false;
   bloodPoolBatch.renderOrder = 2;
+  const initPoolCol = new THREE.Color(0x5c070f);
+  for (let i = 0; i < 48; i++) bloodPoolBatch.setColorAt(i, initPoolCol);
+  if (bloodPoolBatch.instanceColor) bloodPoolBatch.instanceColor.needsUpdate = true;
 
   const debrisMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
@@ -1619,7 +1623,7 @@ export function createSurfaceFxPools(geos: SurfacePoolGeometries) {
   if (flamePuffBatch.instanceColor) flamePuffBatch.instanceColor.needsUpdate = true;
 
   const bloodPools = new FxPool<PooledBloodPool>(
-    () => ({ x: 0, y: 0, z: 0, rotY: 0, age: 0, targetScale: 1.0 }),
+    () => ({ x: 0, y: 0, z: 0, rotY: 0, age: 0, targetScale: 1.0, colorHex: 0x5c070f }),
     48,
     {
       onAcquire: (p) => {

@@ -1,14 +1,12 @@
 import * as THREE from 'three';
 import type { PlanetData, StarData } from '../data/systems';
 import { buildVaginaMoonAssembly } from './builders';
-import {
-  generatePlanetTextures,
-  generateVaginaMoonTextures,
-} from './proceduralTextures';
+import { generatePlanetTextures } from './proceduralTextures';
 import {
   isSurfacePointClear,
   resolveAgent2DCollisions,
   resolveSurfaceMovement,
+  type SurfaceBoxCollider,
   type SurfaceCollisionResult,
   type SurfaceCylinderCollider,
 } from './collisions';
@@ -17,10 +15,45 @@ import {
   computeSniperScopeCompensation,
   createBallisticRound,
   getPlanetBallisticEnv,
+  intersectSegmentCylinder,
+  intersectSegmentObb,
   intersectSegmentSphere,
   type BallisticRound,
 } from './ballistics';
+import {
+  CHUNK_SIZE,
+  sampleInfiniteTerrainHeight,
+} from './infiniteWorldCore';
+import {
+  buildEarthMetropolisStreetscape,
+  createEarthTrafficFleet,
+  generateEarthCityLayout,
+  stepEarthTrafficCar,
+  type EarthTrafficLoopSpec,
+} from './earthCityGenerator';
+import {
+  collapseCharacterHeadBone,
+  sharedGlbAssetManager,
+  type ClonedRiggedGlb,
+} from './glbAssetManager';
+import {
+  getAlienStructureAsset,
+  getBiomeFloraAsset,
+  getCharacterAssetForKind,
+  getEarthBuildingAsset,
+  getVehicleAsset,
+  getWildlifeAssetForSpecies,
+  restoreCharacterHeadBone,
+  tintGlbObjectMaterials,
+} from './surfaceGlbCatalog';
+import {
+  SurfaceChunkManager,
+  type StreamedPropTemplate,
+} from './surfaceChunkManager';
 import { getSharedNoiseLutTexture } from './noiseLut';
+import {
+  stepCriticallyDampedSpring,
+} from './orbitalCameraMath';
 import {
   applyPlayerDamage,
   createPlayerSurvivalState,
@@ -41,7 +74,6 @@ import {
 } from './sharedRenderer';
 import {
   createJetpackState,
-  recomputeTerrainPatchNormals,
   stepJetpack,
   type SurfaceArrivalState,
 } from './step4Mechanics';
@@ -69,9 +101,7 @@ import {
   buildAlienInhabitantRig,
   buildAlienSanctuarySite,
   buildColonyRoverMesh,
-  buildEarthCityBuilding,
   buildEarthCityCenterpiece,
-  buildEarthCityRoadsAndLights,
   buildPandoraFloatingIslands,
   buildSpeechBubbleMaterials,
   createEarthCitySharedAssets,
@@ -87,10 +117,11 @@ import {
   computeSurfaceMoonSkyPose,
   computeSurfaceSimDaysPerSec,
   computeSurfaceSolarCycle,
-  computeVaginaSkyEngulfment,
+  computeVaginaPure3DSkyTransform,
   createSurfaceMouseButtonState,
   detectSurfaceOrbitalCatastrophe,
   formatLocalClock,
+  VAGINA_SKY_PLANET_SCALE,
   type SurfaceDayPhaseLabel,
   type SurfaceMouseButtonState,
   type SurfaceOrbitalLiveSnapshot,
@@ -105,12 +136,7 @@ import {
 } from './surfaceCombat';
 import {
   applyStructureBlastDamage,
-  applySurfaceTerrainCrater,
-  createSurfaceTerrainGrid,
-  resetSurfaceTerrainGrid,
-  sampleTerrainOffset,
   type DestructibleStructure,
-  type SurfaceTerrainGrid,
 } from './surfaceDestruction';
 import { SurfaceWeaponFx } from './surfaceWeaponsFx';
 import {
@@ -231,6 +257,7 @@ interface AnimatedPerson {
   chatPartnerIdx: number;
   chatCooldown: number;
   chatBubble: THREE.Sprite;
+  glbRig?: ClonedRiggedGlb | null;
   physics: NpcPhysicsState;
   combat: ColonistCombatState;
 }
@@ -874,7 +901,9 @@ export class SurfaceWorldEngine {
 
   private renderer!: THREE.WebGLRenderer;
   private scene!: THREE.Scene;
+  private skyScene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
+  private skyCamera!: THREE.PerspectiveCamera;
   private raycaster = new THREE.Raycaster();
   private envTexture: THREE.Texture | null = null;
   private disposables: { dispose: () => void }[] = [];
@@ -883,7 +912,11 @@ export class SurfaceWorldEngine {
   private personProxies: THREE.Object3D[] = [];
   private radarMeshes: THREE.Object3D[] = [];
   private staticColliders: SurfaceCylinderCollider[] = [];
+  private staticBoxColliders: SurfaceBoxCollider[] = [];
   private personColliders: SurfaceCylinderCollider[] = [];
+  private chunkManager: SurfaceChunkManager | null = null;
+  private infiniteFluidMesh: THREE.Mesh | null = null;
+  private lastLifeStreamMs = 0;
   private collisionResult: SurfaceCollisionResult = { collided: false, supportY: -Infinity };
   private currentSupportY = -Infinity;
   private lastDatasetPushMs = 0;
@@ -896,13 +929,11 @@ export class SurfaceWorldEngine {
   private prevVmPitch = -0.04;
   private activeCategory: SurfaceWeaponCategoryId = 'guns';
   private activeWeapon: SurfaceWeaponId = 'none';
-  private terrainGeo: THREE.BufferGeometry | null = null;
-  private terrainGrid: SurfaceTerrainGrid | null = null;
   private plazaRingMesh: THREE.Mesh | null = null;
-  private lastTerrainNormalMs = 0;
-  private terrainNormalsPending = false;
+  private nearbyColliderScratch: SurfaceCylinderCollider[] = [];
   private destructibles: DestructibleStructure[] = [];
   private initialColliderSnapshots: { radius: number; topY: number }[] = [];
+  private initialBoxColliderSnapshots: { halfW: number; halfD: number; topY: number }[] = [];
   private domeInstMeshes: {
     shadows: THREE.InstancedMesh;
     plinths: THREE.InstancedMesh;
@@ -990,6 +1021,8 @@ export class SurfaceWorldEngine {
   private baseSunIntensity = 2.2;
   private keyLight: THREE.DirectionalLight | null = null;
   private hemiLight: THREE.HemisphereLight | null = null;
+  private skyKeyLight: THREE.DirectionalLight | null = null;
+  private skyHemiLight: THREE.HemisphereLight | null = null;
   private sunMesh: THREE.Mesh | null = null;
   private coronaSprite: THREE.Sprite | null = null;
   private skyStarUniforms: { uOpacity: { value: number } } | null = null;
@@ -1005,12 +1038,6 @@ export class SurfaceWorldEngine {
       uDayFactor: { value: number };
     };
   }[] = [];
-  private skyEngulfCanopy: THREE.Mesh | null = null;
-  private skyEngulfUniforms: {
-    uOpacity: { value: number };
-    uDropProgress: { value: number };
-    uTime: { value: number };
-  } | null = null;
   private skyBlackHoleGroup: THREE.Group | null = null;
   private skyBlackHoleDisk: THREE.Mesh | null = null;
   private nightGlowHandles: NightGlowHandle[] = [];
@@ -1026,8 +1053,16 @@ export class SurfaceWorldEngine {
   private lastTimeHudPushMs = 0;
   private arrival: SurfaceArrivalState | null = null;
   private ecosystemProfile: BiomeEcosystemProfile;
-  private alienEntities: { state: AlienCreatureState; rig: AlienMeshRig }[] = [];
-  private roverEntities: { state: ColonyRoverState; rig: ColonyRoverMeshRig }[] = [];
+  private alienEntities: {
+    state: AlienCreatureState;
+    rig: AlienMeshRig;
+    glbRig?: ClonedRiggedGlb | null;
+  }[] = [];
+  private roverEntities: {
+    state: ColonyRoverState;
+    rig: ColonyRoverMeshRig;
+    traffic?: EarthTrafficLoopSpec;
+  }[] = [];
   private guardFireCooldowns: number[] = [];
   private colonyAlertSec = 0;
   private lastThreatX = 0;
@@ -1038,6 +1073,7 @@ export class SurfaceWorldEngine {
   private sniperScopeOpenedOnDown = false;
   private sniperZoomLevel = 4;
   private currentCameraFov = 60;
+  private cameraFovVel = 0;
   private lastScopePushMs = 0;
   private frozenOceanLevel = -Infinity;
   private landingDropSec = 0.65;
@@ -1121,9 +1157,11 @@ export class SurfaceWorldEngine {
     if (this.disposed || !this.renderer) return;
     if (!this.isSoftwareGl && typeof this.renderer.compileAsync === 'function') {
       try {
+        await this.renderer.compileAsync(this.skyScene, this.skyCamera);
         await this.renderer.compileAsync(this.scene, this.camera);
       } catch {
         if (this.disposed) return;
+        this.renderer.compile(this.skyScene, this.skyCamera);
         this.renderer.compile(this.scene, this.camera);
       }
     }
@@ -1135,8 +1173,7 @@ export class SurfaceWorldEngine {
     this.landingDropSec = 0.65;
 
     beginRendererFrame();
-    this.renderer.render(this.scene, this.camera);
-    this.weaponViewmodel.render(this.renderer);
+    this.renderFrame();
 
     this.callbacks.onSurfaceReady?.();
     this.callbacks.onJetpackFuelChange?.(this.jetpackState.fuel, false);
@@ -1153,83 +1190,21 @@ export class SurfaceWorldEngine {
     if (this.isGasGiant) {
       return 0;
     }
-    const r = Math.hypot(x, z);
-    const style = this.ecosystemProfile.terrainStyle;
-    const s = this.seedOffset;
-
-    if (style === 'earth-metro') {
-      const cityBlend = THREE.MathUtils.smoothstep(r, 92, 145);
-      const alpineBlend = THREE.MathUtils.smoothstep(r, 128, 225);
-      const hills =
-        Math.sin(x * 0.028 + s) * Math.cos(z * 0.026 - s) * 8.2 +
-        Math.sin(x * 0.068 - z * 0.062) * 3.2;
-      const ridgeA = 1 - Math.abs(Math.sin(x * 0.015 + z * 0.012 + s));
-      const ridgeB = 1 - Math.abs(Math.cos(x * 0.02 - z * 0.017 - s));
-      const alpine = Math.pow(ridgeA * ridgeB, 1.6) * 42.0 * alpineBlend;
-      const bayCut = Math.sin(x * 0.018 + 1.1) > 0.62 && r > 105 && r < 210 ? -4.2 : 0;
-      const rim = Math.max(0, (r - 228) * 0.42);
-      return (hills + alpine + bayCut + rim) * cityBlend;
-    }
-
-    const plazaBlend = THREE.MathUtils.smoothstep(r, 12, 32);
-    const mountainBlend = THREE.MathUtils.smoothstep(r, 28, 138);
-
-    if (style === 'dune-desert') {
-      const duneA = 1 - Math.abs(Math.sin(x * 0.044 + z * 0.018 + s));
-      const duneB = 1 - Math.abs(Math.sin(x * 0.022 - z * 0.036 + s * 1.6));
-      const dunes = Math.pow(duneA, 1.55) * 9.5 + Math.pow(duneB, 1.8) * 6.5 - 4.2;
-      const mesaRaw = Math.sin(x * 0.016 + s) * Math.cos(z * 0.016 - s);
-      const mesa = THREE.MathUtils.smoothstep(mesaRaw, 0.35, 0.72) * 28.0 * mountainBlend;
-      const rimRise = Math.max(0, (r - 220) * 0.4);
-      return (dunes + mesa + rimRise) * plazaBlend;
-    }
-
-    if (style === 'glacial-peaks') {
-      const ridgeA = 1 - Math.abs(Math.sin(x * 0.022 + z * 0.017 + s * 2.1));
-      const ridgeB = 1 - Math.abs(Math.cos(x * 0.028 - z * 0.024 - s));
-      const peaks = Math.pow(ridgeA * ridgeB, 1.45) * 44.0 * mountainBlend;
-      const crevasse = Math.abs(Math.sin(x * 0.038 - z * 0.029 + s)) < 0.09 ? -5.2 : 0;
-      const drifts = Math.sin(x * 0.06 + s) * Math.cos(z * 0.055) * 3.8;
-      const rimRise = Math.max(0, (r - 220) * 0.44);
-      return (peaks + crevasse + drifts + rimRise) * plazaBlend;
-    }
-
-    if (style === 'coral-archipelago') {
-      const islands =
-        Math.sin(x * 0.032 + s) * Math.cos(z * 0.032 - s) * 8.5 +
-        Math.cos(x * 0.072 + z * 0.068) * 3.4 -
-        1.2;
-      const ridge = Math.pow(1 - Math.abs(Math.sin(x * 0.019 - z * 0.021 + s)), 2.0) * 28.0 * mountainBlend;
-      const rimRise = Math.max(0, (r - 225) * 0.36);
-      return (islands + ridge + rimRise) * plazaBlend;
-    }
-
-    if (style === 'crater-canyons' || style === 'acid-caldera') {
-      const craterWave = Math.cos(r * 0.052 + Math.sin(x * 0.024) * 1.4);
-      const terrace = Math.round(craterWave * 3) * 2.6;
-      const ridgeA = 1 - Math.abs(Math.sin(x * 0.021 + z * 0.018 + s));
-      const peaks = Math.pow(ridgeA, 1.9) * 36.0 * mountainBlend;
-      const rimRise = Math.max(0, (r - 220) * 0.42);
-      return (terrace + peaks + rimRise) * plazaBlend;
-    }
-
-    const rolling =
-      Math.sin(x * 0.036 + s) * Math.cos(z * 0.036 - s) * 6.2 +
-      Math.sin(x * 0.082 - z * 0.072 + s * 1.7) * 3.1 +
-      Math.cos(x * 0.19 + z * 0.17) * 0.78;
-    const ridgeA = 1 - Math.abs(Math.sin(x * 0.017 + z * 0.013 + s * 2.1));
-    const ridgeB = 1 - Math.abs(Math.cos(x * 0.023 - z * 0.019 - s * 1.4));
-    const peaks = Math.pow(ridgeA * ridgeB, 1.75) * 36.0 * mountainBlend;
-    const rimRise = Math.max(0, (r - 222) * 0.38);
-    return (rolling + peaks + rimRise) * plazaBlend;
+    return sampleInfiniteTerrainHeight(
+      x,
+      z,
+      this.ecosystemProfile.terrainStyle,
+      this.seedOffset
+    );
   }
 
   private groundHeightAt(x: number, z: number): number {
     if (this.isGasGiant) {
       return 0;
     }
-    const base = this.baseGroundHeightAt(x, z);
-    const h = this.terrainGrid ? base + sampleTerrainOffset(this.terrainGrid, x, z) : base;
+    const h = this.chunkManager
+      ? this.chunkManager.sampleGroundHeightAt(x, z)
+      : this.baseGroundHeightAt(x, z);
     return h < this.frozenOceanLevel ? this.frozenOceanLevel : h;
   }
 
@@ -1272,13 +1247,18 @@ export class SurfaceWorldEngine {
     }
 
     this.scene = new THREE.Scene();
-    this.scene.background = sky.fog.clone();
-    this.scene.fog = new THREE.FogExp2(sky.fog.getHex(), 0.0028 + ashHaze * 0.0034);
+    this.scene.background = null;
+    this.scene.fog = new THREE.FogExp2(sky.fog.getHex(), 0.00058 + ashHaze * 0.0014);
 
     this.scene.environment = this.envTexture;
     this.scene.environmentIntensity = isRemnant ? 0.34 : 0.52 * eclipseDim;
 
-    this.camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 960);
+    this.skyScene = new THREE.Scene();
+    this.skyScene.environment = this.envTexture;
+    this.skyScene.environmentIntensity = isRemnant ? 0.34 : 0.52 * eclipseDim;
+
+    this.camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 3400);
+    this.skyCamera = new THREE.PerspectiveCamera(60, width / height, 1.0, 3800);
     const startY = this.groundHeightAt(0, 18) + EYE_HEIGHT;
     this.playerPos.set(0, startY, 18);
     this.camera.position.copy(this.playerPos);
@@ -1323,6 +1303,22 @@ export class SurfaceWorldEngine {
     this.hemiLight = hemiLight;
     this.scene.add(hemiLight);
 
+    const skyKeyLight = new THREE.DirectionalLight(
+      new THREE.Color(isRemnant ? '#7dd3fc' : this.star.lightColor),
+      sky.sunIntensity * eclipseDim
+    );
+    skyKeyLight.position.set(110, 96, -125).normalize().multiplyScalar(220);
+    this.skyKeyLight = skyKeyLight;
+    this.skyScene.add(skyKeyLight);
+
+    const skyHemiLight = new THREE.HemisphereLight(
+      sky.horizon.getHex(),
+      new THREE.Color(this.planet.palette[1]).getHex(),
+      0.56
+    );
+    this.skyHemiLight = skyHemiLight;
+    this.skyScene.add(skyHemiLight);
+
     this.raycaster.layers.set(1);
     this.weaponFx = new SurfaceWeaponFx(this.scene);
     this.weaponViewmodel = new FirstPersonWeaponViewmodel('surface', width / height, this.envTexture);
@@ -1359,6 +1355,11 @@ export class SurfaceWorldEngine {
       radius: c.radius,
       topY: c.topY,
     }));
+    this.initialBoxColliderSnapshots = this.staticBoxColliders.map((b) => ({
+      halfW: b.halfW,
+      halfD: b.halfD,
+      topY: b.topY,
+    }));
 
     this.applyArrivalPersistence();
 
@@ -1376,50 +1377,10 @@ export class SurfaceWorldEngine {
     const arr = this.arrival;
     if (!arr) return;
 
-    if (!this.isGasGiant && this.terrainGrid && this.terrainGeo && arr.craters.length > 0) {
-      const posAttr = this.terrainGeo.attributes.position as THREE.BufferAttribute;
-      const colAttr = this.terrainGeo.attributes.color as THREE.BufferAttribute;
-      const normAttr = this.terrainGeo.attributes.normal as THREE.BufferAttribute;
-      const half = this.terrainGrid.span * 0.5;
-      const cellSize = this.terrainGrid.span / this.terrainGrid.segments;
-      let anyCarved = false;
-
+    if (!this.isGasGiant && this.chunkManager && arr.craters.length > 0) {
       for (let i = 0; i < arr.craters.length; i++) {
         const c = arr.craters[i];
-        const res = applySurfaceTerrainCrater(
-          this.terrainGrid,
-          c.x,
-          c.z,
-          c.radius,
-          c.depth,
-          c.scorch,
-          posAttr.array as Float32Array,
-          colAttr.array as Float32Array
-        );
-        if (res.affectedCount > 0) {
-          anyCarved = true;
-          const outerR = c.radius * 1.42;
-          const minCol = Math.max(0, Math.floor((c.x - outerR + half) / cellSize));
-          const maxCol = Math.min(this.terrainGrid.segments, Math.ceil((c.x + outerR + half) / cellSize));
-          const minRow = Math.max(0, Math.floor((c.z - outerR + half) / cellSize));
-          const maxRow = Math.min(this.terrainGrid.segments, Math.ceil((c.z + outerR + half) / cellSize));
-          recomputeTerrainPatchNormals(
-            posAttr.array as Float32Array,
-            normAttr.array as Float32Array,
-            this.terrainGrid.segments,
-            this.terrainGrid.span,
-            minCol,
-            maxCol,
-            minRow,
-            maxRow
-          );
-        }
-      }
-
-      if (anyCarved) {
-        posAttr.needsUpdate = true;
-        colAttr.needsUpdate = true;
-        normAttr.needsUpdate = true;
+        this.chunkManager.carveCrater(c.x, c.z, c.radius, c.depth, c.scorch);
       }
     }
 
@@ -1488,6 +1449,16 @@ export class SurfaceWorldEngine {
               col.topY = -999;
             }
           }
+          if (s.boxColliderIndices) {
+            for (let k = 0; k < s.boxColliderIndices.length; k++) {
+              const box = this.staticBoxColliders[s.boxColliderIndices[k]];
+              if (box) {
+                box.halfW = 0;
+                box.halfD = 0;
+                box.topY = -999;
+              }
+            }
+          }
           rig.group.visible = false;
         } else {
           s.hp = s.maxHp * 0.4;
@@ -1499,10 +1470,10 @@ export class SurfaceWorldEngine {
   }
 
   private buildSkyAndCelestials(sky: ReturnType<typeof createSkyPalette>): void {
-    const sunPos = new THREE.Vector3(360, 310, -410);
+    const sunPos = new THREE.Vector3(360, 310, -410).normalize().multiplyScalar(1800);
     const sunDir = sunPos.clone().normalize();
 
-    const skyGeo = new THREE.SphereGeometry(820, 32, 24);
+    const skyGeo = new THREE.SphereGeometry(2400, 32, 24);
     const skyUniforms = {
       uZenith: { value: sky.zenith },
       uHorizon: { value: sky.horizon },
@@ -1581,7 +1552,8 @@ export class SurfaceWorldEngine {
       fog: false,
     });
     const skyMesh = new THREE.Mesh(skyGeo, skyMat);
-    this.scene.add(skyMesh);
+    skyMesh.renderOrder = -10;
+    this.skyScene.add(skyMesh);
     this.disposables.push(skyGeo, skyMat);
 
     const starCount = 540;
@@ -1598,7 +1570,7 @@ export class SurfaceWorldEngine {
     for (let i = 0; i < starCount; i++) {
       const theta = r() * Math.PI * 2;
       const phi = Math.acos(0.05 + r() * 0.95);
-      const rad = 750;
+      const rad = 2200;
       pos[i * 3] = rad * Math.sin(phi) * Math.cos(theta);
       pos[i * 3 + 1] = rad * Math.cos(phi);
       pos[i * 3 + 2] = rad * Math.sin(phi) * Math.sin(theta);
@@ -1651,7 +1623,9 @@ export class SurfaceWorldEngine {
       fog: false,
       blending: THREE.AdditiveBlending,
     });
-    this.scene.add(new THREE.Points(sGeo, sMat));
+    const skyStars = new THREE.Points(sGeo, sMat);
+    skyStars.renderOrder = -9;
+    this.skyScene.add(skyStars);
     this.disposables.push(sGeo, sMat);
 
     if (this.ecosystemProfile.hasAurora) {
@@ -1690,17 +1664,17 @@ export class SurfaceWorldEngine {
       });
       const auroraMesh = new THREE.Mesh(auroraGeo, auroraMat);
       auroraMesh.position.y = 265;
-      this.scene.add(auroraMesh);
+      this.skyScene.add(auroraMesh);
       this.disposables.push(auroraGeo, auroraMat);
     }
 
     const isRemnant = Boolean(this.arrival?.starIsRemnant);
     const sunRadius = isRemnant
-      ? 13.0
+      ? 36.0
       : THREE.MathUtils.clamp(
-          (32.0 * this.star.radiusSolar) / Math.max(0.2, Math.sqrt(this.planet.semiMajorAxisAU)),
-          14.0,
-          72
+          (86.0 * this.star.radiusSolar) / Math.max(0.2, Math.sqrt(this.planet.semiMajorAxisAU)),
+          38.0,
+          195
         );
     const sunGeo = new THREE.SphereGeometry(sunRadius, 24, 24);
     const sunMat = new THREE.MeshBasicMaterial({
@@ -1710,7 +1684,7 @@ export class SurfaceWorldEngine {
     const sunMesh = new THREE.Mesh(sunGeo, sunMat);
     sunMesh.position.copy(sunPos);
     this.sunMesh = sunMesh;
-    this.scene.add(sunMesh);
+    this.skyScene.add(sunMesh);
     this.disposables.push(sunGeo, sunMat);
 
     const coronaColor = isRemnant ? '#38bdf8' : this.star.surfaceColor;
@@ -1728,7 +1702,7 @@ export class SurfaceWorldEngine {
     coronaSprite.position.copy(sunPos);
     coronaSprite.scale.setScalar(sunRadius * (isRemnant ? 6.2 : 4.4));
     this.coronaSprite = coronaSprite;
-    this.scene.add(coronaSprite);
+    this.skyScene.add(coronaSprite);
     this.disposables.push(coronaTex, coronaMat);
 
     if (isRemnant) {
@@ -1751,7 +1725,7 @@ export class SurfaceWorldEngine {
       jetSouth.position.y = -36;
       pulsarGroup.add(jetNorth, jetSouth);
       pulsarGroup.rotation.z = 0.48;
-      this.scene.add(pulsarGroup);
+      this.skyScene.add(pulsarGroup);
       this.skyPulsarGroup = pulsarGroup;
       this.disposables.push(jetGeo, jetMat);
     }
@@ -1769,7 +1743,7 @@ export class SurfaceWorldEngine {
       const ringArch = new THREE.Mesh(ringGeo, ringMat);
       ringArch.position.set(0, -52, -105);
       ringArch.rotation.set(Math.PI * 0.36, 0.22, -0.18);
-      this.scene.add(ringArch);
+      this.skyScene.add(ringArch);
       this.disposables.push(ringGeo, ringMat);
     }
 
@@ -1778,84 +1752,20 @@ export class SurfaceWorldEngine {
       for (let mi = 0; mi < this.planet.moons.length; mi++) {
         const m = this.planet.moons[mi];
         if (m.shapeVariant === 'vagina') {
+          const orbitalRadiusRatio = m.radiusVisual / Math.max(1, this.planet.radiusVisual);
+          const skyMoonRadius = orbitalRadiusRatio * VAGINA_SKY_PLANET_SCALE;
           const { group: skyMoonGroup } = buildVaginaMoonAssembly(
-            28.0,
+            skyMoonRadius,
             maxAniso,
             this.isSoftwareGl,
             false,
             this.disposables,
             384
           );
-          skyMoonGroup.position.set(0, 340, -180);
-          skyMoonGroup.lookAt(0, 2, 0);
-          this.scene.add(skyMoonGroup);
+          skyMoonGroup.position.set(0, 420, -280);
+          skyMoonGroup.lookAt(0, 0, 0);
+          this.skyScene.add(skyMoonGroup);
           this.skyMoonEntries.push({ id: m.id, moon: m, obj: skyMoonGroup, baseScale: 1.0 });
-
-          const vTex = generateVaginaMoonTextures(maxAniso, 384);
-          vTex.tunnelAlbedo.wrapS = THREE.RepeatWrapping;
-          vTex.tunnelAlbedo.wrapT = THREE.RepeatWrapping;
-          const canopyGeo = new THREE.SphereGeometry(720, 48, 32, 0, Math.PI * 2, 0, Math.PI * 0.64);
-          const engulfUniforms = {
-            uMap: { value: vTex.tunnelAlbedo },
-            uOpacity: { value: 0 },
-            uDropProgress: { value: 0 },
-            uTime: { value: 0 },
-          };
-          this.skyEngulfUniforms = engulfUniforms;
-          const canopyMat = new THREE.ShaderMaterial({
-            uniforms: engulfUniforms,
-            vertexShader: `
-              varying vec3 vLocalDir;
-              void main() {
-                vLocalDir = normalize(position);
-                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-              }
-            `,
-            fragmentShader: `
-              uniform sampler2D uMap;
-              uniform float uOpacity;
-              uniform float uDropProgress;
-              uniform float uTime;
-              varying vec3 vLocalDir;
-              void main() {
-                vec3 d = normalize(vLocalDir);
-                vec2 planarUv = d.xz * 2.4 + vec2(uTime * 0.015, -uTime * 0.01);
-                vec3 texCol = texture2D(uMap, planarUv).rgb;
-                float radial = clamp(length(d.xz), 0.0, 1.0);
-                float rib = sin(radial * 22.0 - uTime * 0.9) * 0.5 + 0.5;
-                vec3 baseCol = mix(vec3(0.42, 0.11, 0.2), vec3(0.82, 0.36, 0.46), rib * 0.45 + 0.35);
-                vec3 col = mix(baseCol, texCol * vec3(1.15, 0.72, 0.8), 0.55);
-                float rimFloor = mix(0.42, -0.35, uDropProgress);
-                float rimFeather = smoothstep(rimFloor, rimFloor + 0.34, d.y);
-                float alpha = uOpacity * rimFeather;
-                if (alpha <= 0.005) discard;
-                gl_FragColor = vec4(col, alpha);
-                #include <tonemapping_fragment>
-                #include <colorspace_fragment>
-              }
-            `,
-            side: THREE.BackSide,
-            transparent: true,
-            depthWrite: false,
-            fog: false,
-          });
-          const canopyMesh = new THREE.Mesh(canopyGeo, canopyMat);
-          canopyMesh.visible = false;
-          canopyMesh.renderOrder = 1;
-          this.scene.add(canopyMesh);
-          this.skyEngulfCanopy = canopyMesh;
-          this.disposables.push(
-            canopyGeo,
-            canopyMat,
-            vTex.outerAlbedo,
-            vTex.outerBump,
-            vTex.outerRoughness,
-            vTex.foldAlbedo,
-            vTex.foldBump,
-            vTex.tunnelAlbedo,
-            vTex.tunnelBump,
-            vTex.tunnelRoughness
-          );
         } else {
           const mTextures = generatePlanetTextures(
             m.id,
@@ -1901,9 +1811,9 @@ export class SurfaceWorldEngine {
                 vec3 N = normalize(vWorldNormal + vec3(nTex.x * 0.24, nTex.y * 0.24, 0.0));
                 float ndl = dot(N, normalize(uSunDir));
                 float lit = smoothstep(-0.06, 0.22, ndl);
-                float direct = pow(max(0.0, ndl), 0.72) * lit;
-                vec3 litCol = albedo * (0.04 + 1.32 * direct);
-                vec3 darkSide = mix(albedo * 0.045, uSkyColor * 0.85, uDayFactor * 0.88);
+                float direct = pow(max(0.0, ndl), 0.68) * lit;
+                vec3 litCol = albedo * (0.08 + 1.48 * direct);
+                vec3 darkSide = mix(albedo * 0.085, uSkyColor * 0.85, uDayFactor * 0.88);
                 vec3 finalCol = mix(darkSide, litCol + uSkyColor * uDayFactor * 0.14, lit);
                 gl_FragColor = vec4(finalCol, 1.0);
                 #include <tonemapping_fragment>
@@ -1914,7 +1824,7 @@ export class SurfaceWorldEngine {
           });
           const moonMesh = new THREE.Mesh(mGeo, mMat);
           moonMesh.position.set(-265 + mi * 120, 250, -335);
-          this.scene.add(moonMesh);
+          this.skyScene.add(moonMesh);
           this.disposables.push(
             mGeo,
             mMat,
@@ -1951,7 +1861,7 @@ export class SurfaceWorldEngine {
     const bhDisk = new THREE.Mesh(bhDiskGeo, bhDiskMat);
     bhDisk.rotation.x = Math.PI * 0.36;
     bhGroup.add(bhCore, bhDisk);
-    this.scene.add(bhGroup);
+    this.skyScene.add(bhGroup);
     this.skyBlackHoleGroup = bhGroup;
     this.skyBlackHoleDisk = bhDisk;
     this.disposables.push(bhCoreGeo, bhCoreMat, bhDiskGeo, bhDiskMat);
@@ -1959,7 +1869,7 @@ export class SurfaceWorldEngine {
 
   private buildTerrainAndPlaza(maxAnisotropy: number): void {
     if (this.isGasGiant) {
-      const cloudSeaGeo = new THREE.PlaneGeometry(980, 980);
+      const cloudSeaGeo = new THREE.PlaneGeometry(3400, 3400);
       cloudSeaGeo.rotateX(-Math.PI / 2);
       const cloudSeaMat = new THREE.MeshStandardMaterial({
         color: new THREE.Color(this.planet.palette[0]),
@@ -1969,6 +1879,7 @@ export class SurfaceWorldEngine {
       const cloudSea = new THREE.Mesh(cloudSeaGeo, cloudSeaMat);
       cloudSea.position.y = -8.5;
       this.scene.add(cloudSea);
+      this.infiniteFluidMesh = cloudSea;
       this.disposables.push(cloudSeaGeo, cloudSeaMat);
 
       const deckMat = new THREE.MeshStandardMaterial({
@@ -2020,67 +1931,19 @@ export class SurfaceWorldEngine {
 
       this.disposables.push(deckMat, trimMat, deckGeo, rimGeo, bridgeGeo, padGeo);
     } else {
-      const terrainGeo = new THREE.PlaneGeometry(640, 640, 128, 128);
-      terrainGeo.rotateX(-Math.PI / 2);
-      const pos = terrainGeo.attributes.position;
-      const colors = new Float32Array(pos.count * 3);
-      const cValley = new THREE.Color(this.planet.palette[1]);
-      const cMid = new THREE.Color('#ffffff');
-      const cRidge = new THREE.Color(this.planet.palette[2]).lerp(new THREE.Color('#ffffff'), 0.48);
-      const cPlazaStone = new THREE.Color(
-        this.ecosystemProfile.hasHumanColony ? '#95a3b8' : '#' + new THREE.Color(this.ecosystemProfile.inhabitantGlowHex).getHexString()
-      );
-      const cCryoFrost = new THREE.Color('#cfefff');
       const frostBlend = this.arrival ? Math.min(0.75, this.arrival.frostLevel * 0.85) : 0;
-      const tmpC = new THREE.Color();
-
-      for (let i = 0; i < pos.count; i++) {
-        const x = pos.getX(i);
-        const z = pos.getZ(i);
-        const y = this.baseGroundHeightAt(x, z);
-        pos.setY(i, y);
-
-        if (y < 0) {
-          const t = THREE.MathUtils.clamp(-y / 4.8, 0, 1);
-          tmpC.copy(cMid).lerp(cValley, t * 0.58);
-        } else {
-          const t = THREE.MathUtils.clamp(y / 22.0, 0, 1);
-          tmpC.copy(cMid).lerp(cRidge, t * 0.62);
-        }
-        const distFromCenter = Math.hypot(x, z);
-        if (distFromCenter < 13.5) {
-          const plazaBlend = 1 - THREE.MathUtils.smoothstep(distFromCenter, 11.4, 13.4);
-          tmpC.lerp(cPlazaStone, plazaBlend * (this.ecosystemProfile.hasHumanColony ? 0.68 : 0.42));
-        }
-        if (frostBlend > 0.02) {
-          tmpC.lerp(cCryoFrost, frostBlend);
-        }
-        colors[i * 3] = tmpC.r;
-        colors[i * 3 + 1] = tmpC.g;
-        colors[i * 3 + 2] = tmpC.b;
-      }
-      terrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-      terrainGeo.computeVertexNormals();
-      this.terrainGeo = terrainGeo;
       const isFluidWorld =
         this.planet.surfaceStyle === 'earth' ||
         this.planet.surfaceStyle === 'ocean' ||
         this.planet.surfaceStyle === 'lava';
-      this.terrainGrid = createSurfaceTerrainGrid(
-        128,
-        640,
-        isFluidWorld ? 2.2 : 4.2,
-        pos.array,
-        colors
-      );
 
       const { map, normalMap, roughnessMap } = getOrBakeTerrainTextures(
         this.planet,
         maxAnisotropy
       );
-      map.repeat.set(36, 36);
-      normalMap.repeat.set(36, 36);
-      roughnessMap.repeat.set(36, 36);
+      map.repeat.set(1, 1);
+      normalMap.repeat.set(1, 1);
+      roughnessMap.repeat.set(1, 1);
       const cliffColor = new THREE.Color(this.planet.palette[2]).lerp(
         new THREE.Color(this.planet.surfaceStyle === 'ice' ? '#7ea3c4' : '#5e5b56'),
         this.planet.surfaceStyle === 'earth' || this.planet.surfaceStyle === 'temperate' ? 0.58 : 0.35
@@ -2126,17 +1989,30 @@ export class SurfaceWorldEngine {
             );
       };
       terrainMat.customProgramCacheKey = () => 'surface-terrain-strata-shared';
-      const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
-      terrainMesh.receiveShadow = !this.isSoftwareGl;
-      this.scene.add(terrainMesh);
-      this.disposables.push(terrainGeo, terrainMat);
+
+      const chunkMgr = new SurfaceChunkManager({
+        planetId: this.planet.id,
+        terrainStyle: this.ecosystemProfile.terrainStyle,
+        seedOffset: this.seedOffset,
+        palette: this.planet.palette,
+        hasHumanColony: this.ecosystemProfile.hasHumanColony,
+        inhabitantGlowHex: this.ecosystemProfile.inhabitantGlowHex,
+        frostBlend,
+        maxDepth: isFluidWorld ? 2.2 : 4.2,
+        terrainMaterial: terrainMat,
+        receiveShadow: !this.isSoftwareGl,
+      });
+      chunkMgr.prewarmAround(0, 18, 1);
+      this.chunkManager = chunkMgr;
+      this.scene.add(chunkMgr.group);
+      this.disposables.push(terrainMat);
 
       if (
         this.planet.surfaceStyle === 'earth' ||
         this.planet.surfaceStyle === 'ocean' ||
         this.planet.surfaceStyle === 'uranus'
       ) {
-        const waterGeo = new THREE.PlaneGeometry(640, 640);
+        const waterGeo = new THREE.PlaneGeometry(3400, 3400);
         waterGeo.rotateX(-Math.PI / 2);
         const isFrozenOcean = Boolean(this.arrival?.frozenOcean);
         const isUranusSea = this.planet.surfaceStyle === 'uranus';
@@ -2197,9 +2073,10 @@ export class SurfaceWorldEngine {
         water.position.y = -1.65;
         water.receiveShadow = !this.isSoftwareGl;
         this.scene.add(water);
+        this.infiniteFluidMesh = water;
         this.disposables.push(waterGeo, waterMat);
       } else if (this.planet.surfaceStyle === 'lava') {
-        const lavaGeo = new THREE.PlaneGeometry(640, 640);
+        const lavaGeo = new THREE.PlaneGeometry(3400, 3400);
         lavaGeo.rotateX(-Math.PI / 2);
         const fluidUniforms = {
           uTime: { value: 0 },
@@ -2242,6 +2119,7 @@ export class SurfaceWorldEngine {
         const lava = new THREE.Mesh(lavaGeo, lavaMat);
         lava.position.y = -1.35;
         this.scene.add(lava);
+        this.infiniteFluidMesh = lava;
         this.disposables.push(lavaGeo, lavaMat);
       }
     }
@@ -2288,71 +2166,93 @@ export class SurfaceWorldEngine {
     const prof = this.ecosystemProfile;
     if (prof.hasHumanCity) {
       const cityAssets = createEarthCitySharedAssets(this.disposables, this.nightGlowHandles);
-      const roadsGroup = buildEarthCityRoadsAndLights(
+      const roadsGroup = buildEarthMetropolisStreetscape(
         (x, z) => this.groundHeightAt(x, z),
         this.disposables,
         this.nightGlowHandles
       );
       this.scene.add(roadsGroup);
 
-      const cityBlockSpecs = [
-        { x: -24, z: -24, scale: 1.06, rotY: 0 },
-        { x: 24, z: -24, scale: 1.15, rotY: Math.PI * 0.5 },
-        { x: -24, z: 24, scale: 0.96, rotY: Math.PI },
-        { x: 24, z: 24, scale: 1.08, rotY: -Math.PI * 0.5 },
-        { x: -24, z: -72, scale: 1.18, rotY: 0 },
-        { x: 24, z: -72, scale: 1.02, rotY: Math.PI * 0.5 },
-        { x: -72, z: -24, scale: 1.12, rotY: Math.PI },
-        { x: 72, z: -24, scale: 1.22, rotY: 0 },
-        { x: -72, z: 24, scale: 0.95, rotY: -Math.PI * 0.5 },
-        { x: 72, z: 24, scale: 1.05, rotY: Math.PI },
-        { x: -24, z: 72, scale: 1.04, rotY: Math.PI * 0.5 },
-        { x: 24, z: 72, scale: 1.14, rotY: 0 },
-        { x: -68, z: -68, scale: 0.92, rotY: 0.4 },
-        { x: 68, z: -68, scale: 1.0, rotY: -0.4 },
-        { x: -68, z: 68, scale: 0.96, rotY: 2.6 },
-        { x: 68, z: 68, scale: 0.98, rotY: -2.5 },
-        { x: 0, z: -108, scale: 1.18, rotY: 0 },
-        { x: 108, z: 0, scale: 1.12, rotY: -Math.PI * 0.5 },
-      ];
+      const cityPlans = generateEarthCityLayout();
+      const placeholderGeo = new THREE.BoxGeometry(1, 1, 1);
+      const placeholderMat = new THREE.MeshStandardMaterial({
+        color: 0x334155,
+        roughness: 0.65,
+        metalness: 0.28,
+      });
+      this.disposables.push(placeholderGeo, placeholderMat);
 
-      for (let idx = 0; idx < cityBlockSpecs.length; idx++) {
-        const spec = cityBlockSpecs[idx];
-        const gy = this.groundHeightAt(spec.x, spec.z);
-        const site = buildEarthCityBuilding(
-          idx,
-          spec.scale,
-          cityAssets,
-          shadowTex,
-          this.isSoftwareGl,
-          this.disposables
-        );
-        site.group.position.set(spec.x, gy, spec.z);
-        site.group.rotation.y = spec.rotY;
-        this.scene.add(site.group);
+      for (let idx = 0; idx < cityPlans.length; idx++) {
+        const plan = cityPlans[idx];
+        const gy = this.groundHeightAt(plan.x, plan.z);
+        const group = new THREE.Group();
+        group.position.set(plan.x, gy, plan.z);
+        group.rotation.y = plan.rotY;
+
+        const fallbackMesh = new THREE.Mesh(placeholderGeo, placeholderMat);
+        fallbackMesh.scale.set(plan.halfW * 2, plan.height, plan.halfD * 2);
+        fallbackMesh.position.y = plan.height * 0.5;
+        fallbackMesh.castShadow = !this.isSoftwareGl;
+        fallbackMesh.receiveShadow = !this.isSoftwareGl;
+        group.add(fallbackMesh);
+
+        const asset = getEarthBuildingAsset(plan.assetKey);
+        if (asset) {
+          void sharedGlbAssetManager
+            .cloneStaticWithFootprint(asset.url, plan.height, plan.halfW * 2, plan.halfD * 2)
+            .then((glbBldg) => {
+              if (!glbBldg || this.disposed) return;
+              glbBldg.traverse((obj) => {
+                const m = obj as THREE.Mesh;
+                if (!m.isMesh) return;
+                m.castShadow = !this.isSoftwareGl;
+                m.receiveShadow = !this.isSoftwareGl;
+              });
+              fallbackMesh.visible = false;
+              group.add(glbBldg);
+            });
+        }
+
+        this.scene.add(group);
+        const site: AlienSiteRig = {
+          group,
+          canopyMesh: null,
+          spinParts: [],
+          colliderRadius: Math.hypot(plan.halfW, plan.halfD),
+          topY: plan.height,
+          debrisColorHex: 0x475569,
+          glowColorHex: plan.accentColorHex,
+          boxHalfW: plan.halfW,
+          boxHalfD: plan.halfD,
+          roofTopY: plan.height,
+        };
         this.alienSiteRigs.push(site);
-        const colIdx = this.staticColliders.length;
-        this.staticColliders.push({
-          x: spec.x,
-          z: spec.z,
-          radius: site.colliderRadius,
+
+        const boxIdx = this.staticBoxColliders.length;
+        this.staticBoxColliders.push({
+          cx: plan.x,
+          cz: plan.z,
+          halfW: plan.halfW,
+          halfD: plan.halfD,
+          rotY: plan.rotY,
           baseY: gy,
-          topY: gy + site.topY,
-          standable: false,
+          topY: gy + plan.height,
+          standable: true,
         });
         this.destructibles.push({
-          id: `skyscraper-${idx}`,
+          id: plan.id,
           kind: 'biodome',
-          x: spec.x,
+          x: plan.x,
           y: gy,
-          z: spec.z,
-          radius: site.colliderRadius + 0.8,
-          hp: 210,
-          maxHp: 210,
+          z: plan.z,
+          radius: Math.max(plan.halfW, plan.halfD) + 1.1,
+          hp: plan.hp,
+          maxHp: plan.hp,
           glassBroken: false,
           destroyed: false,
           instanceIndex: idx,
-          colliderIndices: [colIdx],
+          colliderIndices: [],
+          boxColliderIndices: [boxIdx],
         });
       }
 
@@ -2443,6 +2343,30 @@ export class SurfaceWorldEngine {
       );
       site.group.position.set(spec.x, gy, spec.z);
       site.group.rotation.y = spec.rotY;
+      const baseGlb = getAlienStructureAsset(prof.settlementTheme, idx);
+      if (baseGlb) {
+        const targetH = Math.max(8, site.topY * 0.92);
+        const targetFoot = site.colliderRadius * 1.85;
+        void sharedGlbAssetManager
+          .cloneStaticWithFootprint(baseGlb.url, targetH, targetFoot, targetFoot)
+          .then((glbSite) => {
+            if (!glbSite || this.disposed) return;
+            tintGlbObjectMaterials(
+              glbSite,
+              prof.inhabitantSkinHex,
+              prof.inhabitantGlowHex,
+              0.24,
+              0.45,
+              this.disposables,
+              !this.isSoftwareGl
+            );
+            for (let c = 0; c < site.group.children.length; c++) {
+              const ch = site.group.children[c];
+              if (ch !== site.canopyMesh) ch.visible = false;
+            }
+            site.group.add(glbSite);
+          });
+      }
       this.scene.add(site.group);
       this.alienSiteRigs.push(site);
       for (let s = 0; s < site.spinParts.length; s++) {
@@ -2713,6 +2637,10 @@ export class SurfaceWorldEngine {
       return { x: Math.cos(angle) * dist, z: Math.sin(angle) * dist };
     };
 
+    let chunkPrimaryGeos: THREE.BufferGeometry[] = [];
+    let chunkPrimaryMats: THREE.Material[] = [];
+    let chunkPrimaryRadius = 0.55;
+
     if (isTreeLike) {
       const isAlienFlora = flora !== 'terran-trees';
       const trunkGeo = new THREE.CylinderGeometry(
@@ -2818,6 +2746,9 @@ export class SurfaceWorldEngine {
       canopies.computeBoundingSphere();
       this.scene.add(trunks, canopies);
       this.disposables.push(trunks, canopies, trunkGeo, trunkMat, canopyGeo, canopyMat);
+      chunkPrimaryGeos = [trunkGeo, canopyGeo];
+      chunkPrimaryMats = [trunkMat, canopyMat];
+      chunkPrimaryRadius = 0.45;
     } else {
       const propGeo = isCrystal
         ? new THREE.ConeGeometry(0.92, 5.2, 6)
@@ -2891,6 +2822,9 @@ export class SurfaceWorldEngine {
       mesh.computeBoundingSphere();
       this.scene.add(mesh);
       this.disposables.push(mesh, propGeo, propMat);
+      chunkPrimaryGeos = [propGeo];
+      chunkPrimaryMats = [propMat];
+      chunkPrimaryRadius = isCrystal ? 0.86 : 1.0;
     }
 
     const subCount = this.isGasGiant ? 48 : 220;
@@ -2939,6 +2873,92 @@ export class SurfaceWorldEngine {
     subMesh.computeBoundingSphere();
     this.scene.add(subMesh);
     this.disposables.push(subMesh, subGeo, subMat);
+
+    if (this.chunkManager && chunkPrimaryGeos.length > 0) {
+      const hasWater =
+        this.planet.surfaceStyle === 'earth' ||
+        this.planet.surfaceStyle === 'ocean' ||
+        this.planet.surfaceStyle === 'uranus' ||
+        this.planet.surfaceStyle === 'lava';
+      const tpl: StreamedPropTemplate = {
+        primaryGeos: chunkPrimaryGeos,
+        primaryMats: chunkPrimaryMats,
+        rockGeo: subGeo,
+        rockMat: subMat,
+        colliderRadiusPrimary: chunkPrimaryRadius,
+        colliderRadiusRock: 0.72,
+        waterCutoffY: hasWater ? -1.1 : -999,
+      };
+      this.chunkManager.setPropTemplate(tpl);
+      const floraGlb = getBiomeFloraAsset(this.ecosystemProfile.floraStyle);
+      if (floraGlb) {
+        void sharedGlbAssetManager
+          .extractInstancedParts(floraGlb.entry.url, floraGlb.targetHeight, 3)
+          .then((parts) => {
+            if (!parts || this.disposed || !this.chunkManager) return;
+            const mats = parts.materials.map((m) => {
+              const sm = m as THREE.MeshStandardMaterial;
+              if (floraGlb.tintHex !== undefined && sm && typeof sm.clone === 'function') {
+                const cloned = sm.clone();
+                if (cloned.color) cloned.color.lerp(new THREE.Color(floraGlb.tintHex), 0.55);
+                this.disposables.push(cloned);
+                return cloned;
+              }
+              return m;
+            });
+            for (let g = 0; g < parts.geometries.length; g++) {
+              this.disposables.push(parts.geometries[g]);
+            }
+            this.chunkManager.setPropTemplate({
+              ...tpl,
+              primaryGeos: parts.geometries,
+              primaryMats: mats,
+            });
+          });
+      }
+    }
+  }
+
+  private attachRiggedCharacterGlb(
+    person: AnimatedPerson,
+    idx: number,
+    kind: BiomeEcosystemProfile['inhabitantKind']
+  ): void {
+    const asset = getCharacterAssetForKind(kind, idx);
+    if (!asset) return;
+    void sharedGlbAssetManager.cloneRigged(asset.url, asset.targetHeight).then((rig) => {
+      if (!rig || this.disposed) return;
+      if (kind !== 'human') {
+        tintGlbObjectMaterials(
+          rig.model,
+          this.ecosystemProfile.inhabitantSkinHex,
+          this.ecosystemProfile.inhabitantGlowHex,
+          0.26,
+          0.56,
+          this.disposables,
+          !this.isSoftwareGl
+        );
+      } else {
+        rig.model.traverse((obj) => {
+          const m = obj as THREE.Mesh;
+          if (!m.isMesh) return;
+          m.castShadow = !this.isSoftwareGl;
+          m.receiveShadow = !this.isSoftwareGl;
+        });
+      }
+      for (let c = 0; c < person.bodyPivot.children.length; c++) {
+        person.bodyPivot.children[c].visible = false;
+      }
+      rig.root.position.y = -0.85;
+      person.bodyPivot.add(rig.root);
+      person.glbRig = rig;
+      if (!person.combat.alive) {
+        if (!person.headGroup.visible) {
+          collapseCharacterHeadBone(rig.model);
+        }
+        rig.play('death', true);
+      }
+    });
   }
 
   private buildPeople(
@@ -2981,14 +3001,27 @@ export class SurfaceWorldEngine {
           : 5.5 + rand() * 20.0;
         const cx = Math.cos(angle) * radius;
         const cz = Math.sin(angle) * radius;
-        if (isSurfacePointClear(cx, cz, COLONIST_RADIUS + 0.25, this.staticColliders)) {
+        if (
+          isSurfacePointClear(
+            cx,
+            cz,
+            COLONIST_RADIUS + 0.25,
+            this.staticColliders,
+            this.staticBoxColliders
+          )
+        ) {
           px = cx;
           pz = cz;
           break;
         }
       }
       const spawnPos = new THREE.Vector2(px, pz);
-      resolveAgent2DCollisions(spawnPos, COLONIST_RADIUS, this.staticColliders);
+      resolveAgent2DCollisions(
+        spawnPos,
+        COLONIST_RADIUS,
+        this.staticColliders,
+        this.staticBoxColliders
+      );
       px = spawnPos.x;
       pz = spawnPos.y;
       const py = this.groundHeightAt(px, pz);
@@ -3023,7 +3056,7 @@ export class SurfaceWorldEngine {
         const meta = getAlienInhabitantMeta(prof.inhabitantKind, i, this.planet.name);
         const initYaw = rand() * Math.PI * 2;
         const target = this.pickClearStrollTarget(rand);
-        this.people.push({
+        const alienPerson: AnimatedPerson = {
           info: { id: `alien-kin-${i}`, name: meta.name, role: meta.role, quote: meta.quote },
           root: rig.root,
           bodyPivot: rig.bodyPivot,
@@ -3050,7 +3083,9 @@ export class SurfaceWorldEngine {
           chatBubble,
           physics: createNpcPhysicsState(px, py, pz, initYaw),
           combat: createColonistCombatState(100),
-        });
+        };
+        this.people.push(alienPerson);
+        this.attachRiggedCharacterGlb(alienPerson, i, prof.inhabitantKind);
 
         this.personColliders.push({
           x: px,
@@ -3292,7 +3327,7 @@ export class SurfaceWorldEngine {
 
       const initYaw = rand() * Math.PI * 2;
       const target = this.pickClearStrollTarget(rand);
-      this.people.push({
+      const humanPerson: AnimatedPerson = {
         info,
         root,
         bodyPivot,
@@ -3319,7 +3354,9 @@ export class SurfaceWorldEngine {
         chatBubble,
         physics: createNpcPhysicsState(px, py, pz, initYaw),
         combat: createColonistCombatState(100),
-      });
+      };
+      this.people.push(humanPerson);
+      this.attachRiggedCharacterGlb(humanPerson, i, 'human');
 
       this.personColliders.push({
         x: px,
@@ -3332,18 +3369,30 @@ export class SurfaceWorldEngine {
     }
   }
 
-  private pickClearStrollTarget(rng: () => number = Math.random): THREE.Vector2 {
+  private pickClearStrollTarget(
+    rng: () => number = Math.random,
+    anchorX = 0,
+    anchorZ = 0
+  ): THREE.Vector2 {
     const span = this.isGasGiant ? 46 : 72;
     for (let attempt = 0; attempt < 12; attempt++) {
       const a = rng() * Math.PI * 2;
       const r = 4.0 + Math.sqrt(rng()) * span;
-      const tx = Math.cos(a) * r;
-      const tz = Math.sin(a) * r;
-      if (isSurfacePointClear(tx, tz, COLONIST_RADIUS + 0.35, this.staticColliders)) {
+      const tx = anchorX + Math.cos(a) * r;
+      const tz = anchorZ + Math.sin(a) * r;
+      if (
+        isSurfacePointClear(
+          tx,
+          tz,
+          COLONIST_RADIUS + 0.35,
+          this.staticColliders,
+          this.staticBoxColliders
+        )
+      ) {
         return new THREE.Vector2(tx, tz);
       }
     }
-    return new THREE.Vector2(0, 8.5);
+    return new THREE.Vector2(anchorX, anchorZ + 8.5);
   }
 
   private buildLivingEcosystem(rand: () => number): void {
@@ -3399,25 +3448,123 @@ export class SurfaceWorldEngine {
         st.y = gy;
         rig.root.position.set(cx, gy, cz);
         this.scene.add(rig.root);
-        this.alienEntities.push({ state: st, rig });
+        const alienItem: {
+          state: AlienCreatureState;
+          rig: AlienMeshRig;
+          glbRig?: ClonedRiggedGlb | null;
+        } = { state: st, rig };
+        this.alienEntities.push(alienItem);
+
+        const wildAsset = getWildlifeAssetForSpecies(sp.speciesId);
+        if (wildAsset) {
+          const targetH = wildAsset.targetHeight * Math.max(0.65, sp.scale);
+          void sharedGlbAssetManager.cloneRigged(wildAsset.url, targetH).then((gRig) => {
+            if (!gRig || this.disposed) return;
+            if (sp.speciesId !== 'terran-stag') {
+              tintGlbObjectMaterials(
+                gRig.model,
+                sp.bodyColorHex,
+                sp.accentColorHex,
+                0.24,
+                0.52,
+                this.disposables,
+                !this.isSoftwareGl
+              );
+            }
+            for (let c = 0; c < rig.root.children.length; c++) {
+              rig.root.children[c].visible = false;
+            }
+            rig.root.add(gRig.root);
+            gRig.play('walk');
+            alienItem.glbRig = gRig;
+          });
+        }
       }
     }
 
     const pal = getSettlementPalette(prof.settlementTheme);
-    for (let i = 0; i < prof.roverCount; i++) {
-      const orbitR = prof.hasHumanCity ? 86 - (i % 2) * 38 : 44 + i * 24;
-      const st = createColonyRoverState(
-        i,
-        orbitR,
-        (i / Math.max(1, prof.roverCount)) * Math.PI * 2 + 0.3,
-        180
-      );
-      const rig = buildColonyRoverMesh(pal.accentHex, this.disposables);
-      const gy = this.groundHeightAt(st.x, st.z);
-      st.y = gy;
-      rig.root.position.set(st.x, gy, st.z);
-      this.scene.add(rig.root);
-      this.roverEntities.push({ state: st, rig });
+    if (prof.hasHumanCity) {
+      const fleet = createEarthTrafficFleet();
+      for (let i = 0; i < fleet.length; i++) {
+        const car = fleet[i];
+        const st: ColonyRoverState = {
+          id: car.id,
+          x: car.x,
+          y: 0,
+          z: car.z,
+          vx: car.vx,
+          vy: 0,
+          vz: car.vz,
+          yaw: car.yaw,
+          orbitAngle: 0,
+          orbitRadius: car.halfSpan,
+          speed: car.speed,
+          hp: car.hp,
+          maxHp: car.maxHp,
+          destroyed: false,
+          wheelSpin: 0,
+          flippedTimer: 0,
+        };
+        const rig = buildColonyRoverMesh(pal.accentHex, this.disposables);
+        const gy = this.groundHeightAt(st.x, st.z);
+        st.y = gy;
+        rig.root.position.set(st.x, gy, st.z);
+        rig.root.rotation.y = st.yaw;
+        this.scene.add(rig.root);
+        this.roverEntities.push({ state: st, rig, traffic: car });
+
+        const vAsset = getVehicleAsset(car.assetKey);
+        if (vAsset) {
+          void sharedGlbAssetManager.cloneStatic(vAsset.url, vAsset.targetHeight).then((glbCar) => {
+            if (!glbCar || this.disposed) return;
+            glbCar.traverse((obj) => {
+              const m = obj as THREE.Mesh;
+              if (!m.isMesh) return;
+              m.castShadow = !this.isSoftwareGl;
+              m.receiveShadow = !this.isSoftwareGl;
+            });
+            for (let c = 0; c < rig.root.children.length; c++) {
+              rig.root.children[c].visible = false;
+            }
+            rig.root.add(glbCar);
+          });
+        }
+      }
+    } else {
+      const nasaAsset = getVehicleAsset('nasa_rover');
+      for (let i = 0; i < prof.roverCount; i++) {
+        const orbitR = 44 + i * 24;
+        const st = createColonyRoverState(
+          i,
+          orbitR,
+          (i / Math.max(1, prof.roverCount)) * Math.PI * 2 + 0.3,
+          180
+        );
+        const rig = buildColonyRoverMesh(pal.accentHex, this.disposables);
+        const gy = this.groundHeightAt(st.x, st.z);
+        st.y = gy;
+        rig.root.position.set(st.x, gy, st.z);
+        this.scene.add(rig.root);
+        this.roverEntities.push({ state: st, rig });
+
+        if (nasaAsset) {
+          void sharedGlbAssetManager
+            .cloneStatic(nasaAsset.url, nasaAsset.targetHeight)
+            .then((glbRover) => {
+              if (!glbRover || this.disposed) return;
+              glbRover.traverse((obj) => {
+                const m = obj as THREE.Mesh;
+                if (!m.isMesh) return;
+                m.castShadow = !this.isSoftwareGl;
+                m.receiveShadow = !this.isSoftwareGl;
+              });
+              for (let c = 0; c < rig.root.children.length; c++) {
+                rig.root.children[c].visible = false;
+              }
+              rig.root.add(glbRover);
+            });
+        }
+      }
     }
   }
 
@@ -3524,7 +3671,9 @@ export class SurfaceWorldEngine {
 
   private updateLivingEcosystem(deltaSec: number): void {
     const dt = Math.min(deltaSec, 0.05);
-    const maxR = this.getWalkMaxRadius();
+    const maxR = this.isGasGiant
+      ? this.getWalkMaxRadius()
+      : Math.max(this.getWalkMaxRadius(), Math.hypot(this.playerPos.x, this.playerPos.z) + 260);
     if (this.colonyAlertSec > 0) {
       this.colonyAlertSec = Math.max(0, this.colonyAlertSec - dt);
     }
@@ -3562,6 +3711,10 @@ export class SurfaceWorldEngine {
       }
       a.rig.root.position.set(st.x, st.y, st.z);
       a.rig.root.rotation.y = st.heading;
+      if (a.glbRig?.mixer) {
+        a.glbRig.play(st.provoked ? 'run' : 'walk');
+        a.glbRig.mixer.update(dt);
+      }
       const swing = Math.sin(st.animPhase) * (st.flying ? 0.55 : 0.45);
       for (let k = 0; k < a.rig.leftLimbs.length; k++) {
         if (st.speciesId === 'solar-wisp') {
@@ -3603,7 +3756,21 @@ export class SurfaceWorldEngine {
       const rv = this.roverEntities[i];
       const st = rv.state;
       if (st.destroyed) continue;
-      stepColonyRover(st, dt, maxR);
+      if (rv.traffic) {
+        rv.traffic.flippedTimer = st.flippedTimer;
+        rv.traffic.vx = st.vx;
+        rv.traffic.vz = st.vz;
+        stepEarthTrafficCar(rv.traffic, dt);
+        st.x = rv.traffic.x;
+        st.z = rv.traffic.z;
+        st.yaw = rv.traffic.yaw;
+        st.vx = rv.traffic.vx;
+        st.vz = rv.traffic.vz;
+        st.wheelSpin = rv.traffic.wheelSpin;
+        st.flippedTimer = rv.traffic.flippedTimer;
+      } else {
+        stepColonyRover(st, dt, maxR);
+      }
       st.y = this.groundHeightAt(st.x, st.z);
       rv.rig.root.position.set(st.x, st.y, st.z);
       rv.rig.root.rotation.y = st.yaw;
@@ -3619,7 +3786,7 @@ export class SurfaceWorldEngine {
     if (!a || !a.state.alive) return;
     a.state.hp -= damage;
     a.state.provoked = true;
-    this.weaponFx.spawnBloodBurst(hitPos, _worldUp, 14);
+    this.weaponFx.spawnBloodBurst(hitPos, _worldUp, 12, a.state.ichorColorHex);
     this.weaponFx.spawnDebrisBurst(hitPos, a.state.ichorColorHex, 8, 7.5, true);
     if (a.state.hp <= 0) {
       a.state.alive = false;
@@ -3657,7 +3824,9 @@ export class SurfaceWorldEngine {
     const dt = Math.min(deltaSec, 0.06);
     const gFactor = THREE.MathUtils.clamp(this.planet.surfaceGravityG, 0.32, 2.2);
     const gravity = 15.5 * (0.45 + gFactor * 0.55);
-    const maxR = this.getWalkMaxRadius();
+    const maxR = this.isGasGiant
+      ? this.getWalkMaxRadius()
+      : Math.max(this.getWalkMaxRadius(), Math.hypot(this.playerPos.x, this.playerPos.z) + 260);
 
     for (const dish of this.radarMeshes) {
       dish.rotation.y += dt * 0.45;
@@ -3838,7 +4007,10 @@ export class SurfaceWorldEngine {
           Math.hypot(ph.vx, ph.vy, ph.vz) < 1.2 &&
           Math.abs(ph.y - gy) < 0.35
         ) {
-          this.weaponFx.spawnBloodPool(ph.x, gy, ph.z, 1.18);
+          const poolHex = this.ecosystemProfile.hasHumanColony
+            ? 0x5c070f
+            : this.ecosystemProfile.ichorColorHex;
+          this.weaponFx.spawnBloodPool(ph.x, gy, ph.z, 1.18, poolHex);
           p.combat.bloodPoolSpawned = true;
         }
 
@@ -3850,6 +4022,12 @@ export class SurfaceWorldEngine {
               : 0;
         p.bodyPivot.position.y = THREE.MathUtils.lerp(0.85, 0.26, supineBlend);
         p.bodyPivot.rotation.set(ph.bodyPitch, 0, ph.bodyRoll, 'YXZ');
+        if (p.glbRig?.mixer) {
+          if (!p.combat.alive) {
+            p.glbRig.play('death', true);
+          }
+          p.glbRig.mixer.update(dt);
+        }
 
         p.leftArmPivot.rotation.set(ph.leftArm.pitch, 0, ph.leftArm.roll);
         p.rightArmPivot.rotation.set(ph.rightArm.pitch, 0, ph.rightArm.roll);
@@ -3953,6 +4131,10 @@ export class SurfaceWorldEngine {
             p.chatCooldown = 12 + (i % 5) * 2;
             p.target.copy(this.pickClearStrollTarget());
           }
+          if (p.glbRig?.mixer) {
+            p.glbRig.play('idle');
+            p.glbRig.mixer.update(dt);
+          }
           continue;
         }
       } else if (p.chatBubble.visible) {
@@ -3973,6 +4155,10 @@ export class SurfaceWorldEngine {
         p.leftArmPivot.rotation.x *= 0.85;
         p.rightArmPivot.rotation.x = -2.35;
         p.rightArmPivot.rotation.z = -0.35 + Math.sin(p.waveTimer * 12) * 0.35;
+        if (p.glbRig?.mixer) {
+          p.glbRig.play('idle');
+          p.glbRig.mixer.update(dt);
+        }
         continue;
       }
 
@@ -3985,6 +4171,10 @@ export class SurfaceWorldEngine {
         p.leftArmPivot.rotation.x *= 0.88;
         p.rightArmPivot.rotation.x *= 0.88;
         p.headGroup.rotation.y = Math.sin(p.pauseTimer * 1.1) * 0.25;
+        if (p.glbRig?.mixer) {
+          p.glbRig.play('idle');
+          p.glbRig.mixer.update(dt);
+        }
         continue;
       }
 
@@ -4063,7 +4253,13 @@ export class SurfaceWorldEngine {
 
         if (dist < 0.7) {
           p.pauseTimer = 1.6 + Math.random() * 3.2;
-          const next = this.pickClearStrollTarget();
+          const usePlayerAnchor =
+            !this.isGasGiant && Math.hypot(this.playerPos.x, this.playerPos.z) > 130;
+          const next = this.pickClearStrollTarget(
+            Math.random,
+            usePlayerAnchor ? this.playerPos.x : 0,
+            usePlayerAnchor ? this.playerPos.z : 0
+          );
           p.target.copy(next);
           continue;
         }
@@ -4074,7 +4270,12 @@ export class SurfaceWorldEngine {
         p.pos.y += moveDirZ * step;
       }
 
-      const hitStatic = resolveAgent2DCollisions(p.pos, COLONIST_RADIUS, this.staticColliders);
+      const hitStatic = resolveAgent2DCollisions(
+        p.pos,
+        COLONIST_RADIUS,
+        this.staticColliders,
+        this.staticBoxColliders
+      );
       if (hitStatic) {
         if (isPanicking) {
           const rot = (i % 2 === 0 ? 1 : -1) * 1.15;
@@ -4083,7 +4284,13 @@ export class SurfaceWorldEngine {
           p.combat.panicDirX = nx;
           p.combat.panicDirZ = nz;
         } else {
-          const next = this.pickClearStrollTarget();
+          const usePlayerAnchor =
+            !this.isGasGiant && Math.hypot(this.playerPos.x, this.playerPos.z) > 130;
+          const next = this.pickClearStrollTarget(
+            Math.random,
+            usePlayerAnchor ? this.playerPos.x : 0,
+            usePlayerAnchor ? this.playerPos.z : 0
+          );
           p.target.copy(next);
         }
       }
@@ -4097,7 +4304,12 @@ export class SurfaceWorldEngine {
         const push = minPlayerSep - pDist;
         p.pos.x += (pxDx / pDist) * push;
         p.pos.y += (pxDz / pDist) * push;
-        resolveAgent2DCollisions(p.pos, COLONIST_RADIUS, this.staticColliders);
+        resolveAgent2DCollisions(
+          p.pos,
+          COLONIST_RADIUS,
+          this.staticColliders,
+          this.staticBoxColliders
+        );
       }
 
       for (let j = 0; j < i; j++) {
@@ -4181,6 +4393,10 @@ export class SurfaceWorldEngine {
         p.rightArmPivot.rotation.x = swing * 0.75;
       }
       p.headGroup.rotation.y *= 0.9;
+      if (p.glbRig?.mixer) {
+        p.glbRig.play(isPanicking ? 'run' : 'walk');
+        p.glbRig.mixer.update(dt);
+      }
     }
 
     for (let i = 0; i < this.people.length; i++) {
@@ -4255,42 +4471,8 @@ export class SurfaceWorldEngine {
       this.weaponFx.spawnDebrisBurst(_hitPos, 0x475569, 8, 9, false);
       return;
     }
-    if (!this.terrainGrid || !this.terrainGeo) return;
-    const posAttr = this.terrainGeo.attributes.position as THREE.BufferAttribute;
-    const colAttr = this.terrainGeo.attributes.color as THREE.BufferAttribute;
-    const res = applySurfaceTerrainCrater(
-      this.terrainGrid,
-      cx,
-      cz,
-      radius,
-      depth,
-      scorch,
-      posAttr.array as Float32Array,
-      colAttr.array as Float32Array
-    );
-    if (res.affectedCount > 0) {
-      posAttr.needsUpdate = true;
-      colAttr.needsUpdate = true;
-      const normAttr = this.terrainGeo.attributes.normal as THREE.BufferAttribute;
-      const half = this.terrainGrid.span * 0.5;
-      const cellSize = this.terrainGrid.span / this.terrainGrid.segments;
-      const outerR = radius * 1.42;
-      const minCol = Math.max(0, Math.floor((cx - outerR + half) / cellSize));
-      const maxCol = Math.min(this.terrainGrid.segments, Math.ceil((cx + outerR + half) / cellSize));
-      const minRow = Math.max(0, Math.floor((cz - outerR + half) / cellSize));
-      const maxRow = Math.min(this.terrainGrid.segments, Math.ceil((cz + outerR + half) / cellSize));
-      recomputeTerrainPatchNormals(
-        posAttr.array as Float32Array,
-        normAttr.array as Float32Array,
-        this.terrainGrid.segments,
-        this.terrainGrid.span,
-        minCol,
-        maxCol,
-        minRow,
-        maxRow
-      );
-      normAttr.needsUpdate = true;
-      this.terrainNormalsPending = false;
+    if (this.chunkManager) {
+      this.chunkManager.carveCrater(cx, cz, radius, depth, scorch);
     }
     if (
       this.plazaRingMesh &&
@@ -4304,8 +4486,21 @@ export class SurfaceWorldEngine {
   }
 
   private damageStructuresAt(cx: number, cz: number, radius: number, damage: number): boolean {
+    const streamedDestroyed = this.chunkManager
+      ? this.chunkManager.damageStreamedPropsAt(cx, cz, radius)
+      : 0;
+    if (streamedDestroyed > 0) {
+      _hitPos.set(cx, this.groundHeightAt(cx, cz) + 1.1, cz);
+      this.weaponFx.spawnDebrisBurst(
+        _hitPos,
+        new THREE.Color(this.planet.palette[1]).getHex(),
+        Math.min(14, streamedDestroyed * 4),
+        9.0,
+        false
+      );
+    }
     const events = applyStructureBlastDamage(this.destructibles, cx, cz, radius, damage);
-    if (events.length === 0) return false;
+    if (events.length === 0) return streamedDestroyed > 0;
 
     let anyMajorChanged = false;
     for (let i = 0; i < events.length; i++) {
@@ -4333,6 +4528,16 @@ export class SurfaceWorldEngine {
           if (col) {
             col.radius = 0;
             col.topY = -999;
+          }
+        }
+        if (s.boxColliderIndices) {
+          for (let k = 0; k < s.boxColliderIndices.length; k++) {
+            const box = this.staticBoxColliders[s.boxColliderIndices[k]];
+            if (box) {
+              box.halfW = 0;
+              box.halfD = 0;
+              box.topY = -999;
+            }
           }
         }
         if (s.kind === 'biodome' && this.domeInstMeshes) {
@@ -4450,6 +4655,9 @@ export class SurfaceWorldEngine {
 
     if (outcome.dismemberedPart === 'head') {
       p.headGroup.visible = false;
+      if (p.glbRig) {
+        collapseCharacterHeadBone(p.glbRig.model);
+      }
       this.weaponFx.spawnDebrisBurst(hitPos, ichorHex, 3, 7.8, true);
       playWeaponSfx('headshot-pop');
     } else if (outcome.dismemberedPart === 'leftArm') {
@@ -4481,8 +4689,11 @@ export class SurfaceWorldEngine {
         playWeaponSfx('cryo-shatter');
       }
       const gy = this.groundHeightAt(p.pos.x, p.pos.y);
-      this.weaponFx.spawnBloodPool(p.pos.x, gy, p.pos.y, 1.35);
-      this.weaponFx.spawnBloodPool(p.pos.x + 0.55, gy, p.pos.y - 0.42, 0.85);
+      const poolHex = this.ecosystemProfile.hasHumanColony
+        ? 0x5c070f
+        : this.ecosystemProfile.ichorColorHex;
+      this.weaponFx.spawnBloodPool(p.pos.x, gy, p.pos.y, 1.35, poolHex);
+      this.weaponFx.spawnBloodPool(p.pos.x + 0.55, gy, p.pos.y - 0.42, 0.85, poolHex);
       p.combat.bloodPoolSpawned = true;
       playWeaponSfx('gib-splat');
     } else if (outcome.killed) {
@@ -4630,6 +4841,40 @@ export class SurfaceWorldEngine {
               bestY = hyTest;
               bestZ = origin.z + dir.z * t;
             }
+          }
+        }
+      }
+      for (let i = 0; i < this.staticBoxColliders.length; i++) {
+        const box = this.staticBoxColliders[i];
+        if (box.halfW <= 0.01 || box.halfD <= 0.01) continue;
+        const endX = origin.x + dir.x * bestDist;
+        const endY = origin.y + dir.y * bestDist;
+        const endZ = origin.z + dir.z * bestDist;
+        const frac = intersectSegmentObb(
+          origin.x,
+          origin.y,
+          origin.z,
+          endX,
+          endY,
+          endZ,
+          box.cx,
+          box.cz,
+          box.halfW,
+          box.halfD,
+          box.rotY,
+          box.baseY,
+          box.topY,
+          0.12
+        );
+        if (frac >= 0) {
+          const t = frac * bestDist;
+          if (t > 0.3 && t < bestDist) {
+            bestDist = t;
+            bestKind = 'structure';
+            bestNpcIdx = -1;
+            bestX = origin.x + dir.x * t;
+            bestY = origin.y + dir.y * t;
+            bestZ = origin.z + dir.z * t;
           }
         }
       }
@@ -4914,19 +5159,7 @@ export class SurfaceWorldEngine {
   }
 
   public resetColonists(): void {
-    if (this.terrainGrid && this.terrainGeo) {
-      const posAttr = this.terrainGeo.attributes.position as THREE.BufferAttribute;
-      const colAttr = this.terrainGeo.attributes.color as THREE.BufferAttribute;
-      resetSurfaceTerrainGrid(
-        this.terrainGrid,
-        posAttr.array as Float32Array,
-        colAttr.array as Float32Array
-      );
-      posAttr.needsUpdate = true;
-      colAttr.needsUpdate = true;
-      this.terrainGeo.computeVertexNormals();
-      this.terrainNormalsPending = false;
-    }
+    this.chunkManager?.resetDamage();
 
     if (this.plazaRingMesh) {
       this.plazaRingMesh.visible = true;
@@ -4963,6 +5196,14 @@ export class SurfaceWorldEngine {
       if (snap) {
         this.staticColliders[i].radius = snap.radius;
         this.staticColliders[i].topY = snap.topY;
+      }
+    }
+    for (let i = 0; i < this.staticBoxColliders.length; i++) {
+      const snap = this.initialBoxColliderSnapshots[i];
+      if (snap) {
+        this.staticBoxColliders[i].halfW = snap.halfW;
+        this.staticBoxColliders[i].halfD = snap.halfD;
+        this.staticBoxColliders[i].topY = snap.topY;
       }
     }
     for (let i = 0; i < this.destructibles.length; i++) {
@@ -5007,7 +5248,12 @@ export class SurfaceWorldEngine {
       }
       p.physics.frozenTimer = 0;
       p.iceBlock.visible = false;
-      resolveAgent2DCollisions(p.pos, COLONIST_RADIUS, this.staticColliders);
+      resolveAgent2DCollisions(
+        p.pos,
+        COLONIST_RADIUS,
+        this.staticColliders,
+        this.staticBoxColliders
+      );
       const gy = this.groundHeightAt(p.pos.x, p.pos.y);
       p.physics = createNpcPhysicsState(p.pos.x, gy, p.pos.y, p.facingYaw);
       p.root.position.set(p.pos.x, gy, p.pos.y);
@@ -5018,6 +5264,10 @@ export class SurfaceWorldEngine {
       p.leftLegPivot.rotation.set(0, 0, 0);
       p.rightLegPivot.rotation.set(0, 0, 0);
       p.headGroup.rotation.set(0, 0, 0);
+      if (p.glbRig) {
+        restoreCharacterHeadBone(p.glbRig.model);
+        p.glbRig.play('idle');
+      }
       const pc = this.personColliders[i];
       if (pc) {
         pc.x = p.pos.x;
@@ -5040,6 +5290,11 @@ export class SurfaceWorldEngine {
       rv.state.hp = rv.state.maxHp;
       rv.state.destroyed = false;
       rv.state.flippedTimer = 0;
+      if (rv.traffic) {
+        rv.traffic.hp = rv.traffic.maxHp;
+        rv.traffic.destroyed = false;
+        rv.traffic.flippedTimer = 0;
+      }
       rv.rig.root.visible = true;
     }
     this.colonyAlertSec = 0;
@@ -5173,9 +5428,9 @@ export class SurfaceWorldEngine {
           false,
           false,
           {
-            penetrationLeft: 2,
+            penetrationLeft: 1,
             maxAge: 3.5,
-            radius: 0.18,
+            radius: 0.08,
             colorHex: 0x67e8f9,
             headshotMult: 3.2,
             sourceWeapon: 'sniper-rifle',
@@ -5260,11 +5515,13 @@ export class SurfaceWorldEngine {
         sx = this.playerPos.x + _boltDir.x * 48;
         sz = this.playerPos.z + _boltDir.z * 48;
       }
-      const maxR = this.getWalkMaxRadius() - 2;
-      const rDist = Math.hypot(sx, sz);
-      if (rDist > maxR) {
-        sx = (sx / rDist) * maxR;
-        sz = (sz / rDist) * maxR;
+      if (this.isGasGiant) {
+        const maxR = this.getWalkMaxRadius() - 2;
+        const rDist = Math.hypot(sx, sz);
+        if (rDist > maxR) {
+          sx = (sx / rDist) * maxR;
+          sz = (sz / rDist) * maxR;
+        }
       }
       const sy = this.groundHeightAt(sx, sz) + 0.05;
       this.weaponFx.spawnOrbitalStrikeBeacon(sx, sy, sz);
@@ -5449,6 +5706,38 @@ export class SurfaceWorldEngine {
         }
       }
 
+      for (let i = 0; i < this.staticBoxColliders.length; i++) {
+        const box = this.staticBoxColliders[i];
+        if (box.halfW <= 0.01 || box.halfD <= 0.01) continue;
+        const endX = this.camera.position.x + _boltDir.x * bestDist;
+        const endY = this.camera.position.y + _boltDir.y * bestDist;
+        const endZ = this.camera.position.z + _boltDir.z * bestDist;
+        const frac = intersectSegmentObb(
+          this.camera.position.x,
+          this.camera.position.y,
+          this.camera.position.z,
+          endX,
+          endY,
+          endZ,
+          box.cx,
+          box.cz,
+          box.halfW,
+          box.halfD,
+          box.rotY,
+          box.baseY,
+          box.topY + 0.5,
+          0.35
+        );
+        if (frac >= 0) {
+          const hitDist = frac * bestDist;
+          if (hitDist >= 2.2 && hitDist < bestDist) {
+            bestDist = hitDist;
+            hitWallY = this.camera.position.y + _boltDir.y * hitDist;
+            hitStructure = true;
+          }
+        }
+      }
+
       let ax = this.camera.position.x + _boltDir.x * bestDist;
       let az = this.camera.position.z + _boltDir.z * bestDist;
       let ay = hitStructure ? hitWallY : this.groundHeightAt(ax, az) + 0.6;
@@ -5463,12 +5752,14 @@ export class SurfaceWorldEngine {
         az = this.camera.position.z + _boltDir.z * tGround;
         ay = this.groundHeightAt(ax, az) + 0.4;
       }
-      const maxR = this.getWalkMaxRadius() - 2;
-      const rDist = Math.hypot(ax, az);
-      if (rDist > maxR) {
-        ax = (ax / rDist) * maxR;
-        az = (az / rDist) * maxR;
-        ay = this.groundHeightAt(ax, az) + 0.6;
+      if (this.isGasGiant) {
+        const maxR = this.getWalkMaxRadius() - 2;
+        const rDist = Math.hypot(ax, az);
+        if (rDist > maxR) {
+          ax = (ax / rDist) * maxR;
+          az = (az / rDist) * maxR;
+          ay = this.groundHeightAt(ax, az) + 0.6;
+        }
       }
 
       this.grappleAnchor.set(ax, ay, az);
@@ -5719,10 +6010,96 @@ export class SurfaceWorldEngine {
     const spd = Math.max(1e-4, Math.hypot(round.vx, round.vy, round.vz));
     _hitDir.set(round.vx / spd, round.vy / spd, round.vz / spd);
 
+    let bestT = 2;
+    let bestKind: 'none' | 'player' | 'person-head' | 'person-body' | 'alien' | 'rover' | 'wall' = 'none';
+    let bestIdx = -1;
+
+    for (let i = 0; i < this.staticColliders.length; i++) {
+      const c = this.staticColliders[i];
+      if (c.radius <= 0.01) continue;
+      const tWall = intersectSegmentCylinder(
+        round.prevX,
+        round.prevY,
+        round.prevZ,
+        round.x,
+        round.y,
+        round.z,
+        c.x,
+        c.baseY - 0.1,
+        c.topY + 0.1,
+        c.z,
+        c.radius + round.radius
+      );
+      if (tWall >= 0 && tWall < bestT) {
+        bestT = tWall;
+        bestKind = 'wall';
+        bestIdx = i;
+      }
+    }
+
+    for (let i = 0; i < this.staticBoxColliders.length; i++) {
+      const b = this.staticBoxColliders[i];
+      if (b.halfW <= 0.01 || b.halfD <= 0.01) continue;
+      const tWall = intersectSegmentObb(
+        round.prevX,
+        round.prevY,
+        round.prevZ,
+        round.x,
+        round.y,
+        round.z,
+        b.cx,
+        b.cz,
+        b.halfW,
+        b.halfD,
+        b.rotY,
+        b.baseY - 0.1,
+        b.topY + 0.1,
+        round.radius
+      );
+      if (tWall >= 0 && tWall < bestT) {
+        bestT = tWall;
+        bestKind = 'wall';
+        bestIdx = i;
+      }
+    }
+
+    if (this.chunkManager) {
+      this.nearbyColliderScratch.length = 0;
+      const midX = (round.prevX + round.x) * 0.5;
+      const midZ = (round.prevZ + round.z) * 0.5;
+      const segRad = Math.hypot(round.x - round.prevX, round.z - round.prevZ) * 0.5 + 4;
+      this.chunkManager.collectChunkCollidersNear(
+        midX,
+        midZ,
+        segRad,
+        this.nearbyColliderScratch
+      );
+      for (let i = 0; i < this.nearbyColliderScratch.length; i++) {
+        const c = this.nearbyColliderScratch[i];
+        const tWall = intersectSegmentCylinder(
+          round.prevX,
+          round.prevY,
+          round.prevZ,
+          round.x,
+          round.y,
+          round.z,
+          c.x,
+          c.baseY - 0.1,
+          c.topY + 0.1,
+          c.z,
+          c.radius + round.radius
+        );
+        if (tWall >= 0 && tWall < bestT) {
+          bestT = tWall;
+          bestKind = 'wall';
+          bestIdx = i;
+        }
+      }
+    }
+
     if (round.isEnemy) {
-      if (
-        this.playerSurvival.alive &&
-        intersectSegmentSphere(
+      if (this.playerSurvival.alive) {
+        const tPlayer = intersectSegmentSphere(
           round.prevX,
           round.prevY,
           round.prevZ,
@@ -5732,143 +6109,189 @@ export class SurfaceWorldEngine {
           this.playerPos.x,
           this.playerPos.y - 0.55,
           this.playerPos.z,
-          0.72 + round.radius
-        )
-      ) {
-        this.damagePlayer(
-          round.damage,
-          round.sourceWeapon,
-          round.sourceWeapon === 'drone-fire'
-            ? 'Colony Security Drone'
-            : this.ecosystemProfile.hasHumanColony
-              ? 'Colony Security Guard'
-              : `${this.ecosystemProfile.inhabitantSpeciesName} Guardian`
+          0.68 + round.radius
         );
-        return true;
+        if (tPlayer >= 0 && tPlayer < bestT) {
+          bestT = tPlayer;
+          bestKind = 'player';
+          bestIdx = 0;
+        }
       }
     } else {
       for (let i = 0; i < this.people.length; i++) {
         const p = this.people[i];
         if (p.combat.gibbed || !p.combat.alive) continue;
+        const key = `p:${i}`;
+        if (round.hitTargetKeys.includes(key)) continue;
         const py = p.root.position.y;
-        if (
-          intersectSegmentSphere(
-            round.prevX,
-            round.prevY,
-            round.prevZ,
-            round.x,
-            round.y,
-            round.z,
-            p.pos.x,
-            py + 1.5,
-            p.pos.y,
-            0.34 + round.radius
-          )
-        ) {
-          _hitPos.set(p.pos.x, py + 1.5, p.pos.y);
-          this.damageColonist(
-            i,
-            Math.round(round.damage * (round.headshotMult / 2.5)),
-            _hitPos,
-            _hitDir,
-            false,
-            round.allowDismember,
-            round.impulse,
-            4.8
-          );
-          return true;
+        const tHead = intersectSegmentSphere(
+          round.prevX,
+          round.prevY,
+          round.prevZ,
+          round.x,
+          round.y,
+          round.z,
+          p.pos.x,
+          py + 1.5,
+          p.pos.y,
+          0.24 + round.radius
+        );
+        if (tHead >= 0 && tHead < bestT) {
+          bestT = tHead;
+          bestKind = 'person-head';
+          bestIdx = i;
         }
-        if (
-          intersectSegmentSphere(
-            round.prevX,
-            round.prevY,
-            round.prevZ,
-            round.x,
-            round.y,
-            round.z,
-            p.pos.x,
-            py + 0.88,
-            p.pos.y,
-            0.56 + round.radius
-          )
-        ) {
-          _hitPos.set(round.x, py + 0.88, round.z);
-          this.damageColonist(
-            i,
-            round.damage,
-            _hitPos,
-            _hitDir,
-            false,
-            round.allowDismember,
-            round.impulse,
-            4.2
-          );
-          return true;
+        const tBody = intersectSegmentSphere(
+          round.prevX,
+          round.prevY,
+          round.prevZ,
+          round.x,
+          round.y,
+          round.z,
+          p.pos.x,
+          py + 0.88,
+          p.pos.y,
+          0.38 + round.radius
+        );
+        if (tBody >= 0 && tBody < bestT) {
+          bestT = tBody;
+          bestKind = 'person-body';
+          bestIdx = i;
         }
       }
 
       for (let i = 0; i < this.alienEntities.length; i++) {
         const st = this.alienEntities[i].state;
         if (!st.alive) continue;
-        if (
-          intersectSegmentSphere(
-            round.prevX,
-            round.prevY,
-            round.prevZ,
-            round.x,
-            round.y,
-            round.z,
-            st.x,
-            st.y + 0.85,
-            st.z,
-            1.15 + round.radius
-          )
-        ) {
-          _hitPos.set(round.x, round.y, round.z);
-          this.damageAlien(i, round.damage, _hitPos);
-          return true;
+        const key = `a:${i}`;
+        if (round.hitTargetKeys.includes(key)) continue;
+        const tAlien = intersectSegmentSphere(
+          round.prevX,
+          round.prevY,
+          round.prevZ,
+          round.x,
+          round.y,
+          round.z,
+          st.x,
+          st.y + 0.85,
+          st.z,
+          1.0 + round.radius
+        );
+        if (tAlien >= 0 && tAlien < bestT) {
+          bestT = tAlien;
+          bestKind = 'alien';
+          bestIdx = i;
         }
       }
 
       for (let i = 0; i < this.roverEntities.length; i++) {
         const st = this.roverEntities[i].state;
         if (st.destroyed) continue;
-        if (
-          intersectSegmentSphere(
-            round.prevX,
-            round.prevY,
-            round.prevZ,
-            round.x,
-            round.y,
-            round.z,
-            st.x,
-            st.y + 1.1,
-            st.z,
-            2.05 + round.radius
-          )
-        ) {
-          _hitPos.set(round.x, round.y, round.z);
-          this.damageRover(i, round.damage, _hitPos);
-          return true;
+        const key = `r:${i}`;
+        if (round.hitTargetKeys.includes(key)) continue;
+        const tRover = intersectSegmentSphere(
+          round.prevX,
+          round.prevY,
+          round.prevZ,
+          round.x,
+          round.y,
+          round.z,
+          st.x,
+          st.y + 1.1,
+          st.z,
+          1.85 + round.radius
+        );
+        if (tRover >= 0 && tRover < bestT) {
+          bestT = tRover;
+          bestKind = 'rover';
+          bestIdx = i;
         }
       }
     }
 
-    for (let i = 0; i < this.staticColliders.length; i++) {
-      const c = this.staticColliders[i];
-      if (c.radius <= 0.01) continue;
-      if (round.y < c.baseY - 0.1 || round.y > c.topY + 0.1) continue;
-      const dx = round.x - c.x;
-      const dz = round.z - c.z;
-      const pad = c.radius + round.radius;
-      if (dx * dx + dz * dz <= pad * pad) {
-        if (!round.isEnemy) {
-          this.damageStructuresAt(round.x, round.z, 2.4, Math.round(round.damage * 0.72));
-        }
-        this.weaponFx.spawnRing(round.x, round.y, round.z, round.colorHex, 0.2, 1.35, 0.24, 0.82);
-        return true;
+    if (bestKind === 'none') return false;
+
+    const hx = round.prevX + (round.x - round.prevX) * bestT;
+    const hy = round.prevY + (round.y - round.prevY) * bestT;
+    const hz = round.prevZ + (round.z - round.prevZ) * bestT;
+    round.x = hx;
+    round.y = hy;
+    round.z = hz;
+
+    if (bestKind === 'wall') {
+      if (!round.isEnemy) {
+        this.damageStructuresAt(hx, hz, 2.4, Math.round(round.damage * 0.72));
       }
+      _hitPos.set(hx, hy, hz);
+      this.weaponFx.spawnDebrisBurst(_hitPos, 0x94a3b8, 4, 5.2, false);
+      this.weaponFx.spawnRing(hx, hy, hz, round.colorHex, 0.2, 1.35, 0.24, 0.82);
+      round.penetrationLeft = 0;
+      return true;
     }
+
+    if (bestKind === 'player') {
+      this.damagePlayer(
+        round.damage,
+        round.sourceWeapon,
+        round.sourceWeapon === 'drone-fire'
+          ? 'Colony Security Drone'
+          : this.ecosystemProfile.hasHumanColony
+            ? 'Colony Security Guard'
+            : `${this.ecosystemProfile.inhabitantSpeciesName} Guardian`
+      );
+      round.penetrationLeft = 0;
+      return true;
+    }
+
+    if (bestKind === 'person-head' && bestIdx >= 0) {
+      const p = this.people[bestIdx];
+      round.hitTargetKeys.push(`p:${bestIdx}`);
+      _hitPos.set(p.pos.x, p.root.position.y + 1.5, p.pos.y);
+      this.damageColonist(
+        bestIdx,
+        Math.round(round.damage * (round.headshotMult / 2.5)),
+        _hitPos,
+        _hitDir,
+        false,
+        round.allowDismember,
+        round.impulse,
+        4.8
+      );
+      return true;
+    }
+
+    if (bestKind === 'person-body' && bestIdx >= 0) {
+      const p = this.people[bestIdx];
+      round.hitTargetKeys.push(`p:${bestIdx}`);
+      _hitPos.set(hx, p.root.position.y + 0.88, hz);
+      this.damageColonist(
+        bestIdx,
+        round.damage,
+        _hitPos,
+        _hitDir,
+        false,
+        round.allowDismember,
+        round.impulse,
+        4.2
+      );
+      return true;
+    }
+
+    if (bestKind === 'alien' && bestIdx >= 0) {
+      round.hitTargetKeys.push(`a:${bestIdx}`);
+      _hitPos.set(hx, hy, hz);
+      this.damageAlien(bestIdx, round.damage, _hitPos);
+      return true;
+    }
+
+    if (bestKind === 'rover' && bestIdx >= 0) {
+      round.hitTargetKeys.push(`r:${bestIdx}`);
+      _hitPos.set(hx, hy, hz);
+      this.damageRover(bestIdx, round.damage, _hitPos);
+      round.penetrationLeft = 0;
+      return true;
+    }
+
     return false;
   };
 
@@ -6080,6 +6503,23 @@ export class SurfaceWorldEngine {
           break;
         }
       }
+      if (!hitWall) {
+        for (let i = 0; i < this.staticBoxColliders.length; i++) {
+          const b = this.staticBoxColliders[i];
+          if (b.halfW <= 0.01 || b.halfD <= 0.01) continue;
+          if (pos.y < b.baseY || pos.y > b.topY) continue;
+          const cosR = Math.cos(b.rotY);
+          const sinR = Math.sin(b.rotY);
+          const dx = pos.x - b.cx;
+          const dz = pos.z - b.cz;
+          const lx = dx * cosR - dz * sinR;
+          const lz = dx * sinR + dz * cosR;
+          if (Math.abs(lx) <= b.halfW + 0.25 && Math.abs(lz) <= b.halfD + 0.25) {
+            hitWall = true;
+            break;
+          }
+        }
+      }
     }
 
     if (!directHit && !hitWall) return false;
@@ -6260,8 +6700,19 @@ export class SurfaceWorldEngine {
     }
 
     const targetFov = this.sniperScoped ? computeSniperFovDeg(this.sniperZoomLevel) : 60;
-    if (Math.abs(this.currentCameraFov - targetFov) > 0.03) {
-      this.currentCameraFov += (targetFov - this.currentCameraFov) * Math.min(1, dt * 16);
+    const fovSpring = stepCriticallyDampedSpring(
+      this.currentCameraFov,
+      this.cameraFovVel,
+      targetFov,
+      12.5,
+      dt
+    );
+    if (
+      Math.abs(fovSpring.value - this.currentCameraFov) > 1e-3 ||
+      Math.abs(targetFov - this.currentCameraFov) > 1e-3
+    ) {
+      this.currentCameraFov = fovSpring.value;
+      this.cameraFovVel = fovSpring.velocity;
       this.camera.fov = this.currentCameraFov;
       this.camera.updateProjectionMatrix();
     }
@@ -6281,10 +6732,24 @@ export class SurfaceWorldEngine {
 
     const lookAlpha = this.isSoftwareGl ? 1 : 1 - Math.exp(-16 * dt);
 
-    const keyTurn =
-      (this.pressedKeys.has('KeyQ') ? 1 : 0) - (this.pressedKeys.has('KeyE') ? 1 : 0);
-    if (keyTurn !== 0) {
-      this.targetYaw += keyTurn * (this.sniperScoped ? 0.65 : 2.1) * dt;
+    const arrowYaw =
+      (this.pressedKeys.has('ArrowLeft') ? 1 : 0) - (this.pressedKeys.has('ArrowRight') ? 1 : 0);
+    const arrowPitch =
+      (this.pressedKeys.has('ArrowUp') ? 1 : 0) - (this.pressedKeys.has('ArrowDown') ? 1 : 0);
+    if (arrowYaw !== 0 || arrowPitch !== 0) {
+      const scopeSens = this.sniperScoped
+        ? computeSniperSensitivityScale(this.currentCameraFov)
+        : 1;
+      if (arrowYaw !== 0) {
+        this.targetYaw += arrowYaw * 1.95 * scopeSens * dt;
+      }
+      if (arrowPitch !== 0) {
+        this.targetPitch = THREE.MathUtils.clamp(
+          this.targetPitch + arrowPitch * 1.45 * scopeSens * dt,
+          -MAX_PITCH,
+          MAX_PITCH
+        );
+      }
     }
 
     this.yaw += wrapAngleDelta(this.targetYaw - this.yaw) * lookAlpha;
@@ -6303,13 +6768,10 @@ export class SurfaceWorldEngine {
     _euler.set(this.pitch + shakePitch, this.yaw + shakeYaw, shakeRoll, 'YXZ');
     this.camera.quaternion.setFromEuler(_euler);
 
-    // Combine keyboard (WASD / Arrows) and GUI Thumb D-Pad inputs
     const keyForward =
-      (this.pressedKeys.has('KeyW') || this.pressedKeys.has('ArrowUp') ? 1 : 0) -
-      (this.pressedKeys.has('KeyS') || this.pressedKeys.has('ArrowDown') ? 1 : 0);
+      (this.pressedKeys.has('KeyW') ? 1 : 0) - (this.pressedKeys.has('KeyS') ? 1 : 0);
     const keyRight =
-      (this.pressedKeys.has('KeyD') || this.pressedKeys.has('ArrowRight') ? 1 : 0) -
-      (this.pressedKeys.has('KeyA') || this.pressedKeys.has('ArrowLeft') ? 1 : 0);
+      (this.pressedKeys.has('KeyD') ? 1 : 0) - (this.pressedKeys.has('KeyA') ? 1 : 0);
 
     const forward = THREE.MathUtils.clamp(keyForward + this.padForward, -1, 1);
     const right = THREE.MathUtils.clamp(keyRight + this.padRight, -1, 1);
@@ -6517,6 +6979,20 @@ export class SurfaceWorldEngine {
 
   private movePlayerHorizontal(dx: number, dz: number): void {
     const feetY = this.playerPos.y - EYE_HEIGHT;
+    let cyls: readonly SurfaceCylinderCollider[] = this.staticColliders;
+    if (this.chunkManager) {
+      this.nearbyColliderScratch.length = 0;
+      for (let i = 0; i < this.staticColliders.length; i++) {
+        this.nearbyColliderScratch.push(this.staticColliders[i]);
+      }
+      this.chunkManager.collectChunkCollidersNear(
+        this.playerPos.x + dx,
+        this.playerPos.z + dz,
+        24,
+        this.nearbyColliderScratch
+      );
+      cyls = this.nearbyColliderScratch;
+    }
     resolveSurfaceMovement(
       this.playerPos,
       this.playerVel,
@@ -6525,9 +7001,10 @@ export class SurfaceWorldEngine {
       feetY,
       PLAYER_RADIUS,
       PLAYER_HEIGHT,
-      this.staticColliders,
+      cyls,
       this.collisionResult,
-      this.personColliders
+      this.personColliders,
+      this.staticBoxColliders
     );
     this.currentSupportY = this.collisionResult.supportY;
     this.clampPlayerBounds();
@@ -6567,12 +7044,80 @@ export class SurfaceWorldEngine {
   }
 
   private clampPlayerBounds(): void {
+    if (!this.isGasGiant) return;
     const maxR = this.getWalkMaxRadius();
     const dist = Math.hypot(this.playerPos.x, this.playerPos.z);
     if (dist > maxR) {
       const k = maxR / dist;
       this.playerPos.x *= k;
       this.playerPos.z *= k;
+    }
+  }
+
+  private updateStreamingLifeBubble(nowMs: number): void {
+    if (this.isGasGiant || nowMs - this.lastLifeStreamMs < 650) return;
+    this.lastLifeStreamMs = nowMs;
+
+    const px = this.playerPos.x;
+    const pz = this.playerPos.z;
+    if (Math.hypot(px, pz) < 115) return;
+
+    this.camera.getWorldDirection(_camForward);
+    const fwdLen = Math.hypot(_camForward.x, _camForward.z);
+    const fx = fwdLen > 1e-3 ? _camForward.x / fwdLen : 0;
+    const fz = fwdLen > 1e-3 ? _camForward.z / fwdLen : -1;
+    const baseAngle = Math.atan2(fz, fx);
+
+    for (let i = 0; i < this.people.length; i++) {
+      const p = this.people[i];
+      if (!p.combat.alive || p.combat.gibbed || p.physics.mode === 'ragdoll') continue;
+      if (Math.hypot(p.pos.x - px, p.pos.y - pz) <= 185) continue;
+      const spread = ((i % 7) - 3) * 0.36 + (Math.random() - 0.5) * 0.3;
+      const dist = 68 + Math.random() * 67;
+      const nx = px + Math.cos(baseAngle + spread) * dist;
+      const nz = pz + Math.sin(baseAngle + spread) * dist;
+      if (
+        !isSurfacePointClear(
+          nx,
+          nz,
+          COLONIST_RADIUS + 0.3,
+          this.staticColliders,
+          this.staticBoxColliders
+        )
+      ) {
+        continue;
+      }
+      const ny = this.groundHeightAt(nx, nz);
+      p.pos.set(nx, nz);
+      p.target.copy(this.pickClearStrollTarget(Math.random, px, pz));
+      p.physics.x = nx;
+      p.physics.y = ny;
+      p.physics.z = nz;
+      p.root.position.set(nx, ny, nz);
+      const pc = this.personColliders[i];
+      if (pc) {
+        pc.x = nx;
+        pc.z = nz;
+        pc.baseY = ny;
+        pc.topY = ny + 1.75;
+      }
+    }
+
+    for (let i = 0; i < this.alienEntities.length; i++) {
+      const a = this.alienEntities[i];
+      const st = a.state;
+      if (!st.alive) continue;
+      if (Math.hypot(st.x - px, st.z - pz) <= 195) continue;
+      const spread = ((i % 5) - 2) * 0.48 + (Math.random() - 0.5) * 0.35;
+      const dist = 74 + Math.random() * 68;
+      st.x = px + Math.cos(baseAngle + spread) * dist;
+      st.z = pz + Math.sin(baseAngle + spread) * dist;
+      st.targetX = st.x + (Math.random() - 0.5) * 40;
+      st.targetZ = st.z + (Math.random() - 0.5) * 40;
+      if (!st.flying) {
+        st.y = this.groundHeightAt(st.x, st.z);
+      }
+      a.rig.root.position.set(st.x, st.y, st.z);
     }
   }
 
@@ -6739,54 +7284,44 @@ export class SurfaceWorldEngine {
 
     let maxEclipse = 0;
     let vaginaEngulfGlow = 0;
-    let vaginaCanopyOpacity = 0;
     let sunVisibilityMul = 1;
     for (let i = 0; i < this.skyMoonEntries.length; i++) {
       const entry = this.skyMoonEntries[i];
       const liveM = snap?.moons.find((m) => m.id === entry.id) ?? null;
-      const pose = computeSurfaceMoonSkyPose(
-        entry.moon,
-        this.localSimDays,
-        preSolar.planetRotationRad,
-        preSolar.sunDirX,
-        preSolar.sunDirY,
-        preSolar.sunDirZ,
-        liveM
-      );
       if (entry.moon.shapeVariant === 'vagina') {
-        const engulfState = computeVaginaSkyEngulfment(
-          liveM?.relX ?? 0,
-          liveM?.relY ?? 145,
-          liveM?.relZ ?? 0,
-          liveM?.engulfmentFactor ?? 0
+        const t3d = computeVaginaPure3DSkyTransform(
+          liveM,
+          this.localSimDays,
+          VAGINA_SKY_PLANET_SCALE
         );
-        vaginaEngulfGlow = Math.max(vaginaEngulfGlow, engulfState.ambientGlowFactor);
-        vaginaCanopyOpacity = Math.max(vaginaCanopyOpacity, engulfState.canopyOpacity);
-        sunVisibilityMul = Math.min(sunVisibilityMul, engulfState.sunVisibilityFactor);
-        if (this.skyEngulfCanopy && this.skyEngulfUniforms) {
-          this.skyEngulfCanopy.visible = engulfState.canopyOpacity > 0.01 && !liveM?.destroyed;
-          this.skyEngulfUniforms.uOpacity.value = engulfState.canopyOpacity;
-          this.skyEngulfUniforms.uDropProgress.value = engulfState.canopyDropProgress;
-          this.skyEngulfUniforms.uTime.value = this.elapsedTime;
-          this.skyEngulfCanopy.position.set(this.playerPos.x, 0, this.playerPos.z);
-        }
-        entry.obj.visible =
-          pose.aboveHorizon &&
-          pose.apparentScale > 0.05 &&
-          engulfState.canopyOpacity < 0.78;
+        vaginaEngulfGlow = Math.max(vaginaEngulfGlow, t3d.engulfCover);
+        sunVisibilityMul = Math.min(sunVisibilityMul, t3d.sunVisibilityFactor);
+        if (t3d.eclipseDim > maxEclipse) maxEclipse = t3d.eclipseDim;
+        entry.obj.visible = !liveM?.destroyed;
         if (entry.obj.visible) {
-          entry.obj.position.set(
-            pose.dirX * pose.skyRadius,
-            pose.dirY * pose.skyRadius,
-            pose.dirZ * pose.skyRadius
-          );
-          entry.obj.scale.setScalar(entry.baseScale * pose.apparentScale);
-          entry.obj.lookAt(0, 0, 0);
+          entry.obj.position.set(t3d.posX, t3d.posY, t3d.posZ);
+          entry.obj.scale.setScalar(entry.baseScale);
+          if (t3d.hasQuat) {
+            entry.obj.quaternion.set(t3d.quatX, t3d.quatY, t3d.quatZ, t3d.quatW);
+          } else {
+            entry.obj.lookAt(0, 0, 0);
+          }
         }
-        if (engulfState.ambientGlowFactor > 0.15) {
-          this.cameraTrauma = Math.max(this.cameraTrauma, engulfState.ambientGlowFactor * 0.12);
+        if (t3d.engulfCover > 0.15) {
+          this.cameraTrauma = Math.max(this.cameraTrauma, t3d.engulfCover * 0.1);
         }
       } else {
+        const pose = computeSurfaceMoonSkyPose(
+          entry.moon,
+          this.localSimDays,
+          preSolar.planetRotationRad,
+          preSolar.sunDirX,
+          preSolar.sunDirY,
+          preSolar.sunDirZ,
+          liveM,
+          snap?.planetX ?? 0,
+          snap?.planetZ ?? 0
+        );
         entry.obj.visible = pose.aboveHorizon && pose.apparentScale > 0.05;
         if (entry.obj.visible) {
           entry.obj.position.set(
@@ -6795,7 +7330,7 @@ export class SurfaceWorldEngine {
             pose.dirZ * pose.skyRadius
           );
           entry.obj.scale.setScalar(entry.baseScale * pose.apparentScale);
-          entry.obj.rotation.y = this.localSimDays * 0.18;
+          entry.obj.lookAt(0, 0, 0);
           if (entry.phaseUniforms) {
             entry.phaseUniforms.uSunDir.value.set(
               preSolar.sunDirX,
@@ -6808,8 +7343,8 @@ export class SurfaceWorldEngine {
             }
           }
         }
+        if (pose.eclipseFactor > maxEclipse) maxEclipse = pose.eclipseFactor;
       }
-      if (pose.eclipseFactor > maxEclipse) maxEclipse = pose.eclipseFactor;
     }
 
     const solar = computeSurfaceSolarCycle(
@@ -6821,7 +7356,7 @@ export class SurfaceWorldEngine {
       maxEclipse
     );
 
-    const sunDist = 560;
+    const sunDist = 1800;
     const sx = solar.sunDirX * sunDist;
     const sy = solar.sunDirY * sunDist;
     const sz = solar.sunDirZ * sunDist;
@@ -6911,12 +7446,15 @@ export class SurfaceWorldEngine {
       }
     }
 
+    const engulfCover = THREE.MathUtils.clamp(vaginaEngulfGlow, 0, 1);
+
     if (this.skyUniforms) {
       this.skyUniforms.uSunDir.value.set(solar.sunDirX, solar.sunDirY, solar.sunDirZ);
       const nightZ = _tmpColorA.setHex(0x030714);
       const nightH = _tmpColorB.setHex(0x0b1630);
       const sunsetH = _tmpColorC.setHex(0xe86b2c);
       const fireCol = _tmpColorD.setHex(0xffb86c);
+      const atmoTwilight = solar.twilightFactor * this.skyUniforms.uAtmosphereDensity.value;
 
       this.skyUniforms.uZenith.value
         .copy(nightZ)
@@ -6924,10 +7462,10 @@ export class SurfaceWorldEngine {
       this.skyUniforms.uHorizon.value
         .copy(nightH)
         .lerp(this.skyBaseHorizon, solar.dayFactor)
-        .lerp(sunsetH, solar.twilightFactor * 0.68);
+        .lerp(sunsetH, atmoTwilight * 0.68);
       this.skyUniforms.uScatterTint.value
         .copy(this.skyBaseScatter)
-        .lerp(sunsetH, solar.twilightFactor * 0.65);
+        .lerp(sunsetH, atmoTwilight * 0.65);
 
       const catFlare = this.planetDestroyed ? 0.92 : supernovaGlow;
       if (catFlare > 0.02) {
@@ -6935,61 +7473,93 @@ export class SurfaceWorldEngine {
         this.skyUniforms.uHorizon.value.lerp(fireCol, catFlare * 0.9);
       }
 
-      if (vaginaEngulfGlow > 0.02) {
-        const engulfCol = _tmpColorD.setHex(0x8e2e49);
-        this.skyUniforms.uZenith.value.lerp(engulfCol, vaginaEngulfGlow * 0.85);
-        this.skyUniforms.uHorizon.value.lerp(engulfCol, vaginaEngulfGlow * 0.88);
+      if (engulfCover > 0.01) {
+        const engulfDark = _tmpColorD.setHex(0x050204);
+        this.skyUniforms.uZenith.value.lerp(engulfDark, engulfCover * 0.96);
+        this.skyUniforms.uHorizon.value.lerp(engulfDark, engulfCover * 0.96);
       }
 
       if (this.scene.fog instanceof THREE.FogExp2) {
         this.scene.fog.color
           .copy(nightH)
           .lerp(this.skyBaseFog, solar.dayFactor)
-          .lerp(sunsetH, solar.twilightFactor * 0.55);
-        if (vaginaEngulfGlow > 0.02) {
-          this.scene.fog.color.lerp(_tmpColorD.setHex(0x8e2e49), vaginaEngulfGlow * 0.78);
+          .lerp(sunsetH, atmoTwilight * 0.55);
+        if (engulfCover > 0.01) {
+          this.scene.fog.color.lerp(_tmpColorD.setHex(0x060204), engulfCover * 0.96);
         }
         if (catFlare > 0.02) {
           this.scene.fog.color.lerp(fireCol, catFlare * 0.72);
         }
-        if (this.scene.background instanceof THREE.Color) {
-          this.scene.background.copy(this.scene.fog.color);
-        }
       }
     }
 
+    const engulfSunMul = Math.max(0, 1 - engulfCover * 1.18);
     if (this.keyLight) {
       this.keyLight.position.set(
         solar.sunDirX * 78,
         Math.max(8, solar.sunDirY * 78),
         solar.sunDirZ * 78
       );
-      this.keyLight.intensity = solar.keyLightIntensity + (this.planetDestroyed ? 3.5 : 0);
+      this.keyLight.intensity =
+        solar.keyLightIntensity * engulfSunMul + (this.planetDestroyed ? 3.5 : 0);
       this.keyLight.color
         .set(starPhase === 'remnant' ? '#7dd3fc' : this.star.lightColor)
-        .lerp(_tmpColorC.setHex(0xff8c42), solar.twilightFactor * 0.65);
+        .lerp(
+          _tmpColorC.setHex(0xff8c42),
+          solar.twilightFactor * (this.skyUniforms?.uAtmosphereDensity.value ?? 1) * 0.65
+        );
     }
     if (this.hemiLight) {
-      this.hemiLight.intensity = solar.hemiLightIntensity + vaginaEngulfGlow * 0.45;
+      this.hemiLight.intensity = THREE.MathUtils.lerp(
+        solar.hemiLightIntensity,
+        0.035,
+        engulfCover
+      );
       this.hemiLight.color
         .setHex(0x1b2c4e)
         .lerp(this.skyBaseHorizon, solar.dayFactor)
-        .lerp(_tmpColorD.setHex(0xe87996), vaginaEngulfGlow * 0.75);
+        .lerp(_tmpColorD.setHex(0x1c070d), engulfCover * 0.92);
     }
-    this.scene.environmentIntensity = 0.16 + solar.dayFactor * 0.42;
+    const baseEnv = 0.16 + solar.dayFactor * 0.42;
+    this.scene.environmentIntensity = THREE.MathUtils.lerp(baseEnv, 0.015, engulfCover);
+
+    if (this.skyKeyLight) {
+      this.skyKeyLight.position.set(
+        solar.sunDirX * 220,
+        solar.sunDirY * 220,
+        solar.sunDirZ * 220
+      );
+      this.skyKeyLight.intensity = THREE.MathUtils.lerp(
+        Math.max(0.45, solar.keyLightIntensity),
+        0.34,
+        engulfCover
+      );
+      this.skyKeyLight.color
+        .set(starPhase === 'remnant' ? '#7dd3fc' : this.star.lightColor)
+        .lerp(
+          _tmpColorC.setHex(0xff8c42),
+          solar.twilightFactor * (this.skyUniforms?.uAtmosphereDensity.value ?? 1) * 0.55
+        );
+    }
+    if (this.skyHemiLight) {
+      this.skyHemiLight.intensity = THREE.MathUtils.lerp(0.62, 0.28, engulfCover);
+    }
+    this.skyScene.environmentIntensity = THREE.MathUtils.lerp(baseEnv, 0.14, engulfCover);
 
     if (this.skyStarUniforms) {
       this.skyStarUniforms.uOpacity.value =
-        solar.starVisibility * Math.max(0, 1 - vaginaCanopyOpacity);
+        solar.starVisibility * Math.max(0, 1 - engulfCover * 2.2);
     }
     if (this.skyAuroraUniforms) {
       this.skyAuroraUniforms.uTime.value = this.elapsedTime;
-      this.skyAuroraUniforms.uOpacity.value = 0.18 + solar.nightGlowFactor * 0.65;
+      this.skyAuroraUniforms.uOpacity.value =
+        (0.18 + solar.nightGlowFactor * 0.65) * Math.max(0, 1 - engulfCover * 1.4);
     }
+    const glowFactor = Math.max(solar.nightGlowFactor, engulfCover);
     for (let i = 0; i < this.nightGlowHandles.length; i++) {
       const h = this.nightGlowHandles[i];
       h.material.emissiveIntensity =
-        h.dayIntensity + (h.nightIntensity - h.dayIntensity) * solar.nightGlowFactor;
+        h.dayIntensity + (h.nightIntensity - h.dayIntensity) * glowFactor;
     }
 
     const nowMs = performance.now();
@@ -7012,6 +7582,16 @@ export class SurfaceWorldEngine {
     this.lastFrameMs = now;
 
     this.updatePlayer(deltaSec);
+    if (this.chunkManager) {
+      this.chunkManager.updateAround(this.playerPos.x, this.playerPos.z, 3);
+    }
+    if (this.infiniteFluidMesh) {
+      this.infiniteFluidMesh.position.x =
+        Math.floor(this.playerPos.x / CHUNK_SIZE) * CHUNK_SIZE;
+      this.infiniteFluidMesh.position.z =
+        Math.floor(this.playerPos.z / CHUNK_SIZE) * CHUNK_SIZE;
+    }
+    this.updateStreamingLifeBubble(now);
     this.updateOrbitalAndDayNightSync(deltaSec);
     if (this.skyUniforms) {
       this.skyUniforms.uTime.value = this.elapsedTime;
@@ -7023,11 +7603,6 @@ export class SurfaceWorldEngine {
       this.skyPulsarGroup.rotation.y += deltaSec * 2.8;
     }
     this.updateAtmosphereParticles(Math.min(deltaSec, 0.05));
-    if (this.terrainNormalsPending && this.terrainGeo && now - this.lastTerrainNormalMs >= 90) {
-      this.terrainGeo.computeVertexNormals();
-      this.lastTerrainNormalMs = now;
-      this.terrainNormalsPending = false;
-    }
 
     if (this.repulsorCharging) {
       this.repulsorChargeSec += Math.min(deltaSec, 0.05);
@@ -7062,7 +7637,9 @@ export class SurfaceWorldEngine {
     this.updateLivingEcosystem(deltaSec);
     const gFactor = THREE.MathUtils.clamp(this.planet.surfaceGravityG, 0.32, 2.2);
     const gravityAccel = 15.5 * (0.45 + gFactor * 0.55);
-    const maxR = this.getWalkMaxRadius();
+    const maxR = this.isGasGiant
+      ? this.getWalkMaxRadius()
+      : Math.max(this.getWalkMaxRadius(), Math.hypot(this.playerPos.x, this.playerPos.z) + 540);
     const ballisticEnv = getPlanetBallisticEnv(
       this.planet.id,
       this.planet.surfaceStyle,
@@ -7110,8 +7687,7 @@ export class SurfaceWorldEngine {
     );
 
     beginRendererFrame();
-    this.renderer.render(this.scene, this.camera);
-    this.weaponViewmodel.render(this.renderer);
+    this.renderFrame();
     if (this.activeWeapon !== 'none') {
       this.container.dataset.viewmodelReady = 'true';
     }
@@ -7176,12 +7752,31 @@ export class SurfaceWorldEngine {
     this.callbacks.onPointerLockChange?.(locked);
   };
 
+  private renderFrame(): void {
+    this.skyCamera.quaternion.copy(this.camera.quaternion);
+    if (this.skyCamera.fov !== this.camera.fov || this.skyCamera.aspect !== this.camera.aspect) {
+      this.skyCamera.fov = this.camera.fov;
+      this.skyCamera.aspect = this.camera.aspect;
+      this.skyCamera.updateProjectionMatrix();
+    }
+    const prevAutoClear = this.renderer.autoClear;
+    this.renderer.autoClear = false;
+    this.renderer.clear(true, true, true);
+    this.renderer.render(this.skyScene, this.skyCamera);
+    this.renderer.clearDepth();
+    this.renderer.render(this.scene, this.camera);
+    this.renderer.autoClear = prevAutoClear;
+    this.weaponViewmodel.render(this.renderer);
+  }
+
   private handleResize = (): void => {
     if (!this.renderer || !this.camera) return;
     const w = this.container.clientWidth || window.innerWidth;
     const h = this.container.clientHeight || window.innerHeight;
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.skyCamera.aspect = w / h;
+    this.skyCamera.updateProjectionMatrix();
     this.weaponViewmodel?.setAspect(w / h);
     this.renderer.setSize(w, h);
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5));
@@ -7193,6 +7788,35 @@ export class SurfaceWorldEngine {
       e.preventDefault();
       if (!e.repeat) {
         this.triggerJump();
+      }
+    } else if (
+      e.code === 'ArrowUp' ||
+      e.code === 'ArrowDown' ||
+      e.code === 'ArrowLeft' ||
+      e.code === 'ArrowRight'
+    ) {
+      e.preventDefault();
+    } else if (
+      e.key === '=' ||
+      e.key === '+' ||
+      e.code === 'Equal' ||
+      e.code === 'NumpadAdd'
+    ) {
+      if (this.activeWeapon === 'sniper-rifle') {
+        e.preventDefault();
+        this.adjustSniperZoom(1);
+        return;
+      }
+    } else if (
+      e.key === '-' ||
+      e.key === '_' ||
+      e.code === 'Minus' ||
+      e.code === 'NumpadSubtract'
+    ) {
+      if (this.activeWeapon === 'sniper-rifle') {
+        e.preventDefault();
+        this.adjustSniperZoom(-1);
+        return;
       }
     } else if (e.code === 'Tab') {
       e.preventDefault();
@@ -7648,6 +8272,8 @@ export class SurfaceWorldEngine {
       dom.removeEventListener('contextmenu', this.handleContextMenu);
     }
 
+    this.chunkManager?.dispose();
+    this.chunkManager = null;
     this.weaponFx?.dispose();
     this.weaponViewmodel?.dispose();
     for (const item of this.disposables) {

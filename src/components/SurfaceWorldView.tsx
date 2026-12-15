@@ -365,7 +365,7 @@ export function SurfaceWorldView({
             <div className="absolute bottom-6 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-slate-950/85 border border-cyan-500/40 font-mono text-[10px] sm:text-[11px] text-cyan-100 whitespace-nowrap">
               DROP -{sniperScope.dropMeters.toFixed(2)}m · DRIFT{' '}
               {sniperScope.driftMeters >= 0 ? '+' : ''}
-              {sniperScope.driftMeters.toFixed(2)}m {!isMobile ? '· SCROLL ZOOM' : ''}
+              {sniperScope.driftMeters.toFixed(2)}m {!isMobile ? '· SCROLL / = - ZOOM' : ''}
             </div>
           </div>
         </div>
@@ -559,7 +559,18 @@ export function SurfaceWorldView({
             onClick={() => {
               const dir = options.timeScaleDaysPerSec < 0 ? -1 : 1;
               const abs = Math.abs(options.timeScaleDaysPerSec);
-              const next = abs < 12 ? 12 : abs < 60 ? 60 : abs < 240 ? 240 : 4;
+              const next =
+                abs < 1 / 24 - 0.005
+                  ? 1 / 24
+                  : abs < 0.24
+                    ? 0.25
+                    : abs < 0.95
+                      ? 1
+                      : abs < 1.95
+                        ? 2
+                        : abs < 11.5
+                          ? 12
+                          : 1 / 24;
               onUpdateOptions({ isPlaying: true, timeScaleDaysPerSec: next * dir });
             }}
             title="Fast-forward time speed (])"

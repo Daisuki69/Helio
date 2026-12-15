@@ -33,6 +33,9 @@ export interface AlienSiteRig {
   canopyMesh: THREE.Object3D | null;
   spinParts: THREE.Object3D[];
   colliderRadius: number;
+  boxHalfW?: number;
+  boxHalfD?: number;
+  roofTopY?: number;
   topY: number;
   debrisColorHex: number;
   glowColorHex: number;
@@ -386,6 +389,9 @@ export function buildEarthCityBuilding(
     canopyMesh: roofGroup,
     spinParts,
     colliderRadius: (baseW * 0.62 + 0.6) * scale,
+    boxHalfW: (baseW + 1.8) * 0.5 * scale,
+    boxHalfD: (baseW + 1.8) * 0.5 * scale,
+    roofTopY: (3.6 + height) * scale,
     topY: (3.6 + height + 8.5) * scale,
     debrisColorHex: 0x64748b,
     glowColorHex: variantIdx % 2 === 0 ? 0x38bdf8 : 0xfbbf24,

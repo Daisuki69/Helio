@@ -20,6 +20,7 @@ import {
   RotateCcw,
   Shield,
   Snowflake,
+  Sparkles,
   Sun,
   Target,
   Wind,
@@ -58,6 +59,10 @@ interface WeaponSidebarProps {
     badgeCount?: number;
     onClick: () => void;
   };
+  arsenalToggle?: {
+    mode: 'ground' | 'cosmic';
+    onToggle: () => void;
+  };
 }
 
 function renderCategoryIcon(id: string) {
@@ -77,6 +82,8 @@ function renderCategoryIcon(id: string) {
       return <Target className="w-3.5 h-3.5 shrink-0" />;
     case 'chaos':
       return <Flame className="w-3.5 h-3.5 shrink-0" />;
+    case 'special':
+      return <Sparkles className="w-3.5 h-3.5 shrink-0" />;
     default:
       return <Zap className="w-3.5 h-3.5 shrink-0" />;
   }
@@ -139,6 +146,14 @@ function renderWeaponIcon(id: string) {
     case 'cryo-beam':
     case 'cryo-ray':
       return <Snowflake className="w-3.5 h-3.5 shrink-0" />;
+    case 'hand-cannon':
+      return <Target className="w-3.5 h-3.5 shrink-0" />;
+    case 'lightning-rail':
+      return <CloudLightning className="w-3.5 h-3.5 shrink-0" />;
+    case 'photon-ray':
+      return <Sparkles className="w-3.5 h-3.5 shrink-0" />;
+    case 'sawed-off':
+      return <Asterisk className="w-3.5 h-3.5 shrink-0" />;
     default:
       return <Crosshair className="w-3.5 h-3.5 shrink-0" />;
   }
@@ -154,6 +169,7 @@ export function WeaponSidebar({
   activeCategoryId,
   onSelectCategory,
   utilityAction,
+  arsenalToggle,
 }: WeaponSidebarProps) {
   const [isCompact, setIsCompact] = useState<boolean>(isMobile);
 
@@ -176,6 +192,37 @@ export function WeaponSidebar({
         }`}
       >
         <div className="flex flex-col bg-[#090d16]/94 border border-slate-800/90 rounded-lg p-1 gap-0.5 w-[40px]">
+          {arsenalToggle && (
+            <>
+              <button
+                type="button"
+                onClick={arsenalToggle.onToggle}
+                title={
+                  arsenalToggle.mode === 'ground'
+                    ? 'Switch to Cosmic Arsenal — hit Sun, Moons & Planets from Ground (X)'
+                    : 'Switch back to Ground Arsenal (X)'
+                }
+                aria-label={
+                  arsenalToggle.mode === 'ground'
+                    ? 'Switch to Cosmic weapons'
+                    : 'Switch to Ground weapons'
+                }
+                aria-pressed={arsenalToggle.mode === 'cosmic'}
+                className={`min-h-[30px] flex items-center justify-center rounded-md border transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
+                  arsenalToggle.mode === 'cosmic'
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-400/70'
+                    : 'bg-sky-500/15 text-sky-300 border-sky-500/40 hover:bg-sky-500/25'
+                }`}
+              >
+                {arsenalToggle.mode === 'cosmic' ? (
+                  <Orbit className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <Crosshair className="w-3.5 h-3.5 shrink-0" />
+                )}
+              </button>
+              <div aria-hidden="true" className="h-px bg-slate-800/80 my-0.5" />
+            </>
+          )}
           <button
             type="button"
             onClick={() => onSelectWeapon(null)}

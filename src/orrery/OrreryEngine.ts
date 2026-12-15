@@ -32,6 +32,7 @@ import {
   computeStarApproachMetrics,
   computeSunlitOrbitAzimuth,
   getPlanetEntryThreshold,
+  stepCriticallyDampedSpring,
 } from './orbitalCameraMath';
 import {
   OrbitalWeaponSystem,
@@ -143,6 +144,15 @@ export interface ProximityApproach {
   threshold: number;
   progress: number;
   cloudVeilOpacity: number;
+}
+
+export interface SurfaceCosmicStrikeResult {
+  hit: boolean;
+  targetKind: 'sun' | 'moon' | 'space' | 'planet';
+  targetName: string;
+  destroyed: boolean;
+  triggeredSupernova: boolean;
+  hpRatio: number;
 }
 
 export interface OrreryCallbacks {
@@ -287,7 +297,9 @@ export class OrreryEngine {
   private currentDescentProgress = 0;
   private currentFovDeg = BASE_SPACE_FOV_DEG;
   private targetFovDeg = BASE_SPACE_FOV_DEG;
-  private depthTier: 'far' | 'mid' | 'near' = 'far';
+  private fovVelocity = 0;
+  private lastCamNear = 1.8;
+  private lastCamFar = 28000;
 
   // Focus glide & spherical Orbit around focused planet (for standard PC wheel zoom-to-land!)
   private focusedBodyId: string | null = null;
@@ -693,6 +705,154 @@ export class OrreryEngine {
     return 'Orbital Bombardment Shatter';
   }
 
+  public strikeCosmicTargetFromSurface(
+    planetId: string,
+    targetKind: 'sun' | 'moon' | 'space' | 'planet',
+    moonId: string | null,
+    weaponId: OrbitalWeaponId,
+    damage: number,
+    accentHex: string,
+    dirX = 0,
+    dirY = 1,
+    dirZ = 0
+  ): SurfaceCosmicStrikeResult {
+    if (!this.builtSystem) {
+      return {
+        hit: false,
+        targetKind,
+        targetName: '',
+        destroyed: false,
+        triggeredSupernova: false,
+        hpRatio: 1,
+      };
+    }
+
+    const built = this.builtSystem.planets.find((p) => p.data.id === planetId) ?? null;
+
+    if (targetKind === 'sun') {
+      const star = this.builtSystem.star;
+      const starPos = star.rootGroup.position;
+      const impactDir = _spaceHitDir.set(dirX, dirY, dirZ);
+      if (impactDir.lengthSq() < 1e-4) impactDir.set(0, 1, 0);
+      impactDir.normalize();
+      _spaceHitPos.copy(starPos).addScaledVector(impactDir, -star.data.radiusVisual);
+      const prevPhase = this.starState.phase;
+      this.handleStarHit(damage, weaponId, _spaceHitPos, accentHex);
+      const triggeredSupernova = prevPhase === 'intact' && this.starState.phase !== 'intact';
+      return {
+        hit: true,
+        targetKind: 'sun',
+        targetName: star.data.name.split(' (')[0],
+        destroyed: this.starState.phase !== 'intact',
+        triggeredSupernova,
+        hpRatio: Math.max(0, this.starState.hp / Math.max(1, this.starState.maxHp)),
+      };
+    }
+
+    if (targetKind === 'moon' && moonId) {
+      const mKey = `${planetId}:${moonId}`;
+      const mState = this.moonStates.get(mKey);
+      const mRef = this.moonRefs.get(mKey);
+      if (!mState || !mRef || mState.destroyed) {
+        return {
+          hit: false,
+          targetKind: 'moon',
+          targetName: moonId,
+          destroyed: true,
+          triggeredSupernova: false,
+          hpRatio: 0,
+        };
+      }
+      this.getMoonWorldPos(mKey, mRef.planet, mRef.moon, _moonWorldPos);
+      _spaceHitDir.set(dirX, dirY, dirZ).normalize();
+      this.damageMoon(mKey, damage, weaponId, accentHex, _moonWorldPos, _spaceHitDir, 0);
+      return {
+        hit: true,
+        targetKind: 'moon',
+        targetName: mRef.moon.data.name,
+        destroyed: mState.destroyed,
+        triggeredSupernova: false,
+        hpRatio: Math.max(0, mState.hp / Math.max(1, mState.maxHp)),
+      };
+    }
+
+    if (targetKind === 'planet' && built) {
+      if (weaponId === 'terra-shield') {
+        this.restorePlanet(planetId);
+        return {
+          hit: true,
+          targetKind: 'planet',
+          targetName: built.data.name,
+          destroyed: false,
+          triggeredSupernova: false,
+          hpRatio: 1,
+        };
+      }
+      const pPos = built.rootGroup.position;
+      _spaceHitDir.set(dirX, Math.max(0.25, Math.abs(dirY)), dirZ).normalize();
+      _spaceHitPos.copy(pPos).addScaledVector(_spaceHitDir, built.data.radiusVisual);
+      const imp = _worldExitDir.copy(_spaceHitDir).multiplyScalar(-24);
+      this.handlePlanetHit(
+        built,
+        weaponId,
+        damage,
+        accentHex,
+        imp,
+        _spaceHitPos,
+        _spaceHitDir
+      );
+      const integ = this.planetIntegrity.get(planetId);
+      const maxHp = Math.max(1, integ?.maxHp ?? PLANET_DEFAULT_MAX_HP);
+      return {
+        hit: true,
+        targetKind: 'planet',
+        targetName: built.data.name,
+        destroyed: Boolean(integ?.destroyed),
+        triggeredSupernova: false,
+        hpRatio: Math.max(0, (integ?.hp ?? maxHp) / maxHp),
+      };
+    }
+
+    if (weaponId === 'black-hole' && built) {
+      const pPos = built.rootGroup.position;
+      const aim = _spaceHitDir.set(dirX, Math.max(0.2, dirY), dirZ).normalize();
+      const bhOrigin = _spaceHitPos
+        .copy(pPos)
+        .addScaledVector(aim, built.data.radiusVisual * 3.4);
+      this.weaponFx.fireFreeAim(
+        'black-hole',
+        bhOrigin,
+        aim,
+        damage,
+        accentHex,
+        this.builtSystem.planets,
+        this.isPlanetIntact,
+        this.handlePlanetHit,
+        bhOrigin,
+        aim,
+        0,
+        this.spaceHooks
+      );
+      return {
+        hit: true,
+        targetKind: 'space',
+        targetName: 'Sky Singularity',
+        destroyed: false,
+        triggeredSupernova: false,
+        hpRatio: 1,
+      };
+    }
+
+    return {
+      hit: false,
+      targetKind,
+      targetName: 'Deep Space',
+      destroyed: false,
+      triggeredSupernova: false,
+      hpRatio: 1,
+    };
+  }
+
   public stepHeadlessForSurface(
     deltaSec: number,
     planetId: string,
@@ -748,11 +908,27 @@ export class OrreryEngine {
       let stretchAmount = 0;
       let thrustPulse = 0;
       let engulfmentFactor = 0;
+      let localX: number | undefined;
+      let localY: number | undefined;
+      let localZ: number | undefined;
+      let rimClearance: number | undefined;
+      let quatX = m.mesh.quaternion.x;
+      let quatY = m.mesh.quaternion.y;
+      let quatZ = m.mesh.quaternion.z;
+      let quatW = m.mesh.quaternion.w;
       if (m.data.shapeVariant === 'vagina' && m.orbitSim && !mDestroyed) {
         m.orbitSim.evaluateAt(this.simDays, _vaginaPose);
         stretchAmount = _vaginaPose.stretchAmount;
         thrustPulse = _vaginaPose.thrustPulse;
         engulfmentFactor = _vaginaPose.engulfmentFactor;
+        localX = _vaginaPose.localX;
+        localY = _vaginaPose.localY;
+        localZ = _vaginaPose.localZ;
+        rimClearance = _vaginaPose.rimClearance;
+        quatX = _vaginaPose.quaternion.x;
+        quatY = _vaginaPose.quaternion.y;
+        quatZ = _vaginaPose.quaternion.z;
+        quatW = _vaginaPose.quaternion.w;
       }
       moonsOut.push({
         id: m.data.id,
@@ -769,10 +945,14 @@ export class OrreryEngine {
         stretchAmount,
         thrustPulse,
         engulfmentFactor,
-        quatX: m.mesh.quaternion.x,
-        quatY: m.mesh.quaternion.y,
-        quatZ: m.mesh.quaternion.z,
-        quatW: m.mesh.quaternion.w,
+        localX,
+        localY,
+        localZ,
+        rimClearance,
+        quatX,
+        quatY,
+        quatZ,
+        quatW,
       });
     }
 
@@ -866,6 +1046,7 @@ export class OrreryEngine {
     this.currentDescentProgress = 0;
     this.currentFovDeg = BASE_SPACE_FOV_DEG;
     this.targetFovDeg = BASE_SPACE_FOV_DEG;
+    this.fovVelocity = 0;
     this.camera.fov = BASE_SPACE_FOV_DEG;
     this.camera.updateProjectionMatrix();
     this.syncVisibilityWithDescent();
@@ -3298,7 +3479,11 @@ export class OrreryEngine {
             built.surfaceMesh.rotation.y += deltaSec * 0.45 * (_vaginaPose.planetSpinBoost - 1);
           }
 
-          if (m.vaginaParts) {
+          if (m.mesh.userData?.glbActive && m.mesh.userData?.glbRoot) {
+            const s = _vaginaPose.stretchAmount;
+            const glbRoot = m.mesh.userData.glbRoot as THREE.Object3D;
+            glbRoot.scale.set(1 + s * 0.14, 1 + s * 0.14, 1 + s * 0.05);
+          } else if (m.vaginaParts) {
             const r = m.vaginaParts.baseRadius;
             const s = _vaginaPose.stretchAmount;
             const outerX = r * (0.68 + s * 0.26);
@@ -3324,7 +3509,7 @@ export class OrreryEngine {
             m.lastTrailSimDay = this.simDays;
           }
         } else {
-          const moonOmega = (Math.PI * 2) / Math.max(0.5, m.data.orbitalPeriodDays);
+          const moonOmega = (Math.PI * 2) / Math.max(0.15, m.data.orbitalPeriodDays);
           const angle = m.data.initialAngleRad + moonOmega * this.simDays;
           m.mesh.position.set(
             Math.cos(angle) * m.data.orbitRadiusVisual,
@@ -3529,9 +3714,7 @@ export class OrreryEngine {
         this.camera.position.lerp(_desiredCamPos, glideAlpha);
         this.orientCameraToward(_desiredTarget.x, _desiredTarget.y, _desiredTarget.z, false);
 
-        if (this.camera.position.distanceTo(_desiredCamPos) < Math.max(0.28, this.orbitDistance * 0.08)) {
-          this.camera.position.copy(_desiredCamPos);
-          this.orientCameraToward(_desiredTarget.x, _desiredTarget.y, _desiredTarget.z, true);
+        if (this.camera.position.distanceTo(_desiredCamPos) < Math.max(0.12, this.orbitDistance * 0.008)) {
           this.isApproaching = false;
         }
       } else if (this.approachToOverview) {
@@ -3594,8 +3777,8 @@ export class OrreryEngine {
           this.orbitDistance
         );
         _desiredCamPos.set(targetPos.x, targetPos.y, targetPos.z);
-        this.camera.position.lerp(_desiredCamPos, Math.min(1, 1 - Math.exp(-18 * dt)));
-        this.orientCameraToward(_desiredTarget.x, _desiredTarget.y, _desiredTarget.z, true);
+        this.camera.position.lerp(_desiredCamPos, Math.min(1, 1 - Math.exp(-14 * dt)));
+        this.orientCameraToward(_desiredTarget.x, _desiredTarget.y, _desiredTarget.z, false);
       }
     }
 
@@ -3661,29 +3844,37 @@ export class OrreryEngine {
       );
     }
 
-    // Dynamic telephoto dive FOV + adaptive depth-plane precision (keeps Early-Z enabled with zero clipping)
     const clearance = this.getNearestSurfaceClearance();
-    const nextTier: 'far' | 'mid' | 'near' =
-      clearance < 4.5 ? 'near' : clearance < 40 ? 'mid' : 'far';
+    const desiredNear = THREE.MathUtils.clamp(clearance * 0.065, 0.06, 1.8);
+    const desiredFar = THREE.MathUtils.clamp(14000 + clearance * 320, 14000, 28000);
+    const nearAlpha = 1 - Math.exp(-6.5 * dt);
+    const nextNear = THREE.MathUtils.lerp(this.lastCamNear, desiredNear, nearAlpha);
+    const nextFar = THREE.MathUtils.lerp(this.lastCamFar, desiredFar, nearAlpha);
     let projDirty = false;
-    if (nextTier !== this.depthTier) {
-      this.depthTier = nextTier;
-      if (nextTier === 'near') {
-        this.camera.near = 0.06;
-        this.camera.far = 14000;
-      } else if (nextTier === 'mid') {
-        this.camera.near = 0.35;
-        this.camera.far = 20000;
-      } else {
-        this.camera.near = 1.8;
-        this.camera.far = 28000;
-      }
+    if (
+      Math.abs(nextNear - this.lastCamNear) / Math.max(0.05, this.lastCamNear) > 0.015 ||
+      Math.abs(nextFar - this.lastCamFar) > 160
+    ) {
+      this.lastCamNear = nextNear;
+      this.lastCamFar = nextFar;
+      this.camera.near = nextNear;
+      this.camera.far = nextFar;
       projDirty = true;
     }
 
-    const fovDiff = this.targetFovDeg - this.currentFovDeg;
-    if (Math.abs(fovDiff) > 0.02) {
-      this.currentFovDeg += fovDiff * Math.min(1, dt * 8.5);
+    const fovSpring = stepCriticallyDampedSpring(
+      this.currentFovDeg,
+      this.fovVelocity,
+      this.targetFovDeg,
+      5.4,
+      dt
+    );
+    if (
+      Math.abs(fovSpring.value - this.currentFovDeg) > 1e-4 ||
+      Math.abs(this.targetFovDeg - this.currentFovDeg) > 1e-3
+    ) {
+      this.currentFovDeg = fovSpring.value;
+      this.fovVelocity = fovSpring.velocity;
       this.camera.fov = this.currentFovDeg;
       projDirty = true;
     }

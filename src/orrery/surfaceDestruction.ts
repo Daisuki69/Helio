@@ -22,6 +22,7 @@ export interface DestructibleStructure {
   destroyed: boolean;
   instanceIndex: number;
   colliderIndices: number[];
+  boxColliderIndices?: number[];
 }
 
 export interface StructureDamageEvent {

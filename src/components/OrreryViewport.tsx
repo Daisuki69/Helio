@@ -5,6 +5,7 @@ import {
   type LabelProjection,
   type OrreryOptions,
   type ProximityApproach,
+  type SurfaceCosmicStrikeResult,
   type TelemetrySnapshot,
 } from '../orrery/OrreryEngine';
 import type { PlanetPopulationSnapshot } from '../orrery/orbitalCivilization';
@@ -27,6 +28,17 @@ export interface SurfaceOrbitalBridge {
     surfaceSimDaysDelta: number
   ) => SurfaceOrbitalLiveSnapshot | null;
   getSimDays: () => number;
+  strikeCosmicTarget?: (
+    planetId: string,
+    targetKind: 'sun' | 'moon' | 'space' | 'planet',
+    moonId: string | null,
+    weaponId: OrbitalWeaponId,
+    damage: number,
+    accentHex: string,
+    dirX?: number,
+    dirY?: number,
+    dirZ?: number
+  ) => SurfaceCosmicStrikeResult;
 }
 
 interface OrreryViewportProps {
@@ -160,6 +172,28 @@ export function OrreryViewport({
         stepForSurface: (deltaSec, planetId, simDaysDelta) =>
           engine.stepHeadlessForSurface(deltaSec, planetId, simDaysDelta),
         getSimDays: () => engine.getCurrentSimDays(),
+        strikeCosmicTarget: (
+          planetId,
+          targetKind,
+          moonId,
+          weaponId,
+          damage,
+          accentHex,
+          dirX,
+          dirY,
+          dirZ
+        ) =>
+          engine.strikeCosmicTargetFromSurface(
+            planetId,
+            targetKind,
+            moonId,
+            weaponId,
+            damage,
+            accentHex,
+            dirX,
+            dirY,
+            dirZ
+          ),
       };
     }
     return () => {

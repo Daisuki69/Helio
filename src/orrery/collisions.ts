@@ -1,15 +1,22 @@
 import * as THREE from 'three';
 
-/**
- * Upright cylindrical solid collider for planet-surface structures, props, and colonists.
- */
 export interface SurfaceCylinderCollider {
   x: number;
   z: number;
   radius: number;
   baseY: number;
   topY: number;
-  /** Whether the player can jump onto and stand on top of this obstacle */
+  standable?: boolean;
+}
+
+export interface SurfaceBoxCollider {
+  cx: number;
+  cz: number;
+  halfW: number;
+  halfD: number;
+  rotY: number;
+  baseY: number;
+  topY: number;
   standable?: boolean;
 }
 
@@ -33,13 +40,6 @@ const MAX_SURFACE_STEP = 0.35;
 const MAX_ORBITAL_STEP = 0.55;
 const STEP_UP_TOLERANCE = 0.38;
 
-/**
- * Resolves a player's horizontal position + velocity against a list of upright cylindrical
- * obstacles with sub-stepping (prevents tunneling), multi-pass corner resolution,
- * tangential wall sliding, and optional stand-on-top vertical support.
- *
- * Mutates `pos` and `vel` in place (zero allocations).
- */
 export function resolveSurfaceMovement(
   pos: THREE.Vector3,
   vel: THREE.Vector3,
@@ -50,7 +50,8 @@ export function resolveSurfaceMovement(
   playerHeight: number,
   colliders: readonly SurfaceCylinderCollider[],
   outResult: SurfaceCollisionResult,
-  dynamicColliders?: readonly SurfaceCylinderCollider[]
+  dynamicColliders?: readonly SurfaceCylinderCollider[],
+  boxColliders?: readonly SurfaceBoxCollider[]
 ): void {
   outResult.collided = false;
   outResult.supportY = -Infinity;
@@ -64,7 +65,6 @@ export function resolveSurfaceMovement(
     pos.x += stepX;
     pos.z += stepZ;
 
-    // 3 solver passes handle overlapping/corner colliders cleanly without jitter
     for (let iter = 0; iter < 3; iter++) {
       let anyHit = false;
       anyHit =
@@ -77,6 +77,19 @@ export function resolveSurfaceMovement(
           colliders,
           outResult
         ) || anyHit;
+
+      if (boxColliders && boxColliders.length > 0) {
+        anyHit =
+          resolveBoxListPass(
+            pos,
+            vel,
+            feetY,
+            playerRadius,
+            playerHeight,
+            boxColliders,
+            outResult
+          ) || anyHit;
+      }
 
       if (dynamicColliders && dynamicColliders.length > 0) {
         anyHit =
@@ -94,6 +107,94 @@ export function resolveSurfaceMovement(
       if (!anyHit) break;
     }
   }
+}
+
+function resolveBoxListPass(
+  pos: THREE.Vector3,
+  vel: THREE.Vector3,
+  feetY: number,
+  playerRadius: number,
+  playerHeight: number,
+  list: readonly SurfaceBoxCollider[],
+  outResult: SurfaceCollisionResult
+): boolean {
+  let hitAny = false;
+  const headY = feetY + playerHeight;
+
+  for (let i = 0; i < list.length; i++) {
+    const b = list[i];
+    if (b.halfW <= 0 || b.halfD <= 0) continue;
+    const ox = pos.x - b.cx;
+    const oz = pos.z - b.cz;
+    const broadR = b.halfW + b.halfD + playerRadius;
+    if (ox * ox + oz * oz > broadR * broadR) continue;
+
+    const cosR = Math.cos(b.rotY);
+    const sinR = Math.sin(b.rotY);
+    const lx = ox * cosR - oz * sinR;
+    const lz = ox * sinR + oz * cosR;
+
+    const clampedX = lx < -b.halfW ? -b.halfW : lx > b.halfW ? b.halfW : lx;
+    const clampedZ = lz < -b.halfD ? -b.halfD : lz > b.halfD ? b.halfD : lz;
+    const dx = lx - clampedX;
+    const dz = lz - clampedZ;
+    const distSq = dx * dx + dz * dz;
+    if (distSq >= playerRadius * playerRadius) continue;
+
+    if (headY <= b.baseY + 0.05) continue;
+
+    if (b.standable && feetY >= b.topY - STEP_UP_TOLERANCE) {
+      if (b.topY > outResult.supportY) {
+        outResult.supportY = b.topY;
+      }
+      continue;
+    }
+
+    if (feetY >= b.topY) {
+      if (b.standable && b.topY > outResult.supportY) {
+        outResult.supportY = b.topY;
+      }
+      continue;
+    }
+
+    let lnx: number;
+    let lnz: number;
+    let penetration: number;
+    if (distSq > 1e-8) {
+      const dist = Math.sqrt(distSq);
+      lnx = dx / dist;
+      lnz = dz / dist;
+      penetration = playerRadius - dist;
+    } else {
+      const penX = b.halfW - Math.abs(lx);
+      const penZ = b.halfD - Math.abs(lz);
+      if (penX < penZ) {
+        lnx = lx >= 0 ? 1 : -1;
+        lnz = 0;
+        penetration = penX + playerRadius;
+      } else {
+        lnx = 0;
+        lnz = lz >= 0 ? 1 : -1;
+        penetration = penZ + playerRadius;
+      }
+    }
+
+    const wnx = lnx * cosR + lnz * sinR;
+    const wnz = -lnx * sinR + lnz * cosR;
+    pos.x += wnx * penetration;
+    pos.z += wnz * penetration;
+
+    const vDotN = vel.x * wnx + vel.z * wnz;
+    if (vDotN < 0) {
+      vel.x -= vDotN * wnx;
+      vel.z -= vDotN * wnz;
+    }
+
+    outResult.collided = true;
+    hitAny = true;
+  }
+
+  return hitAny;
 }
 
 function resolveCylinderListPass(
@@ -169,14 +270,11 @@ function resolveCylinderListPass(
   return hitAny;
 }
 
-/**
- * Resolves a 2D agent (such as a strolling colonist) against static surface colliders.
- * Returns true if a collision occurred and `pos` was pushed out.
- */
 export function resolveAgent2DCollisions(
   pos: THREE.Vector2,
   agentRadius: number,
-  colliders: readonly SurfaceCylinderCollider[]
+  colliders: readonly SurfaceCylinderCollider[],
+  boxColliders?: readonly SurfaceBoxCollider[]
 ): boolean {
   let hit = false;
   for (let iter = 0; iter < 2; iter++) {
@@ -208,19 +306,62 @@ export function resolveAgent2DCollisions(
       hit = true;
       passHit = true;
     }
+    if (boxColliders) {
+      for (let i = 0; i < boxColliders.length; i++) {
+        const b = boxColliders[i];
+        if (b.halfW <= 0 || b.halfD <= 0) continue;
+        const ox = pos.x - b.cx;
+        const oz = pos.y - b.cz;
+        const broadR = b.halfW + b.halfD + agentRadius;
+        if (ox * ox + oz * oz > broadR * broadR) continue;
+        const cosR = Math.cos(b.rotY);
+        const sinR = Math.sin(b.rotY);
+        const lx = ox * cosR - oz * sinR;
+        const lz = ox * sinR + oz * cosR;
+        const cx = lx < -b.halfW ? -b.halfW : lx > b.halfW ? b.halfW : lx;
+        const cz = lz < -b.halfD ? -b.halfD : lz > b.halfD ? b.halfD : lz;
+        const dx = lx - cx;
+        const dz = lz - cz;
+        const distSq = dx * dx + dz * dz;
+        if (distSq >= agentRadius * agentRadius) continue;
+        let lnx: number;
+        let lnz: number;
+        let push: number;
+        if (distSq > 1e-8) {
+          const dist = Math.sqrt(distSq);
+          lnx = dx / dist;
+          lnz = dz / dist;
+          push = agentRadius - dist;
+        } else {
+          const penX = b.halfW - Math.abs(lx);
+          const penZ = b.halfD - Math.abs(lz);
+          if (penX < penZ) {
+            lnx = lx >= 0 ? 1 : -1;
+            lnz = 0;
+            push = penX + agentRadius;
+          } else {
+            lnx = 0;
+            lnz = lz >= 0 ? 1 : -1;
+            push = penZ + agentRadius;
+          }
+        }
+        pos.x += (lnx * cosR + lnz * sinR) * push;
+        pos.y += (-lnx * sinR + lnz * cosR) * push;
+        hit = true;
+        passHit = true;
+      }
+    }
     if (!passHit) break;
   }
   return hit;
 }
 
-/**
- * Checks whether a 2D point `(x, z)` is clear of all static surface colliders with a margin.
- */
 export function isSurfacePointClear(
   x: number,
   z: number,
   clearanceRadius: number,
-  colliders: readonly SurfaceCylinderCollider[]
+  colliders: readonly SurfaceCylinderCollider[],
+  boxColliders?: readonly SurfaceBoxCollider[]
 ): boolean {
   for (let i = 0; i < colliders.length; i++) {
     const c = colliders[i];
@@ -229,6 +370,23 @@ export function isSurfacePointClear(
     const ox = x - c.x;
     const oz = z - c.z;
     if (ox * ox + oz * oz < minDist * minDist) return false;
+  }
+  if (boxColliders) {
+    for (let i = 0; i < boxColliders.length; i++) {
+      const b = boxColliders[i];
+      if (b.halfW <= 0 || b.halfD <= 0) continue;
+      const ox = x - b.cx;
+      const oz = z - b.cz;
+      const cosR = Math.cos(b.rotY);
+      const sinR = Math.sin(b.rotY);
+      const lx = ox * cosR - oz * sinR;
+      const lz = ox * sinR + oz * cosR;
+      const cx = lx < -b.halfW ? -b.halfW : lx > b.halfW ? b.halfW : lx;
+      const cz = lz < -b.halfD ? -b.halfD : lz > b.halfD ? b.halfD : lz;
+      const dx = lx - cx;
+      const dz = lz - cz;
+      if (dx * dx + dz * dz < clearanceRadius * clearanceRadius) return false;
+    }
   }
   return true;
 }

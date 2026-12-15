@@ -10,7 +10,7 @@ export {
   type OrbitalWeaponSpec,
 } from './orbitalWeaponCatalog';
 
-export type SurfaceWeaponCategoryId = 'guns' | 'heavy' | 'physics' | 'chaos';
+export type SurfaceWeaponCategoryId = 'guns' | 'heavy' | 'physics' | 'chaos' | 'special';
 
 export interface SurfaceWeaponCategorySpec {
   id: SurfaceWeaponCategoryId;
@@ -23,6 +23,7 @@ export const SURFACE_WEAPON_CATEGORIES: readonly SurfaceWeaponCategorySpec[] = [
   { id: 'heavy', label: 'Heavy', accentHex: '#38BDF8' },
   { id: 'physics', label: 'Physics', accentHex: '#A855F7' },
   { id: 'chaos', label: 'Chaos', accentHex: '#F97316' },
+  { id: 'special', label: 'Special', accentHex: '#10B981' },
 ] as const;
 
 export type SurfaceWeaponId =
@@ -42,7 +43,11 @@ export type SurfaceWeaponId =
   | 'cryo-beam'
   | 'arc-taser'
   | 'anti-grav'
-  | 'mini-nuke';
+  | 'mini-nuke'
+  | 'hand-cannon'
+  | 'lightning-rail'
+  | 'photon-ray'
+  | 'sawed-off';
 
 export interface SurfaceWeaponSpec {
   id: SurfaceWeaponId;
@@ -249,6 +254,54 @@ export const SURFACE_WEAPONS: readonly SurfaceWeaponSpec[] = [
     continuous: false,
     accentHex: '#FACC15',
     description: 'Carves deep walkable craters & levels domes',
+  },
+  {
+    id: 'hand-cannon',
+    category: 'special',
+    name: 'Magnum Revolver',
+    shortLabel: 'Revolver',
+    cooldownSec: 0.36,
+    impulse: 24.0,
+    radius: 210.0,
+    continuous: false,
+    accentHex: '#F59E0B',
+    description: 'Heavy-caliber hand cannon with massive impact & headshot pop',
+  },
+  {
+    id: 'lightning-rail',
+    category: 'special',
+    name: 'Storm Rail-Arc',
+    shortLabel: 'StormArc',
+    cooldownSec: 0.42,
+    impulse: 19.0,
+    radius: 190.0,
+    continuous: true,
+    accentHex: '#38BDF8',
+    description: 'High-voltage rail arc that chains through 5 targets & shatters glass',
+  },
+  {
+    id: 'photon-ray',
+    category: 'special',
+    name: 'Photon Raygun',
+    shortLabel: 'Raygun',
+    cooldownSec: 0.08,
+    impulse: 11.0,
+    radius: 240.0,
+    continuous: true,
+    accentHex: '#10B981',
+    description: 'Superheated continuous photon pulses that scorch craters & hit sky bodies',
+  },
+  {
+    id: 'sawed-off',
+    category: 'special',
+    name: 'Sawed-Off Scatter',
+    shortLabel: 'SawedOff',
+    cooldownSec: 0.56,
+    impulse: 29.0,
+    radius: 42.0,
+    continuous: false,
+    accentHex: '#FB7185',
+    description: '14-pellet brutal close-quarters cannon that blasts crowds flying',
   },
 ] as const;
 

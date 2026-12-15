@@ -16,6 +16,32 @@ export const BASE_SPACE_FOV_DEG = 28;
 export const MIN_DIVE_FOV_DEG = 16;
 export const MIN_SUN_SKIM_FOV_DEG = 10.5;
 
+export interface SpringStepResult {
+  value: number;
+  velocity: number;
+}
+
+export function stepCriticallyDampedSpring(
+  current: number,
+  velocity: number,
+  target: number,
+  omega: number,
+  dt: number
+): SpringStepResult {
+  const safeDt = Math.max(0, Math.min(0.1, dt));
+  const safeOmega = Math.max(0.1, omega);
+  const delta = current - target;
+  const exp = Math.exp(-safeOmega * safeDt);
+  const nextVal = target + (delta + (velocity + safeOmega * delta) * safeDt) * exp;
+  const nextVel = (velocity - (velocity + safeOmega * delta) * safeOmega * safeDt) * exp;
+  return { value: nextVal, velocity: nextVel };
+}
+
+function smootherstep01(t: number): number {
+  const x = clamp(t, 0, 1);
+  return x * x * x * (x * (x * 6 - 15) + 10);
+}
+
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
@@ -50,9 +76,8 @@ export function computeDescentMetrics(
   );
   const cloudVeilOpacity = Math.pow(cloudT, 1.15) * 0.94;
 
-  // Telephoto FOV narrows rapidly (28 -> 16 deg) early in descent so planets fill the entire viewport edge-to-edge
-  const fovT = clamp((progress - 0.08) / 0.65, 0, 1);
-  const smoothFovT = fovT * fovT * (3 - 2 * fovT);
+  const fovT = clamp((progress - 0.04) / 0.72, 0, 1);
+  const smoothFovT = smootherstep01(fovT);
   const targetFovDeg =
     BASE_SPACE_FOV_DEG - smoothFovT * (BASE_SPACE_FOV_DEG - MIN_DIVE_FOV_DEG);
 
@@ -128,7 +153,7 @@ export function computeStarApproachMetrics(
   const span = Math.max(0.01, warnRadius - minRadius);
   const progress = clamp((warnRadius - distanceFromCenter) / span, 0, 1);
   const fovT = clamp((progress - 0.04) / 0.84, 0, 1);
-  const smoothFovT = fovT * fovT * (3 - 2 * fovT);
+  const smoothFovT = smootherstep01(fovT);
   const targetFovDeg =
     BASE_SPACE_FOV_DEG - smoothFovT * (BASE_SPACE_FOV_DEG - MIN_SUN_SKIM_FOV_DEG);
   return { warnRadius, minRadius, progress, targetFovDeg };

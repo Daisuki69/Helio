@@ -6,10 +6,12 @@ import {
   computeSurfaceMoonSkyPose,
   computeSurfaceSimDaysPerSec,
   computeSurfaceSolarCycle,
+  computeVaginaPure3DSkyTransform,
   computeVaginaSkyEngulfment,
   createSurfaceMouseButtonState,
   detectSurfaceOrbitalCatastrophe,
   formatLocalClock,
+  VAGINA_SKY_PLANET_SCALE,
   type SurfaceOrbitalLiveSnapshot,
 } from './surfaceOrbitalSync';
 
@@ -45,16 +47,130 @@ describe('surfaceOrbitalSync day/night cycle, moon orbits, catastrophes, and LMB
     assert.ok(v1.planetRotationRad < v0.planetRotationRad, 'retrograde planet must spin opposite');
   });
 
-  it('scales surface time smoothly without strobing and preserves rewind sign', () => {
-    const slow = computeSurfaceSimDaysPerSec(0.1, 24);
-    const normal = computeSurfaceSimDaysPerSec(12, 24);
-    const fast = computeSurfaceSimDaysPerSec(365, 24);
-    const rewind = computeSurfaceSimDaysPerSec(-60, 24);
+  it('runs surface time honestly 1:1 with the displayed rate and preserves rewind sign', () => {
+    const slow = computeSurfaceSimDaysPerSec(1 / 24, 23.93);
+    const twoDays = computeSurfaceSimDaysPerSec(2.0, 23.93);
+    const fast = computeSurfaceSimDaysPerSec(15, 23.93);
+    const rewind = computeSurfaceSimDaysPerSec(-2.0, 23.93);
 
-    assert.equal(computeSurfaceSimDaysPerSec(0, 24), 0);
-    assert.ok(slow > 0 && slow < normal && normal < fast);
-    assert.ok(fast < 0.5, 'surface day speed must stay below epileptic strobe rates');
-    assert.ok(rewind < 0, 'rewind speed must preserve negative direction');
+    assert.equal(computeSurfaceSimDaysPerSec(0, 23.93), 0);
+    assert.ok(Math.abs(slow - 1 / 24) < 1e-6);
+    assert.equal(twoDays, 2.0);
+    assert.equal(fast, 15);
+    assert.equal(rewind, -2.0);
+
+    const earth = {
+      rotationPeriodHours: 23.93,
+      axialTiltDeg: 23.44,
+      surfaceStyle: 'earth' as const,
+    };
+    const t0 = computeSurfaceSolarCycle(0, 0, earth, 2.2, 'intact', 0);
+    const t1 = computeSurfaceSolarCycle(2.0, 0, earth, 2.2, 'intact', 0);
+    const fullCycles = (t1.planetRotationRad - t0.planetRotationRad) / (Math.PI * 2);
+    assert.ok(Math.abs(fullCycles - 2.0 * (24 / 23.93)) < 0.01);
+  });
+
+  it('moves Earth Luna East-to-West across all hours of day/night, Mars Phobos West-to-East, and gas-giant moons accurately', () => {
+    const earth = {
+      rotationPeriodHours: 23.93,
+      axialTiltDeg: 23.44,
+      surfaceStyle: 'earth' as const,
+    };
+    const luna = {
+      radiusVisual: 13,
+      orbitRadiusVisual: 108,
+      orbitalPeriodDays: 27.32,
+      inclinationDeg: 5.14,
+      initialAngleRad: 1.2,
+    };
+    const sawPhases = new Set<string>();
+    for (let day = 0; day < 28; day += 1) {
+      for (let h = 0; h < 24; h += 2) {
+        const simD = day + h / 24;
+        const sol = computeSurfaceSolarCycle(simD, 0, earth, 2.2, 'intact', 0);
+        const pose = computeSurfaceMoonSkyPose(
+          luna,
+          simD,
+          sol.planetRotationRad,
+          sol.sunDirX,
+          sol.sunDirY,
+          sol.sunDirZ,
+          null
+        );
+        if (pose.dirY > 0.65) {
+          sawPhases.add(sol.phaseLabel);
+        }
+      }
+    }
+    assert.ok(sawPhases.has('Day'), 'Luna must appear high in Daytime during crescent/new phases');
+    assert.ok(sawPhases.has('Night'), 'Luna must appear high at Night during full/gibbous phases');
+
+    const midnightSol = computeSurfaceSolarCycle(0.41, 0, earth, 2.2, 'intact', 0);
+    assert.equal(midnightSol.phaseLabel, 'Night');
+    const fullMoonAtNight = computeSurfaceMoonSkyPose(
+      luna,
+      0.41,
+      midnightSol.planetRotationRad,
+      midnightSol.sunDirX,
+      midnightSol.sunDirY,
+      midnightSol.sunDirZ,
+      { relX: 100, relY: 0, relZ: -40, destroyed: false },
+      750,
+      -300
+    );
+    assert.equal(fullMoonAtNight.aboveHorizon, true);
+    assert.ok(
+      fullMoonAtNight.dirY > 0.72,
+      `full moon opposite Sun in heliocentric coords must shine high at night, got dirY=${fullMoonAtNight.dirY}`
+    );
+
+    const solA = computeSurfaceSolarCycle(0.2, 0, earth, 2.2, 'intact', 0);
+    const solB = computeSurfaceSolarCycle(0.22, 0, earth, 2.2, 'intact', 0);
+    const lA = computeSurfaceMoonSkyPose(luna, 0.2, solA.planetRotationRad, solA.sunDirX, solA.sunDirY, solA.sunDirZ, null);
+    const lB = computeSurfaceMoonSkyPose(luna, 0.22, solB.planetRotationRad, solB.sunDirX, solB.sunDirY, solB.sunDirZ, null);
+    const lunaCross = lA.dirX * lB.dirY - lA.dirY * lB.dirX;
+    const sunCross = solA.sunDirX * solB.sunDirY - solA.sunDirY * solB.sunDirX;
+    assert.ok(lunaCross * sunCross > 0, 'Luna must sweep across the sky in the same East-to-West sense as the Sun');
+
+    const mars = {
+      rotationPeriodHours: 24.62,
+      axialTiltDeg: 25.19,
+      surfaceStyle: 'mars' as const,
+    };
+    const phobos = {
+      radiusVisual: 4.5,
+      orbitRadiusVisual: 72,
+      orbitalPeriodDays: 0.32,
+      inclinationDeg: 1.09,
+      initialAngleRad: 0.5,
+    };
+    const mSolA = computeSurfaceSolarCycle(0.1, 0, mars, 1.8, 'intact', 0);
+    const mSolB = computeSurfaceSolarCycle(0.11, 0, mars, 1.8, 'intact', 0);
+    const pA = computeSurfaceMoonSkyPose(phobos, 0.1, mSolA.planetRotationRad, mSolA.sunDirX, mSolA.sunDirY, mSolA.sunDirZ, null);
+    const pB = computeSurfaceMoonSkyPose(phobos, 0.11, mSolB.planetRotationRad, mSolB.sunDirX, mSolB.sunDirY, mSolB.sunDirZ, null);
+    const phobosCross = pA.dirX * pB.dirY - pA.dirY * pB.dirX;
+    const marsSunCross = mSolA.sunDirX * mSolB.sunDirY - mSolA.sunDirY * mSolB.sunDirX;
+    assert.ok(phobosCross * marsSunCross < 0, 'Phobos orbits faster than Mars rotates and must rise West-to-East');
+
+    const jupiter = {
+      rotationPeriodHours: 9.93,
+      axialTiltDeg: 3.13,
+      surfaceStyle: 'jupiter' as const,
+    };
+    const io = {
+      radiusVisual: 8,
+      orbitRadiusVisual: 118,
+      orbitalPeriodDays: 1.77,
+      inclinationDeg: 0.05,
+      initialAngleRad: 0.6,
+    };
+    const jSolA = computeSurfaceSolarCycle(0.1, 0, jupiter, 1.4, 'intact', 0);
+    const jSolB = computeSurfaceSolarCycle(0.11, 0, jupiter, 1.4, 'intact', 0);
+    const iA = computeSurfaceMoonSkyPose(io, 0.1, jSolA.planetRotationRad, jSolA.sunDirX, jSolA.sunDirY, jSolA.sunDirZ, null);
+    const iB = computeSurfaceMoonSkyPose(io, 0.11, jSolB.planetRotationRad, jSolB.sunDirX, jSolB.sunDirY, jSolB.sunDirZ, null);
+    const ioCross = iA.dirX * iB.dirY - iA.dirY * iB.dirX;
+    const jupSunCross = jSolA.sunDirX * jSolB.sunDirY - jSolA.sunDirY * jSolB.sunDirX;
+    assert.ok(ioCross * jupSunCross > 0, 'Io must sweep East-to-West in Jupiter sky');
   });
 
   it('projects regular moons and Vagina Moon dynamically across the surface sky', () => {
@@ -95,35 +211,67 @@ describe('surfaceOrbitalSync day/night cycle, moon orbits, catastrophes, and LMB
     assert.ok(vClose.apparentScale > vFar.apparentScale, 'Vagina Moon should loom larger on approach');
     assert.equal(vClose.aboveHorizon, true);
 
-    const distantEngulf = computeVaginaSkyEngulfment(120, 180, 20, 0);
+    const distantEngulf = computeVaginaSkyEngulfment(120, 180, 20, 0, 1.2);
     assert.equal(distantEngulf.canopyOpacity, 0);
     assert.equal(distantEngulf.canopyDropProgress, 0);
     assert.ok(distantEngulf.loomingScale < 1.5);
 
-    const approachEngulf = computeVaginaSkyEngulfment(6, 95, 4, 0.35);
-    assert.ok(approachEngulf.loomingScale >= 3.0);
-    assert.ok(approachEngulf.eclipseDim >= 0.45);
-    assert.ok(approachEngulf.canopyOpacity <= 0.45);
+    const preRimApproach = computeVaginaSkyEngulfment(4, 140, 2, 0.35, 0.25);
+    assert.equal(preRimApproach.canopyOpacity, 0);
+    assert.equal(preRimApproach.eclipseDim, 0);
+    assert.ok(preRimApproach.loomingScale >= 1.6);
 
-    const fullEngulf = computeVaginaSkyEngulfment(0, 48, 0, 1.0);
-    assert.ok(fullEngulf.canopyOpacity >= 0.96);
-    assert.ok(fullEngulf.canopyDropProgress >= 0.95);
-    assert.ok(fullEngulf.eclipseDim >= 0.85);
-    assert.ok(fullEngulf.ambientGlowFactor >= 0.8);
-    assert.ok(fullEngulf.sunVisibilityFactor <= 0.05);
+    const fullEngulf = computeVaginaSkyEngulfment(0, 92, 0, 1.0, -0.58);
+    assert.equal(fullEngulf.canopyOpacity, 0);
+    assert.ok(fullEngulf.eclipseDim >= 0.95);
+    assert.ok(fullEngulf.ambientGlowFactor >= 0.95);
+    assert.ok(fullEngulf.sunVisibilityFactor <= 0.02);
     assert.equal(typeof m0.sunLitPhase, 'number');
+
+    const tApogee = computeVaginaPure3DSkyTransform(
+      { localX: 2.2, localY: 3.86, localZ: 0.4, rimClearance: 1.36, quatX: 0, quatY: 0, quatZ: 0, quatW: 1, destroyed: false },
+      0,
+      VAGINA_SKY_PLANET_SCALE
+    );
+    assert.equal(tApogee.canopyOpacity, 0);
+    assert.equal(tApogee.engulfCover, 0);
+    assert.equal(tApogee.eclipseDim, 0);
+    assert.ok(Math.abs(tApogee.posY - (3.86 - 1.43) * VAGINA_SKY_PLANET_SCALE) < 1e-4);
+
+    const tRimTouch = computeVaginaPure3DSkyTransform(
+      { localX: 0, localY: 2.5, localZ: 0, rimClearance: 0.0, quatX: 0.707, quatY: 0, quatZ: 0, quatW: 0.707, destroyed: false },
+      2,
+      VAGINA_SKY_PLANET_SCALE
+    );
+    assert.equal(tRimTouch.canopyOpacity, 0);
+    assert.equal(tRimTouch.hasQuat, true);
+    assert.ok(Math.abs(tRimTouch.posY - 1.07 * VAGINA_SKY_PLANET_SCALE) < 1e-4);
+
+    const tDeep = computeVaginaPure3DSkyTransform(
+      { localX: 0, localY: 0.9, localZ: 0, rimClearance: -1.6, quatX: 0.707, quatY: 0, quatZ: 0, quatW: 0.707, destroyed: false },
+      4,
+      VAGINA_SKY_PLANET_SCALE
+    );
+    assert.equal(tDeep.canopyOpacity, 0);
+    assert.ok(tDeep.engulfCover >= 0.99);
+    assert.ok(tDeep.eclipseDim >= 0.99);
+    assert.equal(tDeep.sunVisibilityFactor, 0);
+    const rearCapWorldY = tDeep.posY + 1.53 * VAGINA_SKY_PLANET_SCALE;
+    assert.ok(rearCapWorldY > 200, 'rear cap must remain well above camera at deepest insertion');
 
     const vMid = computeSurfaceMoonSkyPose(vagina, 3, 0.5, 0, 1, 0, {
       relX: 2,
-      relY: 65,
+      relY: 135,
       relZ: 0,
+      localX: 0.02,
+      localY: 2.7,
+      localZ: 0,
+      rimClearance: 0.2,
       destroyed: false,
-      engulfmentFactor: 0.65,
+      engulfmentFactor: 0.2,
     });
-    assert.ok(
-      vMid.skyRadius - vMid.apparentScale * 38 > 95,
-      'looming sky moon must stay cleanly above terrain peak altitudes before canopy takes over'
-    );
+    assert.ok(vMid.dirY > 0.95, 'coaxial approach must align directly overhead at Dick Planet tip zenith');
+    assert.equal(vMid.aboveHorizon, true);
   });
 
   it('detects lethal orbital planet destruction, supernova glow, and incoming impacts', () => {

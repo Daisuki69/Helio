@@ -7,6 +7,10 @@ export interface VaginaMoonPose {
   thrustPulse: number;
   engulfmentFactor: number;
   isClimaxWindow: boolean;
+  localX?: number;
+  localY?: number;
+  localZ?: number;
+  rimClearance?: number;
   planetTiltX?: number;
   planetTiltZ?: number;
   planetSpinBoost?: number;
@@ -23,7 +27,7 @@ export const VAGINA_MOON_CLEARANCE_PROFILE = {
 const ORBIT_PERIOD_DAYS = 10.6;
 const ECCENTRICITY = 0.54;
 const PRECESSION_RATE = 0.145;
-const RIM_LOCAL_OFFSET = 0.82;
+const RIM_LOCAL_OFFSET = 1.07;
 const TIP_APEX_Y = 1.43;
 
 const _targetDir = new THREE.Vector3();
@@ -62,7 +66,7 @@ function evaluateLocalOrbitalPoint(
   const sinE = Math.sin(E);
 
   const y = 2.38 - 1.48 * cosE;
-  const funnelOpen = smoothstep01((y - 2.28) / 0.86);
+  const funnelOpen = smoothstep01((y - 2.62) / 0.82);
   const s = 2.65 * sinE * funnelOpen;
   const omega = 0.34 + safeDays * PRECESSION_RATE;
   const dyDtSign = sinE >= 0 ? 1 : -1;
@@ -113,21 +117,27 @@ export class VaginaOrbitSimulator {
     out.quaternion.setFromRotationMatrix(_lookMat);
 
     const rimY = py - RIM_LOCAL_OFFSET;
-    const isOverTip = radial < 0.32 && py < 2.28;
-    const insertionDepth = isOverTip ? clamp((1.44 - rimY) / 0.72, 0, 1) : 0;
+    const rimClearance = rimY - TIP_APEX_Y;
+    const isOverTip = radial < 0.32 && rimClearance < 0.08;
+    const insertionDepth = isOverTip ? clamp((0.04 - rimClearance) / 0.72, 0, 1) : 0;
     out.stretchAmount = smoothstep01(insertionDepth);
 
-    const depthNorm = isOverTip ? clamp((1.58 - py) / 0.68, 0, 1) : 0;
+    const depthNorm = isOverTip ? clamp((-0.02 - rimClearance) / 0.85, 0, 1) : 0;
     out.thrustPulse = smoothstep01(depthNorm);
 
-    out.engulfmentFactor =
-      smoothstep01((2.22 - py) / 1.18) * (1 - smoothstep01(radial / 0.35));
+    out.localX = px;
+    out.localY = py;
+    out.localZ = pz;
+    out.rimClearance = rimClearance;
+
+    const aligned = 1 - smoothstep01(radial / 0.32);
+    out.engulfmentFactor = smoothstep01((0.08 - rimClearance) / 0.18) * aligned;
 
     out.isClimaxWindow =
       pt.dyDtSign > 0 &&
       isOverTip &&
-      rimY >= TIP_APEX_Y - 0.22 &&
-      rimY <= TIP_APEX_Y + 0.16;
+      rimClearance >= -0.24 &&
+      rimClearance <= 0.16;
 
     const tidalStrength =
       (1 - smoothstep01((tipDist - 0.9) / 2.6)) * (1 - coaxialBlend * 0.95);

@@ -1,14 +1,565 @@
 {
-  "version": 1,
+  "version": 3,
   "storageRoot": "E:\\helio-deps\\models",
   "publicPrefix": "/models",
   "dracoPath": "/draco/",
+  "vaginaMoon": {
+    "url": "/models/vagina_moon.glb",
+    "ready": true,
+    "rotDeg": [
+      0,
+      0,
+      0
+    ],
+    "scaleMul": 3.95,
+    "zOffsetRatio": -0.35,
+    "source": "Thingiverse #5389526 (chrissyhroberts / LSHTM) + asset-gate abo-glb:B075HWX45W",
+    "license": "CC-BY-4.0"
+  },
   "categories": {
-    "earthCity": [],
-    "vehicles": [],
-    "characters": [],
-    "wildlife": [],
-    "alienStructures": [],
-    "weapons": []
+    "earthCity": [
+      {
+        "key": "skyscraper_a",
+        "role": "skyscraper",
+        "url": "/models/earth/skyscraper_a.glb",
+        "targetHeight": 36,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-commercial/building-skyscraper-a",
+        "license": "CC0-1.0",
+        "bytes": 19056
+      },
+      {
+        "key": "skyscraper_b",
+        "role": "skyscraper",
+        "url": "/models/earth/skyscraper_b.glb",
+        "targetHeight": 44,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-commercial/building-skyscraper-b",
+        "license": "CC0-1.0",
+        "bytes": 22144
+      },
+      {
+        "key": "skyscraper_c",
+        "role": "skyscraper",
+        "url": "/models/earth/skyscraper_c.glb",
+        "targetHeight": 40,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-commercial/building-skyscraper-c",
+        "license": "CC0-1.0",
+        "bytes": 22428
+      },
+      {
+        "key": "skyscraper_d",
+        "role": "skyscraper",
+        "url": "/models/earth/skyscraper_d.glb",
+        "targetHeight": 48,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-commercial/building-skyscraper-d",
+        "license": "CC0-1.0",
+        "bytes": 25068
+      },
+      {
+        "key": "skyscraper_e",
+        "role": "skyscraper",
+        "url": "/models/earth/skyscraper_e.glb",
+        "targetHeight": 38,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-commercial/building-skyscraper-e",
+        "license": "CC0-1.0",
+        "bytes": 16920
+      },
+      {
+        "key": "commercial_a",
+        "role": "commercial",
+        "url": "/models/earth/commercial_a.glb",
+        "targetHeight": 19,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-commercial/building-a",
+        "license": "CC0-1.0",
+        "bytes": 17372
+      },
+      {
+        "key": "commercial_b",
+        "role": "commercial",
+        "url": "/models/earth/commercial_b.glb",
+        "targetHeight": 18,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-commercial/building-b",
+        "license": "CC0-1.0",
+        "bytes": 17756
+      },
+      {
+        "key": "commercial_c",
+        "role": "commercial",
+        "url": "/models/earth/commercial_c.glb",
+        "targetHeight": 15,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-commercial/building-c",
+        "license": "CC0-1.0",
+        "bytes": 16548
+      },
+      {
+        "key": "commercial_d",
+        "role": "commercial",
+        "url": "/models/earth/commercial_d.glb",
+        "targetHeight": 20,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-commercial/building-d",
+        "license": "CC0-1.0",
+        "bytes": 15640
+      },
+      {
+        "key": "commercial_e",
+        "role": "commercial",
+        "url": "/models/earth/commercial_e.glb",
+        "targetHeight": 16,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-commercial/building-e",
+        "license": "CC0-1.0",
+        "bytes": 20648
+      },
+      {
+        "key": "suburban_a",
+        "role": "suburban",
+        "url": "/models/earth/suburban_a.glb",
+        "targetHeight": 8.5,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-suburban/building-type-a",
+        "license": "CC0-1.0",
+        "bytes": 16092
+      },
+      {
+        "key": "suburban_b",
+        "role": "suburban",
+        "url": "/models/earth/suburban_b.glb",
+        "targetHeight": 10.5,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-suburban/building-type-b",
+        "license": "CC0-1.0",
+        "bytes": 20988
+      },
+      {
+        "key": "suburban_c",
+        "role": "suburban",
+        "url": "/models/earth/suburban_c.glb",
+        "targetHeight": 9.5,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-suburban/building-type-c",
+        "license": "CC0-1.0",
+        "bytes": 16620
+      },
+      {
+        "key": "suburban_d",
+        "role": "suburban",
+        "url": "/models/earth/suburban_d.glb",
+        "targetHeight": 11,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-suburban/building-type-d",
+        "license": "CC0-1.0",
+        "bytes": 21900
+      }
+    ],
+    "vehicles": [
+      {
+        "key": "sedan",
+        "role": "earth-car",
+        "url": "/models/vehicles/sedan.glb",
+        "targetHeight": 1.65,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:car-kit/sedan",
+        "license": "CC0-1.0",
+        "bytes": 20336
+      },
+      {
+        "key": "sedan_sports",
+        "role": "earth-car",
+        "url": "/models/vehicles/sedan_sports.glb",
+        "targetHeight": 1.45,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:car-kit/sedan-sports",
+        "license": "CC0-1.0",
+        "bytes": 22636
+      },
+      {
+        "key": "truck",
+        "role": "earth-car",
+        "url": "/models/vehicles/truck.glb",
+        "targetHeight": 2.05,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:car-kit/truck",
+        "license": "CC0-1.0",
+        "bytes": 20840
+      },
+      {
+        "key": "ambulance",
+        "role": "earth-car",
+        "url": "/models/vehicles/ambulance.glb",
+        "targetHeight": 2.25,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:car-kit/ambulance",
+        "license": "CC0-1.0",
+        "bytes": 26796
+      },
+      {
+        "key": "nasa_rover",
+        "role": "space-rover",
+        "url": "/models/vehicles/nasa_rover.glb",
+        "targetHeight": 2.1,
+        "yawOffsetRad": 0,
+        "source": "nasa-3d-glb:mars-exploration-rover-opportunity-mer-b",
+        "license": "Public Domain",
+        "bytes": 41108
+      }
+    ],
+    "nature": [
+      {
+        "key": "tree_oak",
+        "role": "terran-tree",
+        "url": "/models/nature/tree_oak.glb",
+        "targetHeight": 7.5,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:nature-kit/tree_oak",
+        "license": "CC0-1.0",
+        "bytes": 5328
+      },
+      {
+        "key": "tree_pine",
+        "role": "pine-tree",
+        "url": "/models/nature/tree_pine.glb",
+        "targetHeight": 9,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:platformer-kit/tree-pine",
+        "license": "CC0-1.0",
+        "bytes": 6712
+      },
+      {
+        "key": "tree_pine_snow",
+        "role": "snow-tree",
+        "url": "/models/nature/tree_pine_snow.glb",
+        "targetHeight": 8.5,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:platformer-kit/tree-pine-snow",
+        "license": "CC0-1.0",
+        "bytes": 6728
+      },
+      {
+        "key": "rock_crystals",
+        "role": "crystal-rock",
+        "url": "/models/nature/rock_crystals.glb",
+        "targetHeight": 5.5,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:space-kit/rock_crystalsLargeA",
+        "license": "CC0-1.0",
+        "bytes": 8488
+      }
+    ],
+    "characters": [
+      {
+        "key": "human_male_casual",
+        "role": "human",
+        "url": "/models/characters/human_male_casual.glb",
+        "targetHeight": 1.78,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:animatedmen/Male_Casual",
+        "license": "CC0-1.0",
+        "bytes": 294336
+      },
+      {
+        "key": "human_male_suit",
+        "role": "human",
+        "url": "/models/characters/human_male_suit.glb",
+        "targetHeight": 1.8,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:animatedmen/Male_Suit",
+        "license": "CC0-1.0",
+        "bytes": 300824
+      },
+      {
+        "key": "human_woman",
+        "role": "human",
+        "url": "/models/characters/human_woman.glb",
+        "targetHeight": 1.72,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:animatedwoman/Animated Woman",
+        "license": "CC0-1.0",
+        "bytes": 435284
+      },
+      {
+        "key": "alien_tall",
+        "role": "alien",
+        "url": "/models/characters/alien_tall.glb",
+        "targetHeight": 1.95,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:animatedalien/Alien",
+        "license": "CC0-1.0",
+        "bytes": 484284
+      },
+      {
+        "key": "alien_helmet",
+        "role": "alien-armored",
+        "url": "/models/characters/alien_helmet.glb",
+        "targetHeight": 1.92,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:animatedalien/Alien_Helmet",
+        "license": "CC0-1.0",
+        "bytes": 502396
+      },
+      {
+        "key": "alien_robot",
+        "role": "synth",
+        "url": "/models/characters/alien_robot.glb",
+        "targetHeight": 1.9,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:animatedrobot/Robot",
+        "license": "CC0-1.0",
+        "bytes": 389584
+      }
+    ],
+    "wildlife": [
+      {
+        "key": "wildlife_deer",
+        "role": "quadruped",
+        "url": "/models/wildlife/wildlife_deer.glb",
+        "targetHeight": 1.85,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:cutemonsters/Deer",
+        "license": "CC0-1.0",
+        "bytes": 52340
+      },
+      {
+        "key": "wildlife_mushroom",
+        "role": "hopper",
+        "url": "/models/wildlife/wildlife_mushroom.glb",
+        "targetHeight": 1.55,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:cutemonsters/Mushroom",
+        "license": "CC0-1.0",
+        "bytes": 49948
+      },
+      {
+        "key": "wildlife_dragon",
+        "role": "flyer-large",
+        "url": "/models/wildlife/wildlife_dragon.glb",
+        "targetHeight": 2.9,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:animatedmonster/Dragon",
+        "license": "CC0-1.0",
+        "bytes": 126016
+      },
+      {
+        "key": "wildlife_bat",
+        "role": "flyer-small",
+        "url": "/models/wildlife/wildlife_bat.glb",
+        "targetHeight": 1.6,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:animatedmonster/Bat",
+        "license": "CC0-1.0",
+        "bytes": 110220
+      }
+    ],
+    "alienStructures": [
+      {
+        "key": "hangar_dome",
+        "role": "dome-base",
+        "url": "/models/space/hangar_dome.glb",
+        "targetHeight": 9.5,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:space-kit/hangar_roundGlass",
+        "license": "CC0-1.0",
+        "bytes": 6256
+      },
+      {
+        "key": "hangar_large",
+        "role": "outpost-hall",
+        "url": "/models/space/hangar_large.glb",
+        "targetHeight": 8.5,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:space-kit/hangar_largeA",
+        "license": "CC0-1.0",
+        "bytes": 10096
+      },
+      {
+        "key": "rocket_base",
+        "role": "spire-base",
+        "url": "/models/space/rocket_base.glb",
+        "targetHeight": 12.5,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:space-kit/rocket_baseA",
+        "license": "CC0-1.0",
+        "bytes": 7276
+      }
+    ],
+    "weapons": [
+      {
+        "key": "weapon_sniper",
+        "role": "sniper-rifle",
+        "url": "/models/weapons/weapon_sniper.glb",
+        "targetHeight": 0.92,
+        "yawOffsetRad": 3.141592653589793,
+        "source": "quaternius-glb:scifigun/Sniper rifle",
+        "license": "CC0-1.0",
+        "bytes": 26648
+      },
+      {
+        "key": "weapon_rifle",
+        "role": "plasma-rifle",
+        "url": "/models/weapons/weapon_rifle.glb",
+        "targetHeight": 0.72,
+        "yawOffsetRad": 3.141592653589793,
+        "source": "quaternius-glb:scifigun/Rifle",
+        "license": "CC0-1.0",
+        "bytes": 34352
+      },
+      {
+        "key": "weapon_shotgun",
+        "role": "breacher-shotgun",
+        "url": "/models/weapons/weapon_shotgun.glb",
+        "targetHeight": 0.68,
+        "yawOffsetRad": 3.141592653589793,
+        "source": "quaternius-glb:animatedguns/Shotgun",
+        "license": "CC0-1.0",
+        "bytes": 30524
+      },
+      {
+        "key": "weapon_blaster",
+        "role": "cryo-ray",
+        "url": "/models/weapons/weapon_blaster.glb",
+        "targetHeight": 0.56,
+        "yawOffsetRad": 3.141592653589793,
+        "source": "kenney-glb:blaster-kit/blaster-a",
+        "license": "CC0-1.0",
+        "bytes": 11396
+      },
+      {
+        "key": "weapon_revolver",
+        "role": "hand-cannon",
+        "url": "/models/weapons/weapon_revolver.glb",
+        "targetHeight": 0.44,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:animatedguns/Revolver",
+        "license": "CC0-1.0",
+        "bytes": 51772
+      },
+      {
+        "key": "weapon_lightning",
+        "role": "lightning-arc",
+        "url": "/models/weapons/weapon_lightning.glb",
+        "targetHeight": 0.62,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:scifigun/LightningGun",
+        "license": "CC0-1.0",
+        "bytes": 29588
+      },
+      {
+        "key": "weapon_raygun",
+        "role": "photon-ray",
+        "url": "/models/weapons/weapon_raygun.glb",
+        "targetHeight": 0.48,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:scifigun/Ray Gun",
+        "license": "CC0-1.0",
+        "bytes": 39596
+      },
+      {
+        "key": "weapon_sawedoff",
+        "role": "sawed-off",
+        "url": "/models/weapons/weapon_sawedoff.glb",
+        "targetHeight": 0.54,
+        "yawOffsetRad": 1.5707963267948966,
+        "source": "quaternius-glb:survival/Shotgun_SawedOff",
+        "license": "CC0-1.0",
+        "bytes": 16824
+      },
+      {
+        "key": "weapon_pistol",
+        "role": "sidearm",
+        "url": "/models/weapons/weapon_pistol.glb",
+        "targetHeight": 0.4,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:scifigun/Pistol",
+        "license": "CC0-1.0",
+        "bytes": 20252
+      },
+      {
+        "key": "weapon_longpistol",
+        "role": "orbital-designator",
+        "url": "/models/weapons/weapon_longpistol.glb",
+        "targetHeight": 0.56,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:scifigun/LongPistol",
+        "license": "CC0-1.0",
+        "bytes": 33012
+      },
+      {
+        "key": "weapon_blaster_d",
+        "role": "flamethrower",
+        "url": "/models/weapons/weapon_blaster_d.glb",
+        "targetHeight": 0.62,
+        "yawOffsetRad": 3.141592653589793,
+        "source": "kenney-glb:blaster-kit/blaster-d",
+        "license": "CC0-1.0",
+        "bytes": 11644
+      },
+      {
+        "key": "weapon_blaster_e",
+        "role": "rotary-minigun",
+        "url": "/models/weapons/weapon_blaster_e.glb",
+        "targetHeight": 0.78,
+        "yawOffsetRad": 3.141592653589793,
+        "source": "kenney-glb:blaster-kit/blaster-e",
+        "license": "CC0-1.0",
+        "bytes": 16200
+      },
+      {
+        "key": "weapon_blaster_f",
+        "role": "mini-nuke",
+        "url": "/models/weapons/weapon_blaster_f.glb",
+        "targetHeight": 0.76,
+        "yawOffsetRad": 3.141592653589793,
+        "source": "kenney-glb:blaster-kit/blaster-f",
+        "license": "CC0-1.0",
+        "bytes": 16264
+      },
+      {
+        "key": "weapon_blaster_g",
+        "role": "grenade-launcher",
+        "url": "/models/weapons/weapon_blaster_g.glb",
+        "targetHeight": 0.6,
+        "yawOffsetRad": 3.141592653589793,
+        "source": "kenney-glb:blaster-kit/blaster-g",
+        "license": "CC0-1.0",
+        "bytes": 11360
+      },
+      {
+        "key": "weapon_blaster_m",
+        "role": "vortex-gun",
+        "url": "/models/weapons/weapon_blaster_m.glb",
+        "targetHeight": 0.56,
+        "yawOffsetRad": 3.141592653589793,
+        "source": "kenney-glb:blaster-kit/blaster-m",
+        "license": "CC0-1.0",
+        "bytes": 9532
+      },
+      {
+        "key": "weapon_blaster_p",
+        "role": "cosmic-cannon",
+        "url": "/models/weapons/weapon_blaster_p.glb",
+        "targetHeight": 0.72,
+        "yawOffsetRad": 3.141592653589793,
+        "source": "kenney-glb:blaster-kit/blaster-p",
+        "license": "CC0-1.0",
+        "bytes": 15292
+      },
+      {
+        "key": "weapon_grenade",
+        "role": "sticky-c4",
+        "url": "/models/weapons/weapon_grenade.glb",
+        "targetHeight": 0.24,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:blaster-kit/grenade-a",
+        "license": "CC0-1.0",
+        "bytes": 6816
+      }
+    ]
   }
 }

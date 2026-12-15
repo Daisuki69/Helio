@@ -76,8 +76,7 @@ export function evaluateSurfaceHit(
     state.hp = 0;
     if (
       cryoShattered ||
-      (isExplosive && (damage >= 110 || overkill >= 35)) ||
-      (allowDismember && damage >= 115)
+      (isExplosive && (damage >= 120 || overkill >= 45))
     ) {
       state.gibbed = true;
       gibbed = true;

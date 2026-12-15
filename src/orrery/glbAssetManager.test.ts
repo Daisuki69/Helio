@@ -6,6 +6,7 @@ import {
   findCharacterHeadBone,
   GlbAssetManager,
   normalizeModelTransform,
+  selectCharacterAnimationClips,
 } from './glbAssetManager';
 
 describe('glbAssetManager normalization, bone collapse, and error-resilient caching', () => {
@@ -53,6 +54,58 @@ describe('glbAssetManager normalization, bone collapse, and error-resilient cach
     assert.equal(first, null);
     assert.equal(second, null);
     assert.equal(calls, 1);
+    manager.dispose();
+  });
+
+  it('centers and scales static GLB meshes around origin cleanly via cloneCentered', async () => {
+    const boxMesh = new THREE.Mesh(new THREE.BoxGeometry(2, 4, 2));
+    boxMesh.position.set(3, 5, -2);
+    const mockScene = new THREE.Group();
+    mockScene.add(boxMesh);
+
+    const manager = new GlbAssetManager({
+      customLoad: async () =>
+        ({
+          scene: mockScene,
+          scenes: [mockScene],
+          animations: [],
+          cameras: [],
+          asset: {},
+          parser: {},
+          userData: {},
+        }) as unknown as import('three/examples/jsm/loaders/GLTFLoader.js').GLTF,
+    });
+
+    const centered = await manager.cloneCentered('/models/test_sleeve.glb', 10);
+    assert.ok(centered !== null);
+    centered.updateMatrixWorld(true);
+    const bounds = new THREE.Box3().setFromObject(centered);
+    const size = new THREE.Vector3();
+    const center = new THREE.Vector3();
+    bounds.getSize(size);
+    bounds.getCenter(center);
+    assert.ok(Math.abs(size.y - 10) < 1e-4);
+    assert.ok(center.length() < 1e-4);
+
+    const aligned = await manager.cloneWeaponAligned('/models/test_sleeve.glb', 0.8, 0);
+    assert.ok(aligned !== null);
+    aligned.updateMatrixWorld(true);
+    const aSize = new THREE.Vector3();
+    new THREE.Box3().setFromObject(aligned).getSize(aSize);
+    assert.ok(aSize.z > aSize.y, 'tall gun meshes must auto-rotate along Z barrel axis');
+
+    const inst = await manager.extractInstancedParts('/models/test_sleeve.glb', 6);
+    assert.ok(inst !== null && inst.geometries.length === 1);
+    const clips = selectCharacterAnimationClips([
+      new THREE.AnimationClip('Man_Idle', 1, []),
+      new THREE.AnimationClip('Man_Walk', 1, []),
+      new THREE.AnimationClip('Man_Run', 1, []),
+      new THREE.AnimationClip('Man_Death', 1, []),
+    ]);
+    assert.equal(clips.idle?.name, 'Man_Idle');
+    assert.equal(clips.walk?.name, 'Man_Walk');
+    assert.equal(clips.run?.name, 'Man_Run');
+    assert.equal(clips.death?.name, 'Man_Death');
     manager.dispose();
   });
 });

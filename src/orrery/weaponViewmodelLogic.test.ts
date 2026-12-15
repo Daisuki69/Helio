@@ -11,12 +11,12 @@ import {
 } from './weaponViewmodelLogic';
 
 describe('first-person weapon viewmodel kinematics', () => {
-  it('defines a unique archetype & recoil profile for all 16 orbital and 16 surface weapons', () => {
+  it('defines a unique archetype & recoil profile for all 16 orbital and 20 surface weapons', () => {
     const allIds: AnyActiveWeaponId[] = [
       ...ORBITAL_WEAPONS.map((w) => w.id),
       ...SURFACE_WEAPONS.map((w) => w.id as AnyActiveWeaponId),
     ];
-    assert.equal(allIds.length, 32);
+    assert.equal(allIds.length, 36);
     const archetypes = new Set<string>();
     for (const id of allIds) {
       const profile = getViewmodelProfile(id);
@@ -24,7 +24,7 @@ describe('first-person weapon viewmodel kinematics', () => {
       assert.match(profile.accentHex, /^#[0-9A-Fa-f]{6}$/);
       archetypes.add(profile.archetype);
     }
-    assert.equal(archetypes.size, 32, 'every weapon should have a distinct 3D silhouette archetype');
+    assert.equal(archetypes.size, 36, 'every weapon should have a distinct 3D silhouette archetype');
   });
 
   it('hides cleanly when unarmed and smoothly raises into view when equipping a weapon', () => {

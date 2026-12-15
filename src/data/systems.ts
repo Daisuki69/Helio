@@ -284,7 +284,7 @@ export const STAR_SYSTEMS: StarSystemData[] = [
             inclinationDeg: 5.14,
             color: '#c9c6bf',
             secondaryColor: '#7b7872',
-            initialAngleRad: 1.2,
+            initialAngleRad: 6.08,
           },
         ],
       },

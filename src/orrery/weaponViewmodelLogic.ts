@@ -24,6 +24,10 @@ export type ViewmodelArchetype =
   | 'anti-grav'
   | 'arc-taser'
   | 'mini-nuke'
+  | 'hand-cannon'
+  | 'lightning-rail'
+  | 'photon-ray'
+  | 'sawed-off'
   | 'solar-lance'
   | 'railgun'
   | 'death-beam'
@@ -255,6 +259,46 @@ const PROFILES: Record<AnyActiveWeaponId, ViewmodelRecoilProfile> = {
     flashDuration: 0.14,
     spinBoost: 10,
     idleSpin: 3.2,
+  },
+  'hand-cannon': {
+    archetype: 'hand-cannon',
+    accentHex: '#F59E0B',
+    kickZ: 0.145,
+    kickPitch: 0.28,
+    kickRoll: -0.09,
+    flashDuration: 0.11,
+    spinBoost: 8,
+    idleSpin: 0.2,
+  },
+  'lightning-rail': {
+    archetype: 'lightning-rail',
+    accentHex: '#38BDF8',
+    kickZ: 0.095,
+    kickPitch: 0.14,
+    kickRoll: -0.05,
+    flashDuration: 0.12,
+    spinBoost: 18,
+    idleSpin: 2.6,
+  },
+  'photon-ray': {
+    archetype: 'photon-ray',
+    accentHex: '#10B981',
+    kickZ: 0.035,
+    kickPitch: 0.045,
+    kickRoll: -0.02,
+    flashDuration: 0.075,
+    spinBoost: 10,
+    idleSpin: 2.2,
+  },
+  'sawed-off': {
+    archetype: 'sawed-off',
+    accentHex: '#FB7185',
+    kickZ: 0.175,
+    kickPitch: 0.32,
+    kickRoll: -0.13,
+    flashDuration: 0.13,
+    spinBoost: 0,
+    idleSpin: 0.3,
   },
 
   'solar-lance': {

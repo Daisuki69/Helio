@@ -11,13 +11,24 @@ export interface LoadedGlbTemplate {
   boundsMinY: number;
   boundsHeight: number;
   boundsSize: THREE.Vector3;
+  boundsCenter: THREE.Vector3;
 }
+
+export type CharacterAnimState = 'idle' | 'walk' | 'run' | 'death';
 
 export interface ClonedRiggedGlb {
   root: THREE.Group;
   model: THREE.Object3D;
   mixer: THREE.AnimationMixer | null;
   animations: THREE.AnimationClip[];
+  actions: Partial<Record<CharacterAnimState, THREE.AnimationAction>>;
+  activeState: CharacterAnimState | null;
+  play: (state: CharacterAnimState, loopOnce?: boolean) => void;
+}
+
+export interface ExtractedInstancedParts {
+  geometries: THREE.BufferGeometry[];
+  materials: THREE.Material[];
 }
 
 export interface GlbAssetManagerOptions {
@@ -53,6 +64,29 @@ export function findCharacterHeadBone(boneNames: readonly string[]): string | nu
     }
   }
   return null;
+}
+
+export function selectCharacterAnimationClips(
+  animations: readonly THREE.AnimationClip[]
+): Partial<Record<CharacterAnimState, THREE.AnimationClip>> {
+  const out: Partial<Record<CharacterAnimState, THREE.AnimationClip>> = {};
+  const matchFirst = (patterns: RegExp[]): THREE.AnimationClip | undefined => {
+    for (let p = 0; p < patterns.length; p++) {
+      const rx = patterns[p];
+      for (let i = 0; i < animations.length; i++) {
+        if (rx.test(animations[i].name)) return animations[i];
+      }
+    }
+    return undefined;
+  };
+  out.idle = matchFirst([/\bidle\b/i, /idle/i, /stand/i, /fly/i]);
+  out.walk = matchFirst([/\bwalk\b/i, /walk/i, /flying/i, /fly/i, /hop/i, /gallop/i]);
+  out.run = matchFirst([/\brun\b/i, /run(?!ningjump)/i, /gallop/i, /charge/i, /fast/i, /walk/i]);
+  out.death = matchFirst([/\bdeath\b/i, /death/i, /die/i, /hit/i]);
+  if (!out.idle && animations.length > 0) out.idle = animations[0];
+  if (!out.walk && out.idle) out.walk = out.idle;
+  if (!out.run && out.walk) out.run = out.walk;
+  return out;
 }
 
 export function collapseCharacterHeadBone(root: THREE.Object3D): boolean {
@@ -117,7 +151,9 @@ export class GlbAssetManager {
         scene.updateMatrixWorld(true);
         const box = new THREE.Box3().setFromObject(scene);
         const size = new THREE.Vector3();
+        const center = new THREE.Vector3();
         box.getSize(size);
+        box.getCenter(center);
         const template: LoadedGlbTemplate = {
           url,
           scene,
@@ -125,6 +161,7 @@ export class GlbAssetManager {
           boundsMinY: Number.isFinite(box.min.y) ? box.min.y : 0,
           boundsHeight: Number.isFinite(size.y) ? size.y : 1,
           boundsSize: size,
+          boundsCenter: center,
         };
         if (this.disposed) {
           this.disposeObjectResources(scene);
@@ -158,6 +195,127 @@ export class GlbAssetManager {
     return root;
   }
 
+  public async cloneCentered(
+    url: string,
+    targetMaxDim: number,
+    rotEuler?: THREE.Euler
+  ): Promise<THREE.Group | null> {
+    const tpl = await this.loadTemplate(url);
+    if (!tpl) return null;
+    const root = new THREE.Group();
+    const pivot = new THREE.Group();
+    const cloned = tpl.scene.clone(true);
+    const maxDim = Math.max(1e-4, tpl.boundsSize.x, tpl.boundsSize.y, tpl.boundsSize.z);
+    const scale = Math.max(0.01, targetMaxDim) / maxDim;
+    cloned.scale.setScalar(scale);
+    cloned.position.set(
+      -tpl.boundsCenter.x * scale,
+      -tpl.boundsCenter.y * scale,
+      -tpl.boundsCenter.z * scale
+    );
+    pivot.add(cloned);
+    if (rotEuler) {
+      pivot.rotation.copy(rotEuler);
+    }
+    root.add(pivot);
+    return root;
+  }
+
+  public async cloneStaticWithFootprint(
+    url: string,
+    targetHeight: number,
+    targetWidth?: number,
+    targetDepth?: number
+  ): Promise<THREE.Group | null> {
+    const tpl = await this.loadTemplate(url);
+    if (!tpl) return null;
+    const root = new THREE.Group();
+    const cloned = tpl.scene.clone(true);
+    const norm = normalizeModelTransform(tpl.boundsMinY, tpl.boundsHeight, targetHeight);
+    const sx =
+      targetWidth && tpl.boundsSize.x > 1e-4 ? targetWidth / tpl.boundsSize.x : norm.scale;
+    const sz =
+      targetDepth && tpl.boundsSize.z > 1e-4 ? targetDepth / tpl.boundsSize.z : norm.scale;
+    cloned.scale.set(sx, norm.scale, sz);
+    cloned.position.set(
+      -tpl.boundsCenter.x * sx,
+      norm.offsetY,
+      -tpl.boundsCenter.z * sz
+    );
+    root.add(cloned);
+    return root;
+  }
+
+  public async cloneWeaponAligned(
+    url: string,
+    targetLength: number,
+    yawOffsetRad = Math.PI
+  ): Promise<THREE.Group | null> {
+    const tpl = await this.loadTemplate(url);
+    if (!tpl) return null;
+    const root = new THREE.Group();
+    const pivot = new THREE.Group();
+    const cloned = tpl.scene.clone(true);
+    const sx = tpl.boundsSize.x;
+    const sy = tpl.boundsSize.y;
+    const sz = tpl.boundsSize.z;
+    const maxDim = Math.max(1e-4, sx, sy, sz);
+    const scale = Math.max(0.05, targetLength) / maxDim;
+    cloned.scale.setScalar(scale);
+    cloned.position.set(
+      -tpl.boundsCenter.x * scale,
+      -tpl.boundsCenter.y * scale,
+      -tpl.boundsCenter.z * scale
+    );
+    pivot.add(cloned);
+    if (sy > sz * 1.45 && sy >= sx) {
+      pivot.rotation.x = -Math.PI * 0.5;
+    } else if (sx > sz * 1.45 && sx >= sy) {
+      pivot.rotation.y = Math.PI * 0.5;
+    }
+    const outer = new THREE.Group();
+    outer.add(pivot);
+    outer.rotation.y = yawOffsetRad;
+    root.add(outer);
+    return root;
+  }
+
+  public async extractInstancedParts(
+    url: string,
+    targetHeight: number,
+    maxParts = 4
+  ): Promise<ExtractedInstancedParts | null> {
+    const tpl = await this.loadTemplate(url);
+    if (!tpl) return null;
+    const norm = normalizeModelTransform(tpl.boundsMinY, tpl.boundsHeight, targetHeight);
+    tpl.scene.updateMatrixWorld(true);
+    const normMat = new THREE.Matrix4().compose(
+      new THREE.Vector3(-tpl.boundsCenter.x * norm.scale, norm.offsetY, -tpl.boundsCenter.z * norm.scale),
+      new THREE.Quaternion(),
+      new THREE.Vector3(norm.scale, norm.scale, norm.scale)
+    );
+    const geometries: THREE.BufferGeometry[] = [];
+    const materials: THREE.Material[] = [];
+    tpl.scene.traverse((obj) => {
+      if (geometries.length >= maxParts) return;
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.geometry) return;
+      const geo = mesh.geometry.clone();
+      geo.applyMatrix4(mesh.matrixWorld);
+      geo.applyMatrix4(normMat);
+      geo.computeBoundingSphere();
+      const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+      if (!mat) {
+        geo.dispose();
+        return;
+      }
+      geometries.push(geo);
+      materials.push(mat);
+    });
+    if (geometries.length === 0) return null;
+    return { geometries, materials };
+  }
+
   public async cloneRigged(url: string, targetHeight: number): Promise<ClonedRiggedGlb | null> {
     const tpl = await this.loadTemplate(url);
     if (!tpl) return null;
@@ -165,15 +323,55 @@ export class GlbAssetManager {
     const model = SkeletonUtils.clone(tpl.scene);
     const norm = normalizeModelTransform(tpl.boundsMinY, tpl.boundsHeight, targetHeight);
     model.scale.setScalar(norm.scale);
-    model.position.y = norm.offsetY;
+    model.position.set(
+      -tpl.boundsCenter.x * norm.scale,
+      norm.offsetY,
+      -tpl.boundsCenter.z * norm.scale
+    );
     root.add(model);
     const mixer = tpl.animations.length > 0 ? new THREE.AnimationMixer(model) : null;
-    return {
+    const actions: Partial<Record<CharacterAnimState, THREE.AnimationAction>> = {};
+    if (mixer) {
+      const clips = selectCharacterAnimationClips(tpl.animations);
+      for (const state of ['idle', 'walk', 'run', 'death'] as const) {
+        const clip = clips[state];
+        if (clip) {
+          actions[state] = mixer.clipAction(clip);
+        }
+      }
+    }
+    const handle: ClonedRiggedGlb = {
       root,
       model,
       mixer,
       animations: tpl.animations,
+      actions,
+      activeState: null,
+      play(state: CharacterAnimState, loopOnce = false) {
+        if (handle.activeState === state) return;
+        const next = handle.actions[state];
+        if (!next) return;
+        const prev = handle.activeState ? handle.actions[handle.activeState] : undefined;
+        next.reset();
+        if (loopOnce) {
+          next.setLoop(THREE.LoopOnce, 1);
+          next.clampWhenFinished = true;
+        } else {
+          next.setLoop(THREE.LoopRepeat, Infinity);
+          next.clampWhenFinished = false;
+        }
+        next.fadeIn(0.16);
+        next.play();
+        if (prev && prev !== next) {
+          prev.fadeOut(0.16);
+        }
+        handle.activeState = state;
+      },
     };
+    if (handle.actions.idle) {
+      handle.play('idle');
+    }
+    return handle;
   }
 
   private disposeObjectResources(root: THREE.Object3D): void {

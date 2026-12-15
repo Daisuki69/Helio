@@ -261,18 +261,31 @@ export class SurfaceWeaponFx {
     this.antiGravFields.push(field);
   }
 
-  public spawnCryoBeam(origin: THREE.Vector3, endPoint: THREE.Vector3): void {
+  public spawnColoredBeam(
+    origin: THREE.Vector3,
+    endPoint: THREE.Vector3,
+    sheathHex: number,
+    coreHex = 0xffffff,
+    widthScale = 1,
+    duration = 0.22
+  ): void {
     const beam = this.pools.beams.acquire();
+    beam.coreMat.color.setHex(coreHex);
+    beam.sheathMat.color.setHex(sheathHex);
     _dir.subVectors(endPoint, origin);
     const len = Math.max(0.1, _dir.length());
     _mid.addVectors(origin, endPoint).multiplyScalar(0.5);
     beam.mesh.position.copy(_mid);
     _dir.divideScalar(len);
     beam.mesh.quaternion.setFromUnitVectors(_up, _dir);
-    beam.mesh.scale.set(1, len, 1);
-    beam.duration = 0.19;
+    beam.mesh.scale.set(widthScale, len, widthScale);
+    beam.duration = duration;
     this.scene.add(beam.mesh);
     this.beams.push(beam);
+  }
+
+  public spawnCryoBeam(origin: THREE.Vector3, endPoint: THREE.Vector3): void {
+    this.spawnColoredBeam(origin, endPoint, 0x22d3ee, 0xe0f2fe, 1, 0.19);
   }
 
   public spawnVortexOrb(
@@ -497,7 +510,13 @@ export class SurfaceWeaponFx {
     this.bloodBursts.push(b);
   }
 
-  public spawnBloodPool(x: number, y: number, z: number, targetScale = 1.05): void {
+  public spawnBloodPool(
+    x: number,
+    y: number,
+    z: number,
+    targetScale = 1.05,
+    colorHex = 0x5c070f
+  ): void {
     if (this.bloodPools.length >= 48) {
       const old = this.bloodPools.shift()!;
       this.pools.bloodPools.release(old);
@@ -508,6 +527,7 @@ export class SurfaceWeaponFx {
     p.z = z;
     p.rotY = Math.random() * Math.PI * 2;
     p.targetScale = targetScale * (0.85 + Math.random() * 0.35);
+    p.colorHex = colorHex;
     this.bloodPools.push(p);
   }
 
@@ -1099,9 +1119,14 @@ export class SurfaceWeaponFx {
       _dummy.scale.set(s, 1, s * 0.88);
       _dummy.updateMatrix();
       bpBatch.setMatrixAt(i, _dummy.matrix);
+      _instColor.setHex(p.colorHex);
+      bpBatch.setColorAt(i, _instColor);
     }
     bpBatch.count = this.bloodPools.length;
-    if (this.bloodPools.length > 0) bpBatch.instanceMatrix.needsUpdate = true;
+    if (this.bloodPools.length > 0) {
+      bpBatch.instanceMatrix.needsUpdate = true;
+      if (bpBatch.instanceColor) bpBatch.instanceColor.needsUpdate = true;
+    }
 
     const dbBatch = this.pools.debrisBatch;
     for (let i = this.debrisChunks.length - 1; i >= 0; i--) {

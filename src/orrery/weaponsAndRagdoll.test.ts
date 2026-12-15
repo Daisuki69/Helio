@@ -24,17 +24,21 @@ import {
 } from './weaponsAndRagdoll';
 
 describe('orbital weapons, planet destruction, and black hole physics', () => {
-  it('exposes 16 deduplicated orbital weapons (4 categories x 4) and 16 categorized surface weapons (4 x 4)', () => {
+  it('exposes 16 deduplicated orbital weapons (4 categories x 4) and 20 categorized surface weapons (5 x 4)', () => {
     assert.equal(ORBITAL_WEAPON_CATEGORIES.length, 4);
     assert.equal(ORBITAL_WEAPONS.length, 16);
-    assert.equal(SURFACE_WEAPON_CATEGORIES.length, 4);
-    assert.equal(SURFACE_WEAPONS.length, 16);
+    assert.equal(SURFACE_WEAPON_CATEGORIES.length, 5);
+    assert.equal(SURFACE_WEAPONS.length, 20);
     for (const cat of ORBITAL_WEAPON_CATEGORIES) {
       assert.equal(getOrbitalWeaponsByCategory(cat.id).length, 4);
     }
     for (const cat of SURFACE_WEAPON_CATEGORIES) {
       assert.equal(getSurfaceWeaponsByCategory(cat.id).length, 4);
     }
+    assert.equal(getSurfaceWeapon('hand-cannon')?.category, 'special');
+    assert.equal(getSurfaceWeapon('lightning-rail')?.category, 'special');
+    assert.equal(getSurfaceWeapon('photon-ray')?.category, 'special');
+    assert.equal(getSurfaceWeapon('sawed-off')?.category, 'special');
     assert.equal(getOrbitalWeapon('mirv-nukes').continuous, true);
     assert.equal(getOrbitalWeapon('invasion-fleet').category, 'warfare');
     assert.equal(getOrbitalWeapon('cryo-ray').continuous, true);

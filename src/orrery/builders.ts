@@ -1,5 +1,7 @@
 import * as THREE from 'three';
+import assetManifest from '../data/assetManifest.json';
 import type { BeltConfig, MoonData, PlanetData, StarData, StarSystemData } from '../data/systems';
+import { sharedGlbAssetManager } from './glbAssetManager';
 import { buildOrbitCurvePoints } from './kepler';
 import {
   generateDickPlanetTextures,
@@ -1778,6 +1780,47 @@ export function buildVaginaMoonAssembly(
     hoodGeo,
     pearlGeo
   );
+
+  const vaginaCfg = assetManifest.vaginaMoon;
+  if (vaginaCfg && vaginaCfg.ready && typeof vaginaCfg.url === 'string' && vaginaCfg.url.length > 0) {
+    let assemblyDisposed = false;
+    disposables.push({
+      dispose: () => {
+        assemblyDisposed = true;
+      },
+    });
+    const rot = vaginaCfg.rotDeg ?? [0, 0, 0];
+    const euler = new THREE.Euler(
+      THREE.MathUtils.degToRad(rot[0] ?? 0),
+      THREE.MathUtils.degToRad(rot[1] ?? 0),
+      THREE.MathUtils.degToRad(rot[2] ?? 0)
+    );
+    const targetDim = r * (vaginaCfg.scaleMul ?? 2.48);
+    void sharedGlbAssetManager.cloneCentered(vaginaCfg.url, targetDim, euler).then((glbGroup) => {
+      if (!glbGroup || assemblyDisposed) return;
+      glbGroup.position.z = r * (vaginaCfg.zOffsetRatio ?? 0);
+      glbGroup.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        mesh.castShadow = fog && !isSoftwareGl;
+        mesh.receiveShadow = fog && !isSoftwareGl;
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (let i = 0; i < mats.length; i++) {
+          const mat = mats[i] as THREE.MeshStandardMaterial;
+          if (!mat) continue;
+          mat.fog = fog;
+          mat.side = THREE.DoubleSide;
+          mat.needsUpdate = true;
+        }
+      });
+      for (let i = 0; i < group.children.length; i++) {
+        group.children[i].visible = false;
+      }
+      group.add(glbGroup);
+      group.userData.glbActive = true;
+      group.userData.glbRoot = glbGroup;
+    });
+  }
 
   return {
     group,

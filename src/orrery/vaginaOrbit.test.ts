@@ -30,11 +30,23 @@ describe('VaginaOrbitSimulator coaxial non-clipping docking and engulfment', () 
       sim.evaluateAt(day, pose);
       const radial = Math.hypot(pose.position.x, pose.position.z);
       if (pose.position.y < minY) minY = pose.position.y;
-      if (pose.position.y < 2.25) {
+      if (pose.position.y < 2.54) {
         if (radial > maxOverlapRadial) maxOverlapRadial = radial;
         assert.ok(
           radial <= 0.08,
           `lateral offset ${radial.toFixed(3)} exceeded 0.08 while overlapping tip at y=${pose.position.y.toFixed(3)} (day=${day.toFixed(2)})`
+        );
+      }
+      if (typeof pose.rimClearance === 'number' && pose.rimClearance < -0.08) {
+        assert.ok(
+          pose.engulfmentFactor >= 0.95,
+          `expected full engulfment when rimClearance=${pose.rimClearance.toFixed(3)} < -0.08, got ${pose.engulfmentFactor.toFixed(3)}`
+        );
+      }
+      if (typeof pose.rimClearance === 'number' && pose.rimClearance > 0.15) {
+        assert.ok(
+          pose.engulfmentFactor <= 0.2,
+          `expected low engulfment before rim reaches tip (rimClearance=${pose.rimClearance.toFixed(3)}), got ${pose.engulfmentFactor.toFixed(3)}`
         );
       }
       if (pose.engulfmentFactor > maxEngulfment) maxEngulfment = pose.engulfmentFactor;

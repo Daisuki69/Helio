@@ -8,6 +8,8 @@
  */
 
 import * as THREE from 'three';
+import assetManifest from '../data/assetManifest.json';
+import { sharedGlbAssetManager } from './glbAssetManager';
 import {
   createViewmodelKinematicsState,
   equipViewmodelWeapon,
@@ -744,7 +746,9 @@ export class FirstPersonWeaponViewmodel {
 
   private buildWeaponRig(id: AnyActiveWeaponId): BuiltWeaponRig {
     const profile = getViewmodelProfile(id);
+    const wrapper = new THREE.Group();
     const root = new THREE.Group();
+    wrapper.add(root);
     const accentColor = new THREE.Color(profile.accentHex);
 
     const accentMat = this.track(
@@ -761,11 +765,110 @@ export class FirstPersonWeaponViewmodel {
     let spinGroup: THREE.Object3D | undefined;
     let counterSpinGroup: THREE.Object3D | undefined;
 
-    // Attach hand/forearm (open palm for Repulsor gauntlet, standard grip for all guns/tools)
-    root.add(this.buildHandRig(accentMat, id === 'force-shove'));
+    wrapper.add(this.buildHandRig(accentMat, id === 'force-shove'));
 
     if (id !== 'force-shove') {
       this.buildGripBase(root, accentMat);
+    }
+
+    const weaponGlbMap: Record<
+      string,
+      { url: string; length: number; yaw: number; offsetY: number; offsetZ: number; tint?: number }
+    > = {};
+    const byKey = new Map<string, { url: string; yawOffsetRad?: number }>();
+    const manifestWeapons = assetManifest.categories?.weapons ?? [];
+    for (let i = 0; i < manifestWeapons.length; i++) {
+      const w = manifestWeapons[i];
+      byKey.set(w.key, w);
+    }
+    const mapGlb = (
+      weaponId: string,
+      assetKey: string,
+      length: number,
+      yaw: number,
+      offsetY: number,
+      offsetZ: number,
+      tint?: number
+    ) => {
+      const entry = byKey.get(assetKey);
+      if (entry) {
+        weaponGlbMap[weaponId] = { url: entry.url, length, yaw, offsetY, offsetZ, tint };
+      }
+    };
+
+    mapGlb('sniper-rifle', 'weapon_sniper', 0.78, 0, -0.015, -0.22);
+    mapGlb('pulse-blaster', 'weapon_rifle', 0.62, 0, -0.015, -0.18);
+    mapGlb('scatter-shot', 'weapon_shotgun', 0.62, 0, -0.015, -0.18);
+    mapGlb('hand-cannon', 'weapon_revolver', 0.44, 0, -0.01, -0.15);
+    mapGlb('lightning-rail', 'weapon_lightning', 0.62, 0, -0.01, -0.2, 0x38bdf8);
+    mapGlb('photon-ray', 'weapon_raygun', 0.48, 0, -0.01, -0.17, 0x10b981);
+    mapGlb('sawed-off', 'weapon_sawedoff', 0.54, Math.PI, -0.015, -0.18);
+    mapGlb('flamethrower', 'weapon_blaster_d', 0.62, Math.PI, -0.015, -0.2, 0xf97316);
+    mapGlb('rotary-minigun', 'weapon_blaster_e', 0.76, Math.PI, -0.025, -0.24, 0x38bdf8);
+    mapGlb('mini-nuke', 'weapon_blaster_f', 0.74, Math.PI, -0.02, -0.24, 0xfacc15);
+    mapGlb('grenade-launcher', 'weapon_blaster_g', 0.58, Math.PI, -0.015, -0.2, 0x22c55e);
+    mapGlb('orbital-strike', 'weapon_longpistol', 0.52, 0, -0.01, -0.18, 0xec4899);
+    mapGlb('vortex-gun', 'weapon_blaster_m', 0.56, Math.PI, -0.01, -0.19, 0xa855f7);
+    mapGlb('cryo-beam', 'weapon_blaster', 0.5, Math.PI, -0.01, -0.17, 0x38bdf8);
+    mapGlb('arc-taser', 'weapon_pistol', 0.44, 0, -0.01, -0.16, 0xfacc15);
+    mapGlb('bounce-cannon', 'weapon_blaster', 0.52, Math.PI, -0.01, -0.18, 0x22d3ee);
+    mapGlb('grapple-hook', 'weapon_pistol', 0.44, 0, -0.01, -0.16, 0x2dd4bf);
+    mapGlb('anti-grav', 'weapon_blaster_m', 0.52, Math.PI, -0.01, -0.18, 0x34d399);
+    mapGlb('sticky-c4', 'weapon_grenade', 0.22, 0, 0.01, -0.14, 0xef4444);
+
+    mapGlb('solar-lance', 'weapon_blaster_p', 0.72, Math.PI, -0.015, -0.23, 0xf59e0b);
+    mapGlb('railgun', 'weapon_sniper', 0.82, 0, -0.015, -0.24, 0x38bdf8);
+    mapGlb('death-beam', 'weapon_blaster_f', 0.78, Math.PI, -0.02, -0.25, 0x84cc16);
+    mapGlb('solar-flare', 'weapon_raygun', 0.54, 0, -0.01, -0.19, 0xf97316);
+    mapGlb('meteor-barrage', 'weapon_blaster_g', 0.64, Math.PI, -0.015, -0.22, 0xf97316);
+    mapGlb('moon-throw', 'weapon_blaster_e', 0.74, Math.PI, -0.02, -0.24, 0x94a3b8);
+    mapGlb('black-hole', 'weapon_blaster_m', 0.62, Math.PI, -0.01, -0.21, 0xa855f7);
+    mapGlb('wormhole-rift', 'weapon_blaster_m', 0.6, Math.PI, -0.01, -0.2, 0xc084fc);
+    mapGlb('mirv-nukes', 'weapon_blaster_f', 0.74, Math.PI, -0.02, -0.24, 0xfde047);
+    mapGlb('invasion-fleet', 'weapon_longpistol', 0.56, 0, -0.01, -0.19, 0x60a5fa);
+    mapGlb('nova-bomb', 'weapon_blaster_p', 0.74, Math.PI, -0.02, -0.24, 0xfb7185);
+    mapGlb('lightning-storm', 'weapon_lightning', 0.66, 0, -0.01, -0.21, 0x38bdf8);
+    mapGlb('cryo-ray', 'weapon_blaster', 0.58, Math.PI, -0.01, -0.19, 0x67e8f9);
+    mapGlb('terra-shield', 'weapon_raygun', 0.52, 0, -0.01, -0.18, 0x14b8a6);
+    mapGlb('space-worm', 'weapon_blaster_d', 0.66, Math.PI, -0.015, -0.22, 0xa3e635);
+    mapGlb('grey-goo', 'weapon_blaster_g', 0.6, Math.PI, -0.015, -0.2, 0x94a3b8);
+
+    const glbSpec = weaponGlbMap[id];
+    if (glbSpec && this.mode === 'surface') {
+      let rigDisposed = false;
+      this.disposables.push({
+        dispose: () => {
+          rigDisposed = true;
+        },
+      });
+      void sharedGlbAssetManager
+        .cloneWeaponAligned(glbSpec.url, glbSpec.length, glbSpec.yaw)
+        .then((glbGun) => {
+          if (!glbGun || rigDisposed) return;
+          glbGun.position.set(0, glbSpec.offsetY, glbSpec.offsetZ);
+          if (glbSpec.tint !== undefined) {
+            const tintCol = new THREE.Color(glbSpec.tint);
+            glbGun.traverse((obj) => {
+              const m = obj as THREE.Mesh;
+              if (!m.isMesh || !m.material) return;
+              const mats = Array.isArray(m.material) ? m.material : [m.material];
+              for (let k = 0; k < mats.length; k++) {
+                const sm = mats[k] as THREE.MeshStandardMaterial;
+                if (sm && sm.color) {
+                  const clonedMat = sm.clone();
+                  clonedMat.color.lerp(tintCol, 0.32);
+                  clonedMat.emissive = tintCol.clone();
+                  clonedMat.emissiveIntensity = 0.22;
+                  if (Array.isArray(m.material)) m.material[k] = clonedMat;
+                  else m.material = clonedMat;
+                  this.disposables.push(clonedMat);
+                }
+              }
+            });
+          }
+          root.visible = false;
+          wrapper.add(glbGun);
+        });
     }
 
     switch (id) {
@@ -1701,14 +1804,14 @@ export class FirstPersonWeaponViewmodel {
       }
     }
 
-    root.add(muzzleAnchor);
+    wrapper.add(muzzleAnchor);
 
     const flash = this.buildMuzzleFlash(profile.accentHex);
     muzzleAnchor.add(flash.group);
     muzzleAnchor.add(flash.light);
 
     return {
-      root,
+      root: wrapper,
       muzzleAnchor,
       spinGroup,
       counterSpinGroup,

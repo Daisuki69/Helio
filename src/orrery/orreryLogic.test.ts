@@ -49,7 +49,7 @@ describe('shared math and formatting helpers', () => {
   });
 
   it('round-trips logarithmic time-scale slider mapping and formats rates', () => {
-    for (const speed of [0.05, 0.5, 1, 12, 60, 365]) {
+    for (const speed of [1 / 1440, 15 / 1440, 0.05, 0.5, 1, 12, 60, 365]) {
       const slider = speedToSlider(speed);
       const back = sliderToSpeed(slider);
       assert.ok(Math.abs(back - speed) / speed < 1e-6);
@@ -57,6 +57,7 @@ describe('shared math and formatting helpers', () => {
     assert.equal(formatTimeScale(365.25), '1.0 yr/s');
     assert.equal(formatTimeScale(-12), '-12 d/s');
     assert.equal(formatTimeScale(0.5), '12.0 hr/s');
+    assert.equal(formatTimeScale(15 / 1440), '15 min/s');
   });
 });
 
