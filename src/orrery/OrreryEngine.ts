@@ -3961,11 +3961,11 @@ export class OrreryEngine {
         if (_moveInput.lengthSq() > 0) {
           if (_moveInput.lengthSq() > 1) _moveInput.normalize();
           const boost =
-            this.pressedKeys.has('ShiftLeft') || this.pressedKeys.has('ShiftRight') ? 2.6 : 1.0;
+            this.pressedKeys.has('ShiftLeft') || this.pressedKeys.has('ShiftRight') ? 1.0 : 1.0;
           const ramp = computeSpaceFlightRamp(this.wasdHoldSec);
           const clearance = this.getNearestSurfaceClearance();
-          const baseSpeed = THREE.MathUtils.clamp(clearance * 0.95, 0.5, 960);
-          const flySpeed = Math.min(9600, baseSpeed * boost * ramp);
+          const baseSpeed = THREE.MathUtils.clamp(clearance * 0.2, 0.5, 140);
+          const flySpeed = Math.min(280, baseSpeed * boost * ramp);
           const accel = 1 - Math.exp(-9.5 * dt);
           this.cameraVelocity.lerp(_moveInput.multiplyScalar(flySpeed), accel);
         }

@@ -161,5 +161,5 @@ export function computeStarApproachMetrics(
 
 export function computeSpaceFlightRamp(holdSeconds: number): number {
   if (!Number.isFinite(holdSeconds) || holdSeconds <= 0) return 1;
-  return 1 + Math.min(4.0, Math.pow(holdSeconds, 3.0) * 0.008);
+  return 1 + Math.min(1.0, Math.pow(holdSeconds, 3.0) * 0.005);
 }
