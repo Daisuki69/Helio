@@ -153,12 +153,17 @@ import {
   applyVortexPullToNpc,
   computeNpcBumpImpulse,
   createNpcPhysicsState,
+  getOrbitalWeapon,
+  getOrbitalWeaponsByCategory,
   getSurfaceWeapon,
   getSurfaceWeaponsByCategory,
+  ORBITAL_WEAPON_CATEGORIES,
   stepNpcPhysics,
   SURFACE_WEAPON_CATEGORIES,
   triggerNpcRagdoll,
   type NpcPhysicsState,
+  type OrbitalWeaponCategoryId,
+  type OrbitalWeaponId,
   type SurfaceWeaponCategoryId,
   type SurfaceWeaponId,
 } from './weaponsAndRagdoll';
@@ -206,6 +211,13 @@ export interface SurfaceTimeHudState {
   planetDestroyedCause: string;
 }
 
+export interface SurfaceCosmicFeedback {
+  label: string;
+  hpRatio: number;
+  destroyed: boolean;
+  accentHex: string;
+}
+
 export interface SurfaceOrbitalLiveBridge {
   stepForSurface: (
     deltaSec: number,
@@ -213,6 +225,23 @@ export interface SurfaceOrbitalLiveBridge {
     surfaceSimDaysDelta: number
   ) => SurfaceOrbitalLiveSnapshot | null;
   getSimDays: () => number;
+  strikeCosmicTarget?: (
+    planetId: string,
+    targetKind: 'sun' | 'moon' | 'space' | 'planet',
+    moonId: string | null,
+    weaponId: OrbitalWeaponId,
+    damage: number,
+    accentHex: string,
+    dirX?: number,
+    dirY?: number,
+    dirZ?: number
+  ) => {
+    hit: boolean;
+    targetName: string;
+    hpRatio: number;
+    destroyed: boolean;
+    starPhase?: string;
+  };
 }
 
 export interface SurfaceWorldCallbacks {
@@ -221,6 +250,10 @@ export interface SurfaceWorldCallbacks {
   onPointerLockChange?: (locked: boolean) => void;
   onWeaponSelect?: (weaponId: SurfaceWeaponId) => void;
   onCategorySelect?: (categoryId: SurfaceWeaponCategoryId) => void;
+  onCosmicWeaponSelect?: (weaponId: OrbitalWeaponId | null) => void;
+  onCosmicCategorySelect?: (categoryId: OrbitalWeaponCategoryId) => void;
+  onArsenalModeToggle?: () => void;
+  onCosmicStrikeFeedback?: (feedback: SurfaceCosmicFeedback) => void;
   onHitFeedback?: (kind: 'body' | 'headshot' | 'kill') => void;
   onColonyStatsChange?: (stats: SurfaceColonyStats) => void;
   onRepulsorChargeChange?: (charge: number) => void;
@@ -929,6 +962,9 @@ export class SurfaceWorldEngine {
   private prevVmPitch = -0.04;
   private activeCategory: SurfaceWeaponCategoryId = 'guns';
   private activeWeapon: SurfaceWeaponId = 'none';
+  private arsenalMode: 'ground' | 'cosmic' = 'ground';
+  private activeCosmicCategory: OrbitalWeaponCategoryId = 'energy';
+  private activeCosmicWeapon: OrbitalWeaponId | null = null;
   private plazaRingMesh: THREE.Mesh | null = null;
   private nearbyColliderScratch: SurfaceCylinderCollider[] = [];
   private destructibles: DestructibleStructure[] = [];
@@ -5103,12 +5139,64 @@ export class SurfaceWorldEngine {
     this.syncDataset();
   }
 
+  private hasAnyWeaponEquipped(): boolean {
+    return this.activeWeapon !== 'none' || this.activeCosmicWeapon !== null;
+  }
+
+  public setArsenalMode(mode: 'ground' | 'cosmic'): void {
+    this.arsenalMode = mode;
+  }
+
   public setSurfaceCategory(categoryId: SurfaceWeaponCategoryId): void {
     this.activeCategory = categoryId;
   }
 
+  public setCosmicCategory(categoryId: OrbitalWeaponCategoryId): void {
+    this.activeCosmicCategory = categoryId;
+  }
+
+  public setCosmicWeapon(weaponId: OrbitalWeaponId | null): void {
+    this.activeCosmicWeapon = weaponId;
+    if (weaponId !== null) {
+      this.arsenalMode = 'cosmic';
+      this.activeWeapon = 'none';
+      this.setSniperScoped(false);
+      if (this.repulsorCharging) {
+        this.repulsorCharging = false;
+        this.repulsorChargeSec = 0;
+        if (this.lastReportedRepulsorCharge !== 0) {
+          this.lastReportedRepulsorCharge = 0;
+          this.callbacks.onRepulsorChargeChange?.(0);
+        }
+      }
+      this.activeCosmicCategory = getOrbitalWeapon(weaponId).category;
+      this.weaponViewmodel?.setWeapon(weaponId);
+      this.container.dataset.weaponViewmodel = weaponId;
+      this.container.dataset.viewmodelReady = 'false';
+      if (this.renderer?.domElement) {
+        this.renderer.domElement.style.cursor = 'crosshair';
+      }
+      return;
+    }
+    if (this.activeWeapon === 'none') {
+      this.weaponViewmodel?.setWeapon(null);
+      this.container.dataset.weaponViewmodel = 'none';
+      this.container.dataset.viewmodelReady = 'false';
+      this.isMouseFiring = false;
+      this.isButtonFiring = false;
+      this.isKeyFiring = false;
+      if (this.renderer?.domElement) {
+        this.renderer.domElement.style.cursor = 'grab';
+      }
+    }
+  }
+
   public setSurfaceWeapon(weaponId: SurfaceWeaponId): void {
     this.activeWeapon = weaponId;
+    if (weaponId !== 'none') {
+      this.arsenalMode = 'ground';
+      this.activeCosmicWeapon = null;
+    }
     if (weaponId !== 'sniper-rifle') {
       this.setSniperScoped(false);
     }
@@ -5124,10 +5212,12 @@ export class SurfaceWorldEngine {
       const spec = getSurfaceWeapon(weaponId);
       if (spec) this.activeCategory = spec.category;
     }
-    this.weaponViewmodel?.setWeapon(weaponId === 'none' ? null : weaponId);
-    this.container.dataset.weaponViewmodel = weaponId;
-    this.container.dataset.viewmodelReady = 'false';
-    if (weaponId === 'none') {
+    if (weaponId !== 'none' || this.activeCosmicWeapon === null) {
+      this.weaponViewmodel?.setWeapon(weaponId === 'none' ? null : weaponId);
+      this.container.dataset.weaponViewmodel = weaponId;
+      this.container.dataset.viewmodelReady = 'false';
+    }
+    if (!this.hasAnyWeaponEquipped()) {
       this.isMouseFiring = false;
       this.isButtonFiring = false;
       this.isKeyFiring = false;
@@ -5137,7 +5227,7 @@ export class SurfaceWorldEngine {
       this.weaponFx?.setGrappleTether(false);
     }
     if (this.renderer?.domElement) {
-      this.renderer.domElement.style.cursor = weaponId === 'none' ? 'grab' : 'crosshair';
+      this.renderer.domElement.style.cursor = this.hasAnyWeaponEquipped() ? 'crosshair' : 'grab';
     }
   }
 
@@ -5153,7 +5243,7 @@ export class SurfaceWorldEngine {
       }
       return;
     }
-    if (held && this.activeWeapon !== 'none') {
+    if (held && this.hasAnyWeaponEquipped()) {
       this.fireActiveWeapon(false);
     }
   }
@@ -5305,7 +5395,424 @@ export class SurfaceWorldEngine {
     this.syncDataset();
   }
 
+  private castSkyTargetHit(dir: THREE.Vector3): {
+    kind: 'sun' | 'moon';
+    moonId: string | null;
+    name: string;
+    dirX: number;
+    dirY: number;
+    dirZ: number;
+  } | null {
+    let bestDot = -1;
+    let bestHit: {
+      kind: 'sun' | 'moon';
+      moonId: string | null;
+      name: string;
+      dirX: number;
+      dirY: number;
+      dirZ: number;
+    } | null = null;
+
+    if (this.sunMesh && this.sunMesh.visible) {
+      const sLen = this.sunMesh.position.length();
+      if (sLen > 1) {
+        const sx = this.sunMesh.position.x / sLen;
+        const sy = this.sunMesh.position.y / sLen;
+        const sz = this.sunMesh.position.z / sLen;
+        const dot = dir.x * sx + dir.y * sy + dir.z * sz;
+        if (dot >= 0.988) {
+          bestDot = dot;
+          bestHit = {
+            kind: 'sun',
+            moonId: null,
+            name: this.star.name,
+            dirX: sx,
+            dirY: sy,
+            dirZ: sz,
+          };
+        }
+      }
+    }
+
+    for (let i = 0; i < this.skyMoonEntries.length; i++) {
+      const entry = this.skyMoonEntries[i];
+      if (!entry.obj.visible) continue;
+      const mLen = entry.obj.position.length();
+      if (mLen < 1) continue;
+      const mx = entry.obj.position.x / mLen;
+      const my = entry.obj.position.y / mLen;
+      const mz = entry.obj.position.z / mLen;
+      const dot = dir.x * mx + dir.y * my + dir.z * mz;
+      const radiusEst =
+        entry.moon.shapeVariant === 'vagina'
+          ? entry.baseScale * 36
+          : Math.max(42, entry.obj.scale.x * 2.1);
+      const coneAng = THREE.MathUtils.clamp(
+        Math.atan2(radiusEst, Math.max(30, mLen)),
+        0.095,
+        entry.moon.shapeVariant === 'vagina' ? 0.52 : 0.24
+      );
+      if (dot >= Math.cos(coneAng) && dot > bestDot) {
+        bestDot = dot;
+        bestHit = {
+          kind: 'moon',
+          moonId: entry.id,
+          name: entry.moon.name,
+          dirX: mx,
+          dirY: my,
+          dirZ: mz,
+        };
+      }
+    }
+
+    return bestHit;
+  }
+
+  private dispatchCosmicSkyHit(
+    skyHit: {
+      kind: 'sun' | 'moon';
+      moonId: string | null;
+      name: string;
+      dirX: number;
+      dirY: number;
+      dirZ: number;
+    },
+    weaponId: OrbitalWeaponId,
+    damage: number,
+    accentHex: string,
+    muzzleOrigin: THREE.Vector3,
+    beamWidth = 2.2
+  ): boolean {
+    const accentNum = parseInt(accentHex.replace('#', ''), 16) || 0xf59e0b;
+    _rayEnd.set(
+      muzzleOrigin.x + skyHit.dirX * 260,
+      muzzleOrigin.y + skyHit.dirY * 260,
+      muzzleOrigin.z + skyHit.dirZ * 260
+    );
+    this.weaponFx.spawnColoredBeam(muzzleOrigin, _rayEnd, accentNum, 0xffffff, beamWidth, 0.34);
+    const fxX = muzzleOrigin.x + skyHit.dirX * 92;
+    const fxY = muzzleOrigin.y + skyHit.dirY * 92;
+    const fxZ = muzzleOrigin.z + skyHit.dirZ * 92;
+    this.weaponFx.spawnRing(fxX, fxY, fxZ, accentNum, 1.8, 18, 0.48, 0.95, Math.PI * 0.5, 0);
+
+    const res = this.orbitalBridge?.strikeCosmicTarget?.(
+      this.planet.id,
+      skyHit.kind,
+      skyHit.moonId,
+      weaponId,
+      damage,
+      accentHex,
+      skyHit.dirX,
+      skyHit.dirY,
+      skyHit.dirZ
+    );
+
+    if (res && res.hit) {
+      let label: string;
+      if (skyHit.kind === 'sun') {
+        if (res.destroyed) {
+          label = `${res.targetName.toUpperCase()} SUPERNOVA TRIGGERED!`;
+          this.cameraTrauma = 1;
+          playWeaponSfx('star-supernova');
+          this.weaponFx.spawnRing(fxX, fxY, fxZ, 0xfef08a, 4, 48, 0.9, 1, Math.PI * 0.5, 0);
+        } else {
+          label = `${res.targetName.toUpperCase()} · ${Math.max(1, Math.round(res.hpRatio * 100))}%`;
+          playWeaponSfx('star-flare');
+        }
+      } else if (res.destroyed) {
+        label = `${res.targetName.toUpperCase()} SHATTERED!`;
+        this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.65);
+        playWeaponSfx('moon-shatter');
+        this.weaponFx.spawnRing(fxX, fxY, fxZ, 0xf97316, 3, 34, 0.72, 0.96, Math.PI * 0.5, 0);
+        _hitPos.set(fxX, fxY, fxZ);
+        this.weaponFx.spawnDebrisBurst(_hitPos, accentNum, 28, 22, false);
+      } else {
+        label = `${res.targetName.toUpperCase()} · ${Math.max(1, Math.round(res.hpRatio * 100))}%`;
+        playWeaponSfx('planet-hit');
+      }
+      this.callbacks.onCosmicStrikeFeedback?.({
+        label,
+        hpRatio: res.hpRatio,
+        destroyed: res.destroyed,
+        accentHex,
+      });
+      this.callbacks.onHitFeedback?.(res.destroyed ? 'kill' : 'body');
+      return true;
+    }
+
+    this.callbacks.onCosmicStrikeFeedback?.({
+      label: `${skyHit.name.toUpperCase()} STRUCK`,
+      hpRatio: 1,
+      destroyed: false,
+      accentHex,
+    });
+    return true;
+  }
+
+  private fireActiveCosmicWeapon(useCursorNdc: boolean): boolean {
+    if (!this.activeCosmicWeapon || !this.playerSurvival.alive) return false;
+    const spec = getOrbitalWeapon(this.activeCosmicWeapon);
+    const now = performance.now();
+    if (now - this.lastFireMs < spec.cooldownSec * 1000) return false;
+    this.lastFireMs = now;
+
+    if (useCursorNdc && !this.sniperScoped) {
+      this.raycaster.setFromCamera(this.aimPointerNdc, this.camera);
+    } else {
+      _pointerNdc.set(0, 0);
+      this.raycaster.setFromCamera(_pointerNdc, this.camera);
+    }
+    _boltDir.copy(this.raycaster.ray.direction).normalize();
+    _camRight.crossVectors(_boltDir, _worldUp);
+    if (_camRight.lengthSq() < 0.0001) _camRight.set(1, 0, 0);
+    _camRight.normalize();
+    _orthoUp.crossVectors(_camRight, _boltDir).normalize();
+
+    this.shotsFiredTotal++;
+    this.colonyAlertSec = Math.max(this.colonyAlertSec, 18);
+    this.lastThreatX = this.playerPos.x;
+    this.lastThreatZ = this.playerPos.z;
+    this.weaponViewmodel?.triggerFire();
+    this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.2, _boltOrigin);
+
+    const accentNum = parseInt(spec.accentHex.replace('#', ''), 16) || 0xf59e0b;
+
+    if (spec.id === 'terra-shield') {
+      this.resetColonists();
+      this.orbitalBridge?.strikeCosmicTarget?.(
+        this.planet.id,
+        'planet',
+        null,
+        'terra-shield',
+        0,
+        spec.accentHex
+      );
+      this.weaponFx.spawnRing(
+        this.playerPos.x,
+        this.playerPos.y,
+        this.playerPos.z,
+        0x34d399,
+        1.2,
+        36,
+        0.75,
+        0.95
+      );
+      playWeaponSfx('terra-shield');
+      this.callbacks.onCosmicStrikeFeedback?.({
+        label: `${this.planet.name.toUpperCase()} & COLONY RESTORED`,
+        hpRatio: 1,
+        destroyed: false,
+        accentHex: spec.accentHex,
+      });
+      this.syncDataset();
+      return true;
+    }
+
+    const skyHit = this.castSkyTargetHit(_boltDir);
+    if (skyHit) {
+      const skyDamage =
+        spec.damage > 0
+          ? Math.max(24, spec.damage * (spec.continuous ? 1.85 : 1.4))
+          : 22;
+      const width =
+        spec.id === 'death-beam' || spec.id === 'solar-flare'
+          ? 4.2
+          : spec.id === 'railgun' || spec.id === 'nova-bomb'
+            ? 3.2
+            : 2.2;
+      this.dispatchCosmicSkyHit(skyHit, spec.id, skyDamage, spec.accentHex, _boltOrigin, width);
+      playWeaponSfx(spec.id);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + (spec.continuous ? 0.16 : 0.36));
+      this.syncDataset();
+      return true;
+    }
+
+    if (spec.id === 'black-hole' && _boltDir.y > 0.14) {
+      const res = this.orbitalBridge?.strikeCosmicTarget?.(
+        this.planet.id,
+        'space',
+        null,
+        'black-hole',
+        spec.damage,
+        spec.accentHex,
+        _boltDir.x,
+        _boltDir.y,
+        _boltDir.z
+      );
+      _rayEnd.copy(_boltOrigin).addScaledVector(_boltDir, 220);
+      this.weaponFx.spawnColoredBeam(_boltOrigin, _rayEnd, 0xa855f7, 0xf3e8ff, 3.0, 0.45);
+      const bx = _boltOrigin.x + _boltDir.x * 85;
+      const by = _boltOrigin.y + _boltDir.y * 85;
+      const bz = _boltOrigin.z + _boltDir.z * 85;
+      this.weaponFx.spawnRing(bx, by, bz, 0xa855f7, 2.5, 28, 0.72, 0.95, Math.PI * 0.5, 0);
+      playWeaponSfx('black-hole');
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.42);
+      this.callbacks.onCosmicStrikeFeedback?.({
+        label: res?.hit ? 'ORBITAL SINGULARITY DEPLOYED' : 'SINGULARITY LAUNCHED',
+        hpRatio: 1,
+        destroyed: false,
+        accentHex: spec.accentHex,
+      });
+      this.syncDataset();
+      return true;
+    }
+
+    const groundHit = this.castSurfaceShotRay(this.camera.position, _boltDir, 260);
+    let gx = groundHit.hitX;
+    let gz = groundHit.hitZ;
+    if (groundHit.kind === 'none') {
+      gx = this.playerPos.x + _boltDir.x * 58;
+      gz = this.playerPos.z + _boltDir.z * 58;
+    }
+    if (this.isGasGiant) {
+      const maxR = this.getWalkMaxRadius() - 2;
+      const rDist = Math.hypot(gx, gz);
+      if (rDist > maxR) {
+        gx = (gx / rDist) * maxR;
+        gz = (gz / rDist) * maxR;
+      }
+    }
+    const gy = groundHit.kind === 'none' ? this.groundHeightAt(gx, gz) : groundHit.hitY;
+    _hitPos.set(gx, gy, gz);
+
+    if (
+      spec.id === 'solar-lance' ||
+      spec.id === 'death-beam' ||
+      spec.id === 'railgun' ||
+      spec.id === 'solar-flare'
+    ) {
+      const beamW = spec.id === 'death-beam' || spec.id === 'solar-flare' ? 3.8 : 2.1;
+      this.weaponFx.spawnColoredBeam(_boltOrigin, _hitPos, accentNum, 0xffffff, beamW, 0.28);
+      const blastR = spec.id === 'death-beam' ? 24 : spec.id === 'solar-flare' ? 20 : 12;
+      const craterR = spec.id === 'death-beam' ? 16 : spec.id === 'solar-flare' ? 14 : 7.5;
+      this.carveCraterAt(gx, gz, craterR, craterR * 0.2, 1.0);
+      this.damageStructuresAt(gx, gz, blastR, spec.id === 'death-beam' ? 320 : 180);
+      this.handleExplosiveBlast(
+        _hitPos,
+        blastR,
+        36,
+        spec.id === 'death-beam' ? 240 : 145,
+        spec.id,
+        spec.name
+      );
+      this.weaponFx.spawnRing(gx, gy + 0.3, gz, accentNum, 1.0, blastR * 1.15, 0.45, 0.95);
+      const planetRes = this.orbitalBridge?.strikeCosmicTarget?.(
+        this.planet.id,
+        'planet',
+        null,
+        spec.id,
+        Math.max(8, spec.damage * 0.28),
+        spec.accentHex
+      );
+      if (planetRes && planetRes.hit && !planetRes.destroyed && spec.id === 'death-beam') {
+        this.callbacks.onCosmicStrikeFeedback?.({
+          label: `${this.planet.name.toUpperCase()} CRUST · ${Math.max(1, Math.round(planetRes.hpRatio * 100))}%`,
+          hpRatio: planetRes.hpRatio,
+          destroyed: false,
+          accentHex: spec.accentHex,
+        });
+      }
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + (spec.continuous ? 0.18 : 0.46));
+    } else if (
+      spec.id === 'meteor-barrage' ||
+      spec.id === 'moon-throw' ||
+      spec.id === 'mirv-nukes' ||
+      spec.id === 'invasion-fleet'
+    ) {
+      const count = spec.id === 'moon-throw' ? 1 : spec.id === 'mirv-nukes' ? 3 : 2;
+      const spread = spec.id === 'moon-throw' ? 0 : 14;
+      for (let k = 0; k < count; k++) {
+        const tx = gx + (k === 0 ? 0 : (Math.random() - 0.5) * spread * 2);
+        const tz = gz + (k === 0 ? 0 : (Math.random() - 0.5) * spread * 2);
+        const ty = this.groundHeightAt(tx, tz);
+        if (spec.id === 'invasion-fleet') {
+          this.weaponFx.spawnOrbitalStrikeBeacon(tx, ty + 0.05, tz);
+        } else {
+          this.weaponFx.spawnSkyMeteor(
+            new THREE.Vector3(tx, ty, tz),
+            spec.id === 'moon-throw' ? 26 : 16,
+            spec.id === 'moon-throw' ? 42 : 28
+          );
+        }
+      }
+      if (spec.id === 'moon-throw' || spec.id === 'mirv-nukes') {
+        this.orbitalBridge?.strikeCosmicTarget?.(
+          this.planet.id,
+          'planet',
+          null,
+          spec.id,
+          spec.damage * 0.22,
+          spec.accentHex
+        );
+      }
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.34);
+    } else if (spec.id === 'nova-bomb') {
+      this.weaponFx.spawnMiniNuke(_boltOrigin, _boltDir, 44, 30);
+      this.orbitalBridge?.strikeCosmicTarget?.(
+        this.planet.id,
+        'planet',
+        null,
+        'nova-bomb',
+        spec.damage * 0.45,
+        spec.accentHex
+      );
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.52);
+    } else if (spec.id === 'black-hole' || spec.id === 'wormhole-rift') {
+      if (spec.id === 'black-hole') {
+        this.weaponFx.spawnVortexOrb(_boltOrigin, _boltDir, 24, 34);
+      } else {
+        this.weaponFx.spawnAntiGravField(_hitPos, 20);
+      }
+      this.weaponFx.spawnRing(gx, gy + 0.3, gz, accentNum, 1.2, 22, 0.55, 0.92);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.28);
+    } else if (spec.id === 'cryo-ray') {
+      this.weaponFx.spawnColoredBeam(_boltOrigin, _hitPos, 0x67e8f9, 0xf0f9ff, 2.2, 0.24);
+      this.weaponFx.spawnRing(gx, gy + 0.2, gz, 0x67e8f9, 0.8, 16, 0.42, 0.9);
+      for (let i = 0; i < this.people.length; i++) {
+        const p = this.people[i];
+        if (p.combat.gibbed || !p.combat.alive) continue;
+        if (Math.hypot(p.pos.x - gx, p.pos.y - gz) <= 14) {
+          p.combat.burnTimer = 0;
+          p.physics.x = p.pos.x;
+          p.physics.z = p.pos.y;
+          p.physics.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
+          applyNpcFreeze(p.physics, _boltDir.x * 12, _boltDir.z * 12, 6.5);
+          p.iceBlock.visible = true;
+        }
+      }
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.12);
+    } else if (spec.id === 'lightning-storm') {
+      for (let b = 0; b < 4; b++) {
+        const ox = gx + (b === 0 ? 0 : (Math.random() - 0.5) * 20);
+        const oz = gz + (b === 0 ? 0 : (Math.random() - 0.5) * 20);
+        const oy = this.groundHeightAt(ox, oz);
+        this.arcStartScratch.set(ox + (Math.random() - 0.5) * 6, oy + 48, oz + (Math.random() - 0.5) * 6);
+        this.arcEndScratch.set(ox, oy + 0.2, oz);
+        this.weaponFx.spawnLightningArc(this.arcStartScratch, this.arcEndScratch, 0x93c5fd);
+        this.weaponFx.spawnRing(ox, oy + 0.2, oz, 0x60a5fa, 0.5, 9, 0.35, 0.9);
+        this.damageStructuresAt(ox, oz, 10, 110);
+      }
+      this.handleExplosiveBlast(_hitPos, 18, 28, 130, 'lightning-storm', 'Orbital Ion Storm');
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.38);
+    } else {
+      this.carveCraterAt(gx, gz, 12, 2.6, 0.95);
+      this.damageStructuresAt(gx, gz, 18, 200);
+      this.handleExplosiveBlast(_hitPos, 18, 30, 165, spec.id, spec.name);
+      this.weaponFx.spawnRing(gx, gy + 0.2, gz, accentNum, 0.8, 20, 0.52, 0.92);
+      this.weaponFx.spawnDebrisBurst(_hitPos, accentNum, 20, 16, false);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.32);
+    }
+
+    this.triggerPanicAround(gx, gz, 38);
+    playWeaponSfx(spec.id);
+    this.syncDataset();
+    return true;
+  }
+
   public fireActiveWeapon(useCursorNdc = false): boolean {
+    if (this.activeCosmicWeapon !== null) {
+      return this.fireActiveCosmicWeapon(useCursorNdc);
+    }
     if (this.activeWeapon === 'none' || !this.playerSurvival.alive) return false;
     const spec = getSurfaceWeapon(this.activeWeapon);
     if (!spec) return false;
@@ -5414,6 +5921,10 @@ export class SurfaceWorldEngine {
         _rayEnd.copy(this.camera.position).addScaledVector(_boltDir, convDist);
         _pelletDir.subVectors(_rayEnd, _boltOrigin).normalize();
       }
+      const sniperSky = this.castSkyTargetHit(_boltDir);
+      if (sniperSky) {
+        this.dispatchCosmicSkyHit(sniperSky, 'railgun', 18, '#67E8F9', _boltOrigin, 1.4);
+      }
       this.weaponFx.spawnBallisticRound(
         createBallisticRound(
           _boltOrigin.x,
@@ -5508,6 +6019,15 @@ export class SurfaceWorldEngine {
     }
 
     if (this.activeWeapon === 'orbital-strike') {
+      this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.15, _boltOrigin);
+      const orbitalSky = this.castSkyTargetHit(_boltDir);
+      if (orbitalSky) {
+        this.dispatchCosmicSkyHit(orbitalSky, 'death-beam', 65, '#EC4899', _boltOrigin, 3.0);
+        this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.34);
+        playWeaponSfx('orbital-designate');
+        this.syncDataset();
+        return true;
+      }
       const hit = this.castSurfaceShotRay(this.camera.position, _boltDir, 220);
       let sx = hit.hitX;
       let sz = hit.hitZ;
@@ -5967,6 +6487,215 @@ export class SurfaceWorldEngine {
         );
       }
       this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.06);
+      this.syncDataset();
+      return true;
+    }
+
+    if (this.activeWeapon === 'hand-cannon') {
+      this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.12, _boltOrigin);
+      const skyHit = this.castSkyTargetHit(_boltDir);
+      if (skyHit) {
+        this.dispatchCosmicSkyHit(skyHit, 'railgun', 14, '#F59E0B', _boltOrigin, 1.3);
+      }
+      const aimRay = this.castSurfaceShotRay(this.camera.position, _boltDir, 220);
+      const convDist = Math.max(4, Math.min(aimRay.dist, 210));
+      _rayEnd.copy(this.camera.position).addScaledVector(_boltDir, convDist);
+      _pelletDir.subVectors(_rayEnd, _boltOrigin).normalize();
+      this.weaponFx.spawnBallisticRound(
+        createBallisticRound(
+          _boltOrigin.x,
+          _boltOrigin.y,
+          _boltOrigin.z,
+          _pelletDir.x,
+          _pelletDir.y,
+          _pelletDir.z,
+          225,
+          135,
+          spec.impulse,
+          false,
+          false,
+          {
+            penetrationLeft: 1,
+            maxAge: 2.8,
+            radius: 0.22,
+            colorHex: 0xf59e0b,
+            headshotMult: 3.4,
+            sourceWeapon: 'hand-cannon',
+          }
+        )
+      );
+      this.triggerPanicAround(this.playerPos.x, this.playerPos.z, 30);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.34);
+      this.targetPitch = Math.min(MAX_PITCH, this.targetPitch + 0.044);
+      playWeaponSfx('revolver-shot');
+      this.syncDataset();
+      return true;
+    }
+
+    if (this.activeWeapon === 'lightning-rail') {
+      this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.2, _boltOrigin);
+      const skyHit = this.castSkyTargetHit(_boltDir);
+      if (skyHit) {
+        this.dispatchCosmicSkyHit(skyHit, 'lightning-storm', 28, '#38BDF8', _boltOrigin, 2.0);
+        playWeaponSfx('arc-taser');
+        this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.22);
+        this.syncDataset();
+        return true;
+      }
+      const hit = this.castSurfaceShotRay(this.camera.position, _boltDir, spec.radius);
+      const endDist = hit.kind === 'none' ? 85 : hit.dist;
+      _rayEnd.copy(this.camera.position).addScaledVector(_boltDir, endDist);
+      this.weaponFx.spawnColoredBeam(_boltOrigin, _rayEnd, 0x38bdf8, 0xe0f2fe, 1.65, 0.22);
+      this.weaponFx.spawnLightningArc(_boltOrigin, _rayEnd, 0x7dd3fc);
+      this.weaponFx.spawnRing(_rayEnd.x, _rayEnd.y, _rayEnd.z, 0x38bdf8, 0.4, 5.2, 0.32, 0.9);
+      this.damageStructuresAt(_rayEnd.x, _rayEnd.z, 7.5, 95);
+
+      let seedNpc = hit.npcIdx;
+      if (seedNpc < 0) {
+        let bestD = 9.5;
+        for (let i = 0; i < this.people.length; i++) {
+          const p = this.people[i];
+          if (p.combat.gibbed || !p.combat.alive) continue;
+          const d = Math.hypot(p.pos.x - _rayEnd.x, p.pos.y - _rayEnd.z);
+          if (d < bestD) {
+            bestD = d;
+            seedNpc = i;
+          }
+        }
+      }
+      if (seedNpc >= 0) {
+        const candidates: ChainTargetCandidate[] = [];
+        for (let i = 0; i < this.people.length; i++) {
+          const p = this.people[i];
+          if (p.combat.gibbed || !p.combat.alive) continue;
+          candidates.push({
+            id: i,
+            x: p.pos.x,
+            y: p.root.position.y + 0.95,
+            z: p.pos.y,
+            frozen: p.physics.frozenTimer > 0,
+          });
+        }
+        const chain = computeChainLightningTargets(candidates, seedNpc, 5, 13.5, 5.0);
+        this.arcStartScratch.copy(_rayEnd);
+        for (let k = 0; k < chain.length; k++) {
+          const idx = chain[k];
+          const target = this.people[idx];
+          this.arcEndScratch.set(target.pos.x, target.root.position.y + 1.0, target.pos.y);
+          this.weaponFx.spawnLightningArc(this.arcStartScratch, this.arcEndScratch, 0x38bdf8);
+          this.arcStartScratch.copy(this.arcEndScratch);
+          this.damageColonist(
+            idx,
+            78,
+            this.arcEndScratch,
+            _boltDir,
+            false,
+            true,
+            spec.impulse,
+            7.4
+          );
+        }
+      }
+      this.triggerPanicAround(_rayEnd.x, _rayEnd.z, 26);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.24);
+      playWeaponSfx('arc-taser');
+      this.syncDataset();
+      return true;
+    }
+
+    if (this.activeWeapon === 'photon-ray') {
+      this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.12, _boltOrigin);
+      const skyHit = this.castSkyTargetHit(_boltDir);
+      if (skyHit) {
+        this.dispatchCosmicSkyHit(skyHit, 'solar-lance', 14, '#10B981', _boltOrigin, 1.7);
+        playWeaponSfx('photon-ray');
+        this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.08);
+        this.syncDataset();
+        return true;
+      }
+      const hit = this.castSurfaceShotRay(this.camera.position, _boltDir, spec.radius);
+      const endDist = hit.kind === 'none' ? 110 : hit.dist;
+      _rayEnd.copy(this.camera.position).addScaledVector(_boltDir, endDist);
+      this.weaponFx.spawnColoredBeam(_boltOrigin, _rayEnd, 0x10b981, 0xd1fae5, 1.4, 0.14);
+      if ((hit.kind === 'head' || hit.kind === 'body') && hit.npcIdx >= 0) {
+        this.damageColonist(
+          hit.npcIdx,
+          hit.kind === 'head' ? 88 : 42,
+          _rayEnd,
+          _boltDir,
+          false,
+          true,
+          spec.impulse,
+          5.2
+        );
+      } else if (hit.kind === 'ground' || hit.kind === 'structure') {
+        this.carveCraterAt(_rayEnd.x, _rayEnd.z, 2.3, 0.36, 0.9);
+        this.damageStructuresAt(_rayEnd.x, _rayEnd.z, 4.2, 42);
+        this.weaponFx.spawnRing(_rayEnd.x, _rayEnd.y + 0.12, _rayEnd.z, 0x10b981, 0.25, 2.6, 0.22, 0.85);
+      }
+      for (let i = 0; i < this.alienEntities.length; i++) {
+        const st = this.alienEntities[i].state;
+        if (!st.alive) continue;
+        if (Math.hypot(st.x - _rayEnd.x, st.z - _rayEnd.z) < 3.6) {
+          this.damageAlien(i, 32, _rayEnd);
+        }
+      }
+      for (let i = 0; i < this.roverEntities.length; i++) {
+        const rv = this.roverEntities[i].state;
+        if (rv.destroyed) continue;
+        if (Math.hypot(rv.x - _rayEnd.x, rv.z - _rayEnd.z) < 4.0) {
+          this.damageRover(i, 28, _rayEnd);
+        }
+      }
+      this.triggerPanicAround(_rayEnd.x, _rayEnd.z, 20);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.08);
+      playWeaponSfx('photon-ray');
+      this.syncDataset();
+      return true;
+    }
+
+    if (this.activeWeapon === 'sawed-off') {
+      this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.0, _boltOrigin);
+      const aimRay = this.castSurfaceShotRay(this.camera.position, _boltDir, 46);
+      const convDist = Math.max(3.0, Math.min(aimRay.dist, 34));
+      _rayEnd.copy(this.camera.position).addScaledVector(_boltDir, convDist);
+      _hitDir.subVectors(_rayEnd, _boltOrigin).normalize();
+
+      for (let k = 0; k < 14; k++) {
+        const angle = (k / 14) * Math.PI * 2 + Math.random() * 0.45;
+        const spread = k === 0 ? 0.015 : 0.072 + Math.random() * 0.075;
+        _pelletDir
+          .copy(_hitDir)
+          .addScaledVector(_camRight, Math.cos(angle) * spread)
+          .addScaledVector(_orthoUp, Math.sin(angle) * spread * 0.78)
+          .normalize();
+        this.weaponFx.spawnBallisticRound(
+          createBallisticRound(
+            _boltOrigin.x,
+            _boltOrigin.y,
+            _boltOrigin.z,
+            _pelletDir.x,
+            _pelletDir.y,
+            _pelletDir.z,
+            122 + Math.random() * 20,
+            32,
+            spec.impulse * 0.52,
+            false,
+            false,
+            {
+              colorHex: 0xfb7185,
+              radius: 0.16,
+              maxAge: 1.15,
+              headshotMult: 2.5,
+              sourceWeapon: 'sawed-off',
+            }
+          )
+        );
+      }
+      this.triggerPanicAround(this.playerPos.x, this.playerPos.z, 30);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.44);
+      this.targetPitch = Math.min(MAX_PITCH, this.targetPitch + 0.052);
+      playWeaponSfx('scatter-shot');
       this.syncDataset();
       return true;
     }
@@ -7620,7 +8349,7 @@ export class SurfaceWorldEngine {
     }
 
     if (
-      this.activeWeapon !== 'none' &&
+      this.hasAnyWeaponEquipped() &&
       this.activeWeapon !== 'force-shove' &&
       this.activeWeapon !== 'sticky-c4'
     ) {
@@ -7688,7 +8417,7 @@ export class SurfaceWorldEngine {
 
     beginRendererFrame();
     this.renderFrame();
-    if (this.activeWeapon !== 'none') {
+    if (this.hasAnyWeaponEquipped()) {
       this.container.dataset.viewmodelReady = 'true';
     }
 
@@ -7826,25 +8555,50 @@ export class SurfaceWorldEngine {
       playWeaponSfx('planet-restore');
       this.resetColonists();
       return;
+    } else if (e.key === 'x' || e.key === 'X') {
+      playWeaponSfx('ui-click');
+      this.callbacks.onArsenalModeToggle?.();
+      return;
     } else if (e.key === 'c' || e.key === 'C') {
-      const curIdx = SURFACE_WEAPON_CATEGORIES.findIndex((c) => c.id === this.activeCategory);
-      const nextCat =
-        SURFACE_WEAPON_CATEGORIES[(curIdx + 1) % SURFACE_WEAPON_CATEGORIES.length];
-      if (nextCat) {
-        this.activeCategory = nextCat.id;
-        playWeaponSfx('ui-click');
-        this.callbacks.onCategorySelect?.(nextCat.id);
+      if (this.arsenalMode === 'cosmic') {
+        const curIdx = ORBITAL_WEAPON_CATEGORIES.findIndex(
+          (c) => c.id === this.activeCosmicCategory
+        );
+        const nextCat =
+          ORBITAL_WEAPON_CATEGORIES[(curIdx + 1) % ORBITAL_WEAPON_CATEGORIES.length];
+        if (nextCat) {
+          this.activeCosmicCategory = nextCat.id;
+          playWeaponSfx('ui-click');
+          this.callbacks.onCosmicCategorySelect?.(nextCat.id);
+        }
+      } else {
+        const curIdx = SURFACE_WEAPON_CATEGORIES.findIndex((c) => c.id === this.activeCategory);
+        const nextCat =
+          SURFACE_WEAPON_CATEGORIES[(curIdx + 1) % SURFACE_WEAPON_CATEGORIES.length];
+        if (nextCat) {
+          this.activeCategory = nextCat.id;
+          playWeaponSfx('ui-click');
+          this.callbacks.onCategorySelect?.(nextCat.id);
+        }
       }
       return;
     } else if (e.key >= '1' && e.key <= '4') {
       const idx = Number(e.key) - 1;
-      const w = getSurfaceWeaponsByCategory(this.activeCategory)[idx];
-      if (w) {
-        this.callbacks.onWeaponSelect?.(w.id);
+      if (this.arsenalMode === 'cosmic') {
+        const w = getOrbitalWeaponsByCategory(this.activeCosmicCategory)[idx];
+        if (w) {
+          this.callbacks.onCosmicWeaponSelect?.(w.id);
+        }
+      } else {
+        const w = getSurfaceWeaponsByCategory(this.activeCategory)[idx];
+        if (w) {
+          this.callbacks.onWeaponSelect?.(w.id);
+        }
       }
       return;
     } else if (e.key === '0' || e.key === '`') {
       this.callbacks.onWeaponSelect?.('none');
+      this.callbacks.onCosmicWeaponSelect?.(null);
       return;
     } else if (e.key === 'g' || e.key === 'G') {
       if (this.weaponFx.getPlantedC4Count() > 0) {
@@ -7927,7 +8681,7 @@ export class SurfaceWorldEngine {
   private handlePointerDown = (e: PointerEvent): void => {
     const isPointerLocked = document.pointerLockElement === this.renderer.domElement;
     if (isPointerLocked) {
-      if (e.button === 0 && this.activeWeapon !== 'none') {
+      if (e.button === 0 && this.hasAnyWeaponEquipped()) {
         this.aimPointerNdc.set(0, 0);
         if (this.activeWeapon === 'force-shove') {
           this.repulsorCharging = true;
@@ -7985,7 +8739,7 @@ export class SurfaceWorldEngine {
         }
       }
 
-      const hasWeapon = this.activeWeapon !== 'none';
+      const hasWeapon = this.hasAnyWeaponEquipped();
       this.mouseButtons = applySurfaceMouseDown(this.mouseButtons, e.button, hasWeapon, e.shiftKey);
       this.dragMode = this.mouseButtons.lookActive
         ? 'look'
@@ -8049,7 +8803,7 @@ export class SurfaceWorldEngine {
       return;
     }
 
-    if (this.activeWeapon !== 'none' && e.pointerType === 'mouse') {
+    if (this.hasAnyWeaponEquipped() && e.pointerType === 'mouse') {
       if (this.sniperScoped) {
         this.aimPointerNdc.set(0, 0);
       } else {
@@ -8131,7 +8885,7 @@ export class SurfaceWorldEngine {
     if (e.pointerType === 'mouse') {
       const prevDragMode = this.dragMode;
       const wasMouseFiring = this.isMouseFiring;
-      const hasWeapon = this.activeWeapon !== 'none';
+      const hasWeapon = this.hasAnyWeaponEquipped();
       const remainingMask = e.type === 'pointercancel' ? 0 : e.buttons;
       this.mouseButtons = applySurfaceMouseUp(this.mouseButtons, e.button, remainingMask, hasWeapon);
       this.isMouseFiring = this.mouseButtons.firing;
@@ -8168,7 +8922,7 @@ export class SurfaceWorldEngine {
         }
         const wasTap =
           !wasMouseFiring &&
-          this.activeWeapon === 'none' &&
+          !this.hasAnyWeaponEquipped() &&
           e.button === 0 &&
           prevDragMode === 'look';
         if (wasTap) {
@@ -8196,7 +8950,7 @@ export class SurfaceWorldEngine {
       this.lastPointerY = rem.y;
       this.dragMode = 'look';
     } else if (this.activePointers.size === 0) {
-      const wasTap = this.activeWeapon === 'none' && this.dragMode === 'look';
+      const wasTap = !this.hasAnyWeaponEquipped() && this.dragMode === 'look';
       this.dragMode = 'none';
       if (wasSingle && wasTap) {
         const dx = e.clientX - this.pointerDownX;

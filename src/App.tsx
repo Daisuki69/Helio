@@ -17,6 +17,7 @@ import type {
 } from './orrery/OrreryEngine';
 import type { PlanetPopulationSnapshot } from './orrery/orbitalCivilization';
 import { audioEngine } from './orrery/audioEngine';
+import type { SoundtrackPreset } from './orrery/audioTheory';
 import { playWeaponSfx } from './orrery/sfx';
 import type { SurfaceArrivalState } from './orrery/step4Mechanics';
 import {
@@ -27,6 +28,11 @@ import {
   type OrbitalWeaponId,
   type PlanetIntegrityState,
 } from './orrery/weaponsAndRagdoll';
+import {
+  isFullscreenActive,
+  subscribeFullscreenChange,
+  toggleFullscreen,
+} from './utils/fullscreen';
 import { useIsMobile } from './utils/useIsMobile';
 import { loadUserPrefs, saveUserPrefs } from './utils/userPrefs';
 
@@ -65,6 +71,11 @@ export default function App() {
   const [planetIntegrity, setPlanetIntegrity] = useState<Record<string, PlanetIntegrityState>>({});
   const [planetPopulations, setPlanetPopulations] = useState<Record<string, PlanetPopulationSnapshot>>({});
   const [isAudioMuted, setIsAudioMuted] = useState(() => initialPrefs.isAudioMuted);
+  const [soundtrackPreset, setSoundtrackPreset] = useState<SoundtrackPreset>(
+    () => audioEngine.getSnapshot().soundtrackPreset
+  );
+  const [trackName, setTrackName] = useState(() => audioEngine.getSnapshot().trackName);
+  const [isFullscreen, setIsFullscreen] = useState(() => isFullscreenActive());
 
   const [viewMode, setViewMode] = useState<'orbital' | 'surface'>('orbital');
   const [surfacePlanet, setSurfacePlanet] = useState<PlanetData | null>(null);
@@ -133,10 +144,16 @@ export default function App() {
     audioEngine.bindAutoUnlock();
     return audioEngine.subscribe((snap) => {
       setIsAudioMuted(snap.muted);
+      setSoundtrackPreset(snap.soundtrackPreset);
+      setTrackName(snap.trackName);
     });
   }, [initialPrefs.isAudioMuted]);
 
-  // Seamlessly adapt background soundtrack & wind bed between Orbital Space and Planetary Surfaces
+  useEffect(() => {
+    setIsFullscreen(isFullscreenActive());
+    return subscribeFullscreenChange(setIsFullscreen);
+  }, []);
+
   useEffect(() => {
     audioEngine.setMusicScene(viewMode, surfacePlanet?.surfaceStyle);
   }, [viewMode, surfacePlanet]);
@@ -146,6 +163,16 @@ export default function App() {
     if (!nextMuted) {
       playWeaponSfx('ui-click');
     }
+  }, []);
+
+  const handleCycleSoundtrackPreset = useCallback(() => {
+    audioEngine.cycleSoundtrackPreset();
+    playWeaponSfx('ui-click');
+  }, []);
+
+  const handleToggleFullscreen = useCallback(() => {
+    playWeaponSfx('ui-click');
+    void toggleFullscreen().then((active) => setIsFullscreen(active));
   }, []);
 
   const handleSelectBody = useCallback((bodyId: string | null) => {
@@ -444,6 +471,12 @@ export default function App() {
           <TopBar
             isAudioMuted={isAudioMuted}
             onToggleAudioMute={handleToggleAudioMute}
+            soundtrackPreset={soundtrackPreset}
+            trackName={trackName}
+            onCycleSoundtrackPreset={handleCycleSoundtrackPreset}
+            isFullscreen={isFullscreen}
+            onToggleFullscreen={handleToggleFullscreen}
+            isMobile={isMobile}
             isHudCollapsed={isHudCollapsed}
           />
 
@@ -609,8 +642,13 @@ export default function App() {
             isMobile={isMobile}
             isPadCollapsed={isPadCollapsed}
             isAudioMuted={isAudioMuted}
+            soundtrackPreset={soundtrackPreset}
+            trackName={trackName}
+            isFullscreen={isFullscreen}
             onUpdateOptions={handleUpdateOptions}
             onToggleAudioMute={handleToggleAudioMute}
+            onCycleSoundtrackPreset={handleCycleSoundtrackPreset}
+            onToggleFullscreen={handleToggleFullscreen}
             onTogglePadCollapse={() => setIsPadCollapsed((v) => !v)}
             onLaunchToOrbit={handleLaunchToOrbit}
             onSurfaceReady={handleSurfaceReady}

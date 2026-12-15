@@ -1,5 +1,33 @@
 export type MusicMode = 'orbital' | 'surface';
 
+export type SoundtrackPreset = 'auto' | 'cinematic' | 'tension' | 'chill';
+
+export const SOUNDTRACK_PRESETS: readonly { id: SoundtrackPreset; label: string }[] = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'cinematic', label: 'Cinematic' },
+  { id: 'tension', label: 'Tension' },
+  { id: 'chill', label: 'Chill' },
+] as const;
+
+export interface DynamicLayerLevels {
+  padGain: number;
+  arpGain: number;
+  drumGain: number;
+  tensionBrassGain: number;
+  filterCutoffHz: number;
+}
+
+export function computeDynamicLayerLevels(intensity: number): DynamicLayerLevels {
+  const t = clamp01(intensity);
+  return {
+    padGain: 1 - t * 0.22,
+    arpGain: 0.72 + t * 0.48,
+    drumGain: 0.85 + t * 0.45,
+    tensionBrassGain: t <= 0.18 ? 0 : clamp01((t - 0.18) / 0.82),
+    filterCutoffHz: 2050 + t * 2400,
+  };
+}
+
 export type SurfaceAudioMood =
   | 'temperate'
   | 'arid'
@@ -315,7 +343,142 @@ export const SURFACE_TRACKS: Record<SurfaceAudioMood, SongTrack> = {
   exotic: transposeTrack(TEMPERATE_SURFACE_TRACK, 'surface-exotic', 'Cosmic Promenade', 108, 2),
 };
 
-export function getActiveTrack(mode: MusicMode, mood: SurfaceAudioMood): SongTrack {
+export const TENSION_TRACK: SongTrack = {
+  id: 'cosmic-tension',
+  name: 'Event Horizon Siege',
+  bpm: 118,
+  chords: [
+    { rootMidi: 36, chordNotes: [48, 51, 55, 62], arpNotes: [60, 63, 67, 70, 72, 74] },
+    { rootMidi: 32, chordNotes: [44, 51, 55, 60], arpNotes: [56, 60, 63, 67, 68, 72] },
+    { rootMidi: 29, chordNotes: [41, 48, 51, 55], arpNotes: [53, 56, 60, 63, 65, 67] },
+    { rootMidi: 31, chordNotes: [43, 50, 53, 59], arpNotes: [55, 59, 62, 65, 67, 71] },
+  ],
+  bassPattern: [1, 1, 0, 1, 2, 0, 1, 1, 1, 0, 3, 1, 1, 0, 2, 1],
+  kickPattern: [0.95, 0, 0, 0.35, 0, 0, 0.55, 0, 0.92, 0, 0.42, 0, 0, 0, 0.48, 0],
+  snarePattern: [0, 0, 0, 0, 0.78, 0, 0, 0.22, 0, 0, 0, 0, 0.82, 0, 0.24, 0.32],
+  hatPattern: [0.28, 0.18, 0.42, 0.2, 0.3, 0.18, 0.46, 0.22, 0.28, 0.18, 0.42, 0.2, 0.3, 0.22, 0.48, 0.26],
+  melodyBars: [
+    [
+      { step: 0, midi: 72, lenSteps: 3, vel: 0.88 },
+      { step: 3, midi: 74, lenSteps: 3, vel: 0.84 },
+      { step: 6, midi: 75, lenSteps: 4, vel: 0.92 },
+      { step: 10, midi: 74, lenSteps: 2, vel: 0.82 },
+      { step: 12, midi: 72, lenSteps: 4, vel: 0.86 },
+    ],
+    [
+      { step: 0, midi: 68, lenSteps: 4, vel: 0.86 },
+      { step: 4, midi: 72, lenSteps: 2, vel: 0.84 },
+      { step: 6, midi: 75, lenSteps: 4, vel: 0.9 },
+      { step: 12, midi: 74, lenSteps: 4, vel: 0.82 },
+    ],
+    [
+      { step: 0, midi: 77, lenSteps: 3, vel: 0.92 },
+      { step: 3, midi: 75, lenSteps: 3, vel: 0.86 },
+      { step: 6, midi: 72, lenSteps: 4, vel: 0.88 },
+      { step: 10, midi: 75, lenSteps: 2, vel: 0.82 },
+      { step: 12, midi: 77, lenSteps: 4, vel: 0.9 },
+    ],
+    [
+      { step: 0, midi: 79, lenSteps: 4, vel: 0.94 },
+      { step: 4, midi: 77, lenSteps: 2, vel: 0.86 },
+      { step: 6, midi: 74, lenSteps: 6, vel: 0.9 },
+      { step: 12, midi: 71, lenSteps: 4, vel: 0.84 },
+    ],
+    [
+      { step: 0, midi: 84, lenSteps: 3, vel: 0.94 },
+      { step: 3, midi: 82, lenSteps: 3, vel: 0.88 },
+      { step: 6, midi: 79, lenSteps: 4, vel: 0.92 },
+      { step: 10, midi: 75, lenSteps: 2, vel: 0.84 },
+      { step: 12, midi: 79, lenSteps: 4, vel: 0.9 },
+    ],
+    [
+      { step: 0, midi: 80, lenSteps: 4, vel: 0.92 },
+      { step: 4, midi: 79, lenSteps: 2, vel: 0.86 },
+      { step: 6, midi: 75, lenSteps: 4, vel: 0.88 },
+      { step: 10, midi: 74, lenSteps: 2, vel: 0.82 },
+      { step: 12, midi: 75, lenSteps: 4, vel: 0.86 },
+    ],
+    [
+      { step: 0, midi: 77, lenSteps: 3, vel: 0.92 },
+      { step: 3, midi: 79, lenSteps: 3, vel: 0.9 },
+      { step: 6, midi: 80, lenSteps: 4, vel: 0.95 },
+      { step: 10, midi: 79, lenSteps: 2, vel: 0.86 },
+      { step: 12, midi: 77, lenSteps: 4, vel: 0.88 },
+    ],
+    [
+      { step: 0, midi: 79, lenSteps: 4, vel: 0.94 },
+      { step: 4, midi: 74, lenSteps: 4, vel: 0.88 },
+      { step: 8, midi: 71, lenSteps: 4, vel: 0.84 },
+      { step: 12, midi: 74, lenSteps: 4, vel: 0.86 },
+    ],
+  ],
+};
+
+export const CHILL_TRACK: SongTrack = {
+  id: 'nebula-chill',
+  name: 'Nebula Drift',
+  bpm: 82,
+  chords: [
+    { rootMidi: 41, chordNotes: [53, 57, 60, 64, 67], arpNotes: [65, 69, 72, 76, 79, 81] },
+    { rootMidi: 38, chordNotes: [50, 57, 60, 64], arpNotes: [62, 65, 69, 72, 76, 77] },
+    { rootMidi: 34, chordNotes: [46, 53, 57, 60], arpNotes: [58, 62, 65, 69, 72, 74] },
+    { rootMidi: 36, chordNotes: [48, 55, 58, 62], arpNotes: [60, 64, 67, 70, 74, 76] },
+  ],
+  bassPattern: [1, 0, 0, 0, 0, 0, 3, 0, 1, 0, 0, 0, 0, 0, 2, 0],
+  kickPattern: [0.58, 0, 0, 0, 0, 0, 0, 0, 0.48, 0, 0, 0, 0, 0, 0.22, 0],
+  snarePattern: [0, 0, 0, 0, 0.34, 0, 0, 0, 0, 0, 0, 0, 0.36, 0, 0, 0],
+  hatPattern: [0.14, 0, 0.2, 0, 0.16, 0, 0.22, 0, 0.14, 0, 0.2, 0, 0.16, 0, 0.24, 0.1],
+  melodyBars: [
+    [
+      { step: 0, midi: 76, lenSteps: 6, vel: 0.68 },
+      { step: 6, midi: 72, lenSteps: 4, vel: 0.64 },
+      { step: 12, midi: 69, lenSteps: 4, vel: 0.62 },
+    ],
+    [
+      { step: 0, midi: 74, lenSteps: 6, vel: 0.68 },
+      { step: 8, midi: 72, lenSteps: 4, vel: 0.62 },
+      { step: 12, midi: 69, lenSteps: 4, vel: 0.6 },
+    ],
+    [
+      { step: 0, midi: 70, lenSteps: 6, vel: 0.66 },
+      { step: 6, midi: 72, lenSteps: 4, vel: 0.68 },
+      { step: 10, midi: 74, lenSteps: 6, vel: 0.7 },
+    ],
+    [
+      { step: 0, midi: 72, lenSteps: 8, vel: 0.66 },
+      { step: 8, midi: 67, lenSteps: 8, vel: 0.62 },
+    ],
+    [
+      { step: 0, midi: 81, lenSteps: 6, vel: 0.72 },
+      { step: 6, midi: 79, lenSteps: 4, vel: 0.68 },
+      { step: 10, midi: 76, lenSteps: 6, vel: 0.68 },
+    ],
+    [
+      { step: 0, midi: 77, lenSteps: 6, vel: 0.7 },
+      { step: 6, midi: 76, lenSteps: 4, vel: 0.66 },
+      { step: 10, midi: 72, lenSteps: 6, vel: 0.64 },
+    ],
+    [
+      { step: 0, midi: 74, lenSteps: 6, vel: 0.7 },
+      { step: 6, midi: 76, lenSteps: 4, vel: 0.68 },
+      { step: 10, midi: 77, lenSteps: 6, vel: 0.72 },
+    ],
+    [
+      { step: 0, midi: 76, lenSteps: 6, vel: 0.68 },
+      { step: 6, midi: 72, lenSteps: 6, vel: 0.64 },
+      { step: 12, midi: 69, lenSteps: 4, vel: 0.6 },
+    ],
+  ],
+};
+
+export function getActiveTrack(
+  mode: MusicMode,
+  mood: SurfaceAudioMood,
+  preset: SoundtrackPreset = 'auto'
+): SongTrack {
+  if (preset === 'cinematic') return ORBITAL_TRACK;
+  if (preset === 'tension') return TENSION_TRACK;
+  if (preset === 'chill') return CHILL_TRACK;
   return mode === 'orbital' ? ORBITAL_TRACK : SURFACE_TRACKS[mood];
 }
 

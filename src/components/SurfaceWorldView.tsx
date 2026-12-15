@@ -6,7 +6,11 @@ import {
   FastForward,
   Flame,
   Heart,
+  Maximize2,
+  Minimize2,
   Moon,
+  Music,
+  Orbit,
   Pause,
   Play,
   Rewind,
@@ -22,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import type { PlanetData, StarData } from '../data/systems';
+import { SOUNDTRACK_PRESETS, type SoundtrackPreset } from '../orrery/audioTheory';
 import type { OrreryOptions } from '../orrery/OrreryEngine';
 import { playWeaponSfx } from '../orrery/sfx';
 import { formatTimeScale, sliderToSpeed, speedToSlider } from '../orrery/shared';
@@ -30,14 +35,20 @@ import {
   SurfaceWorldEngine,
   type SniperScopeHudState,
   type SurfaceColonyStats,
+  type SurfaceCosmicFeedback,
   type SurfacePersonInfo,
   type SurfacePlayerHudState,
   type SurfaceTimeHudState,
 } from '../orrery/SurfaceWorldEngine';
 import {
+  getOrbitalWeapon,
+  getOrbitalWeaponsByCategory,
   getSurfaceWeapon,
   getSurfaceWeaponsByCategory,
+  ORBITAL_WEAPON_CATEGORIES,
   SURFACE_WEAPON_CATEGORIES,
+  type OrbitalWeaponCategoryId,
+  type OrbitalWeaponId,
   type SurfaceWeaponCategoryId,
   type SurfaceWeaponId,
 } from '../orrery/weaponsAndRagdoll';
@@ -54,8 +65,13 @@ interface SurfaceWorldViewProps {
   isMobile: boolean;
   isPadCollapsed: boolean;
   isAudioMuted: boolean;
+  soundtrackPreset: SoundtrackPreset;
+  trackName: string;
+  isFullscreen: boolean;
   onUpdateOptions: (partial: Partial<OrreryOptions>) => void;
   onToggleAudioMute: () => void;
+  onCycleSoundtrackPreset: () => void;
+  onToggleFullscreen: () => void;
   onTogglePadCollapse: () => void;
   onLaunchToOrbit: () => void;
   onSurfaceReady?: () => void;
@@ -70,8 +86,13 @@ export function SurfaceWorldView({
   isMobile,
   isPadCollapsed,
   isAudioMuted,
+  soundtrackPreset,
+  trackName,
+  isFullscreen,
   onUpdateOptions,
   onToggleAudioMute,
+  onCycleSoundtrackPreset,
+  onToggleFullscreen,
   onTogglePadCollapse,
   onLaunchToOrbit,
   onSurfaceReady,
@@ -80,8 +101,13 @@ export function SurfaceWorldView({
   const engineRef = useRef<SurfaceWorldEngine | null>(null);
   const [selectedPerson, setSelectedPerson] = useState<SurfacePersonInfo | null>(null);
   const [webglStatus, setWebglStatus] = useState<'ready' | 'lost' | 'unsupported'>('ready');
+  const [arsenalMode, setArsenalMode] = useState<'ground' | 'cosmic'>('ground');
   const [activeCategory, setActiveCategory] = useState<SurfaceWeaponCategoryId>('guns');
   const [surfaceWeapon, setSurfaceWeapon] = useState<SurfaceWeaponId>('none');
+  const [activeCosmicCategory, setActiveCosmicCategory] =
+    useState<OrbitalWeaponCategoryId>('energy');
+  const [cosmicWeapon, setCosmicWeapon] = useState<OrbitalWeaponId | null>(null);
+  const [cosmicFeedback, setCosmicFeedback] = useState<SurfaceCosmicFeedback | null>(null);
   const [isPointerLocked, setIsPointerLocked] = useState(false);
   const [hitFeedback, setHitFeedback] = useState<'body' | 'headshot' | 'kill' | null>(null);
   const [repulsorCharge, setRepulsorCharge] = useState(0);
@@ -120,6 +146,7 @@ export function SurfaceWorldView({
     planetDestroyedCause: '',
   });
   const hitTimerRef = useRef<number | null>(null);
+  const cosmicFeedbackTimerRef = useRef<number | null>(null);
   const planetDestroyReturnRef = useRef<number | null>(null);
 
   const planetRef = useRef(planet);
@@ -135,25 +162,77 @@ export function SurfaceWorldView({
   onSurfaceReadyRef.current = onSurfaceReady;
   onLaunchToOrbitRef.current = onLaunchToOrbit;
 
-  const handleSelectWeapon = useCallback((id: string | null) => {
-    const next = (id ?? 'none') as SurfaceWeaponId;
-    setSurfaceWeapon(next);
-    if (next !== 'none') {
-      const spec = getSurfaceWeapon(next);
+  const handleSelectGroundWeapon = useCallback((id: SurfaceWeaponId) => {
+    setSurfaceWeapon(id);
+    if (id !== 'none') {
+      setArsenalMode('ground');
+      setCosmicWeapon(null);
+      const spec = getSurfaceWeapon(id);
       if (spec) setActiveCategory(spec.category);
       setSelectedPerson(null);
       playWeaponSfx('ui-weapon-equip');
     } else {
       playWeaponSfx('ui-weapon-holster');
     }
-    engineRef.current?.setSurfaceWeapon(next);
+    engineRef.current?.setSurfaceWeapon(id);
   }, []);
 
-  const handleSelectCategory = useCallback((id: string) => {
-    const nextCat = id as SurfaceWeaponCategoryId;
+  const handleSelectCosmicWeapon = useCallback((id: OrbitalWeaponId | null) => {
+    setCosmicWeapon(id);
+    if (id !== null) {
+      setArsenalMode('cosmic');
+      setSurfaceWeapon('none');
+      setActiveCosmicCategory(getOrbitalWeapon(id).category);
+      setSelectedPerson(null);
+      playWeaponSfx('ui-weapon-equip');
+    } else {
+      playWeaponSfx('ui-weapon-holster');
+    }
+    engineRef.current?.setCosmicWeapon(id);
+  }, []);
+
+  const handleSelectWeapon = useCallback(
+    (id: string | null) => {
+      if (id === null) {
+        setSurfaceWeapon('none');
+        setCosmicWeapon(null);
+        playWeaponSfx('ui-weapon-holster');
+        engineRef.current?.setSurfaceWeapon('none');
+        engineRef.current?.setCosmicWeapon(null);
+        return;
+      }
+      if (arsenalMode === 'cosmic') {
+        handleSelectCosmicWeapon(id as OrbitalWeaponId);
+      } else {
+        handleSelectGroundWeapon(id as SurfaceWeaponId);
+      }
+    },
+    [arsenalMode, handleSelectCosmicWeapon, handleSelectGroundWeapon]
+  );
+
+  const handleSelectCategory = useCallback(
+    (id: string) => {
+      playWeaponSfx('ui-click');
+      if (arsenalMode === 'cosmic') {
+        const nextCat = id as OrbitalWeaponCategoryId;
+        setActiveCosmicCategory(nextCat);
+        engineRef.current?.setCosmicCategory(nextCat);
+      } else {
+        const nextCat = id as SurfaceWeaponCategoryId;
+        setActiveCategory(nextCat);
+        engineRef.current?.setSurfaceCategory(nextCat);
+      }
+    },
+    [arsenalMode]
+  );
+
+  const handleToggleArsenalMode = useCallback(() => {
     playWeaponSfx('ui-click');
-    setActiveCategory(nextCat);
-    engineRef.current?.setSurfaceCategory(nextCat);
+    setArsenalMode((prev) => {
+      const next = prev === 'ground' ? 'cosmic' : 'ground';
+      engineRef.current?.setArsenalMode(next);
+      return next;
+    });
   }, []);
 
   useEffect(() => {
@@ -162,7 +241,10 @@ export function SurfaceWorldView({
 
     setSelectedPerson(null);
     setWebglStatus('ready');
+    setArsenalMode('ground');
     setSurfaceWeapon('none');
+    setCosmicWeapon(null);
+    setCosmicFeedback(null);
     setIsPointerLocked(false);
     setHitFeedback(null);
     setRepulsorCharge(0);
@@ -175,8 +257,27 @@ export function SurfaceWorldView({
         onSelectPerson: (person) => setSelectedPerson(person),
         onWebGLStatusChange: (status) => setWebglStatus(status),
         onPointerLockChange: (locked) => setIsPointerLocked(locked),
-        onWeaponSelect: (weaponId) => handleSelectWeapon(weaponId),
+        onWeaponSelect: (weaponId) => handleSelectGroundWeapon(weaponId),
         onCategorySelect: (catId) => setActiveCategory(catId),
+        onCosmicWeaponSelect: (weaponId) => handleSelectCosmicWeapon(weaponId),
+        onCosmicCategorySelect: (catId) => setActiveCosmicCategory(catId),
+        onArsenalModeToggle: () => {
+          setArsenalMode((prev) => {
+            const next = prev === 'ground' ? 'cosmic' : 'ground';
+            engineRef.current?.setArsenalMode(next);
+            return next;
+          });
+        },
+        onCosmicStrikeFeedback: (fb) => {
+          setCosmicFeedback(fb);
+          if (cosmicFeedbackTimerRef.current !== null) {
+            window.clearTimeout(cosmicFeedbackTimerRef.current);
+          }
+          cosmicFeedbackTimerRef.current = window.setTimeout(() => {
+            setCosmicFeedback(null);
+            cosmicFeedbackTimerRef.current = null;
+          }, 2600);
+        },
         onHitFeedback: (kind) => {
           setHitFeedback(kind);
           if (hitTimerRef.current !== null) {
@@ -222,6 +323,10 @@ export function SurfaceWorldView({
         window.clearTimeout(hitTimerRef.current);
         hitTimerRef.current = null;
       }
+      if (cosmicFeedbackTimerRef.current !== null) {
+        window.clearTimeout(cosmicFeedbackTimerRef.current);
+        cosmicFeedbackTimerRef.current = null;
+      }
       if (planetDestroyReturnRef.current !== null) {
         window.clearTimeout(planetDestroyReturnRef.current);
         planetDestroyReturnRef.current = null;
@@ -229,7 +334,7 @@ export function SurfaceWorldView({
       engineRef.current = null;
       engine.dispose();
     };
-  }, [handleSelectWeapon, orbitalBridgeRef, planet.id, star.id]);
+  }, [handleSelectCosmicWeapon, handleSelectGroundWeapon, orbitalBridgeRef, planet.id, star.id]);
 
   useEffect(() => {
     engineRef.current?.setTimeOptions(options.isPlaying, options.timeScaleDaysPerSec);
@@ -282,6 +387,16 @@ export function SurfaceWorldView({
     []
   );
 
+  const cosmicCategoryItems = useMemo(
+    () =>
+      ORBITAL_WEAPON_CATEGORIES.map((c) => ({
+        id: c.id,
+        label: c.label,
+        accentHex: c.accentHex,
+      })),
+    []
+  );
+
   const weaponItems = useMemo(
     () =>
       getSurfaceWeaponsByCategory(activeCategory).map((w) => ({
@@ -293,9 +408,25 @@ export function SurfaceWorldView({
     [activeCategory]
   );
 
-  const activeSpec = getSurfaceWeapon(surfaceWeapon);
+  const cosmicWeaponItems = useMemo(
+    () =>
+      getOrbitalWeaponsByCategory(activeCosmicCategory).map((w) => ({
+        id: w.id,
+        label: w.shortLabel,
+        accentHex: w.accentHex,
+        description: w.description,
+      })),
+    [activeCosmicCategory]
+  );
+
+  const activeGroundSpec = getSurfaceWeapon(surfaceWeapon);
+  const activeCosmicSpec = cosmicWeapon ? getOrbitalWeapon(cosmicWeapon) : null;
+  const activeSpec = activeCosmicSpec ?? activeGroundSpec;
+  const hasEquippedWeapon = Boolean(activeSpec);
+  const presetLabel =
+    SOUNDTRACK_PRESETS.find((p) => p.id === soundtrackPreset)?.label ?? 'Auto';
   const showCenterCrosshair =
-    !sniperScope.active && (isPointerLocked || (isMobile && Boolean(activeSpec)));
+    !sniperScope.active && (isPointerLocked || (isMobile && hasEquippedWeapon));
   const hpPct = Math.max(0, Math.min(100, Math.round((playerSurvival.hp / Math.max(1, playerSurvival.maxHp)) * 100)));
 
   return (
@@ -305,7 +436,7 @@ export function SurfaceWorldView({
         className={`w-full h-full ${
           isPointerLocked || sniperScope.active
             ? 'cursor-none'
-            : surfaceWeapon === 'none'
+            : !hasEquippedWeapon
               ? 'cursor-grab active:cursor-grabbing'
               : 'cursor-crosshair'
         }`}
@@ -617,6 +748,16 @@ export function SurfaceWorldView({
 
           <button
             type="button"
+            onClick={onCycleSoundtrackPreset}
+            aria-label={`Soundtrack mode: ${presetLabel}`}
+            title={`Soundtrack: ${presetLabel} — ${trackName}`}
+            className="min-h-[38px] min-w-[38px] sm:min-h-0 sm:min-w-0 p-1.5 flex items-center justify-center rounded-md border text-sky-300 bg-slate-800/90 hover:text-white hover:bg-slate-700 border-slate-700/80 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-amber-300"
+          >
+            <Music className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
             onClick={onToggleAudioMute}
             aria-label={isAudioMuted ? 'Unmute audio' : 'Mute audio'}
             aria-pressed={!isAudioMuted}
@@ -632,6 +773,33 @@ export function SurfaceWorldView({
 
           <button
             type="button"
+            onClick={onToggleFullscreen}
+            aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+            aria-pressed={isFullscreen}
+            title={
+              isFullscreen
+                ? isMobile
+                  ? 'Exit Fullscreen'
+                  : 'Exit Fullscreen (F11)'
+                : isMobile
+                  ? 'Fullscreen'
+                  : 'Fullscreen (F11)'
+            }
+            className={`min-h-[38px] min-w-[38px] sm:min-h-0 sm:min-w-0 p-1.5 flex items-center justify-center rounded-md border transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-amber-300 ${
+              isFullscreen
+                ? 'text-emerald-300 bg-emerald-950/80 hover:bg-emerald-900/80 border-emerald-600/60'
+                : 'text-slate-300 bg-slate-800/90 hover:text-white hover:bg-slate-700 border-slate-700/80'
+            }`}
+          >
+            {isFullscreen ? (
+              <Minimize2 className="w-3.5 h-3.5" />
+            ) : (
+              <Maximize2 className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={onLaunchToOrbit}
             aria-label="Launch to orbit"
             className="min-h-[38px] sm:min-h-0 flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-950 bg-amber-500 hover:bg-amber-400 active:bg-amber-300 rounded-md whitespace-nowrap shrink-0 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-amber-300"
@@ -642,24 +810,55 @@ export function SurfaceWorldView({
         </div>
       </header>
 
-      {activeSpec && (
+      {(activeSpec || cosmicFeedback) && (
         <div
           aria-live="polite"
           className="fixed top-14 left-1/2 -translate-x-1/2 z-30 pointer-events-none flex flex-col items-center gap-1.5 max-w-[90vw]"
         >
-          <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-[#090d16]/88 border border-slate-700/80 text-[11px] text-slate-200">
-            <span
-              aria-hidden="true"
-              className="w-2 h-2 rounded-full shrink-0"
-              style={{ backgroundColor: activeSpec.accentHex }}
-            />
-            <span className="font-semibold text-white whitespace-nowrap">{activeSpec.name}</span>
-            {!isMobile && (
-              <span className="text-slate-400 truncate max-w-[290px]">
-                {activeSpec.description}
-              </span>
-            )}
-          </div>
+          {activeSpec && (
+            <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-[#090d16]/88 border border-slate-700/80 text-[11px] text-slate-200">
+              {activeCosmicSpec && (
+                <span className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[9px] font-bold uppercase tracking-wider text-amber-300">
+                  <Orbit className="w-2.5 h-2.5 shrink-0" />
+                  Cosmic
+                </span>
+              )}
+              <span
+                aria-hidden="true"
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{ backgroundColor: activeSpec.accentHex }}
+              />
+              <span className="font-semibold text-white whitespace-nowrap">{activeSpec.name}</span>
+              {!isMobile && (
+                <span className="text-slate-400 truncate max-w-[290px]">
+                  {activeCosmicSpec
+                    ? `${activeSpec.description} · Aim sky to strike Sun/Moons`
+                    : activeSpec.description}
+                </span>
+              )}
+            </div>
+          )}
+          {cosmicFeedback && (
+            <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-[#090d16]/94 border border-amber-400/60 text-[11px] font-mono text-amber-200 shadow-lg">
+              <span
+                aria-hidden="true"
+                className="w-2 h-2 rounded-full shrink-0 animate-pulse"
+                style={{ backgroundColor: cosmicFeedback.accentHex }}
+              />
+              <span className="font-semibold tracking-wide">{cosmicFeedback.label}</span>
+              {!cosmicFeedback.destroyed && (
+                <div className="w-16 h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full transition-[width] duration-150"
+                    style={{
+                      width: `${Math.max(4, Math.round(cosmicFeedback.hpRatio * 100))}%`,
+                      backgroundColor: cosmicFeedback.accentHex,
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          )}
           {surfaceWeapon === 'force-shove' && repulsorCharge > 0.02 && (
             <div className="flex items-center gap-2 px-2.5 py-1 rounded-full bg-[#090d16]/90 border border-rose-500/50 text-[10px] font-mono">
               <div className="w-24 h-1.5 rounded-full bg-slate-800 overflow-hidden">
@@ -757,13 +956,23 @@ export function SurfaceWorldView({
 
       <WeaponSidebar
         mode="surface"
-        categories={categoryItems}
-        activeCategoryId={activeCategory}
+        categories={arsenalMode === 'cosmic' ? cosmicCategoryItems : categoryItems}
+        activeCategoryId={arsenalMode === 'cosmic' ? activeCosmicCategory : activeCategory}
         onSelectCategory={handleSelectCategory}
-        items={weaponItems}
-        activeWeaponId={surfaceWeapon === 'none' ? null : surfaceWeapon}
+        items={arsenalMode === 'cosmic' ? cosmicWeaponItems : weaponItems}
+        activeWeaponId={
+          arsenalMode === 'cosmic'
+            ? cosmicWeapon
+            : surfaceWeapon === 'none'
+              ? null
+              : surfaceWeapon
+        }
         isMobile={isMobile}
         onSelectWeapon={handleSelectWeapon}
+        arsenalToggle={{
+          mode: arsenalMode,
+          onToggle: handleToggleArsenalMode,
+        }}
         utilityAction={{
           label: 'Reset',
           title: 'Reset Colony (R)',

@@ -37,6 +37,8 @@ export type WeaponSfxKind =
   | 'pulse-blaster'
   | 'scatter-shot'
   | 'sniper-shot'
+  | 'revolver-shot'
+  | 'photon-ray'
   | 'minigun-shot'
   | 'grenade-launch'
   | 'orbital-designate'
@@ -162,7 +164,52 @@ function createStereoBranch(ctx: AudioContext, dest: AudioNode, pan: number): Au
   return dest;
 }
 
+function getCombatBoostForSfx(kind: WeaponSfxKind): number {
+  switch (kind) {
+    case 'star-supernova':
+    case 'planet-shatter':
+    case 'planet-split':
+    case 'moon-shatter':
+    case 'death-beam':
+    case 'nova-bomb':
+    case 'mini-nuke-detonate':
+    case 'orbital-impact':
+      return 0.42;
+    case 'black-hole':
+    case 'solar-flare':
+    case 'mirv-nukes':
+    case 'meteor-barrage':
+    case 'moon-throw':
+    case 'c4-detonate':
+    case 'structure-collapse':
+    case 'railgun':
+    case 'lightning-storm':
+    case 'seismic-slam':
+      return 0.2;
+    case 'pulse-blaster':
+    case 'scatter-shot':
+    case 'sniper-shot':
+    case 'revolver-shot':
+    case 'photon-ray':
+    case 'minigun-shot':
+    case 'grenade-launch':
+    case 'flamethrower':
+    case 'arc-taser':
+    case 'solar-lance':
+    case 'vortex-gun':
+    case 'bounce-cannon':
+    case 'armada-broadside':
+      return 0.08;
+    default:
+      return 0;
+  }
+}
+
 export function playWeaponSfx(kind: WeaponSfxKind): void {
+  const boost = getCombatBoostForSfx(kind);
+  if (boost > 0) {
+    audioEngine.notifyCombatIntensity(boost);
+  }
   if (audioEngine.isMuted()) return;
   const out = audioEngine.getSfxOutput();
   if (!out) return;
@@ -218,16 +265,27 @@ export function playWeaponSfx(kind: WeaponSfxKind): void {
   } else if (kind === 'pulse-blaster') {
     const pitchJitter = 0.94 + Math.random() * 0.12;
     const osc = ctx.createOscillator();
+    const crack = ctx.createOscillator();
     const g = ctx.createGain();
+    const cg = ctx.createGain();
     osc.type = 'triangle';
-    osc.frequency.setValueAtTime(690 * pitchJitter, now);
-    osc.frequency.exponentialRampToValueAtTime(135, now + 0.12);
-    g.gain.setValueAtTime(0.42, now);
+    osc.frequency.setValueAtTime(740 * pitchJitter, now);
+    osc.frequency.exponentialRampToValueAtTime(125, now + 0.12);
+    g.gain.setValueAtTime(0.46, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+    crack.type = 'sawtooth';
+    crack.frequency.setValueAtTime(2100 * pitchJitter, now);
+    crack.frequency.exponentialRampToValueAtTime(420, now + 0.038);
+    cg.gain.setValueAtTime(0.18, now);
+    cg.gain.exponentialRampToValueAtTime(0.001, now + 0.042);
     osc.connect(g).connect(master);
+    crack.connect(cg).connect(master);
     osc.start(now);
+    crack.start(now);
     osc.stop(now + 0.14);
-    playFilteredNoise(ctx, master, now, 0.06, 'highpass', 2600, 1100, 0.12);
+    crack.stop(now + 0.046);
+    playSubPunch(ctx, master, now, 135, 42, 0.09, 0.36);
+    playFilteredNoise(ctx, master, now, 0.065, 'highpass', 2800, 1100, 0.18);
   } else if (kind === 'scatter-shot') {
     const left = createStereoBranch(ctx, master, -0.28);
     const right = createStereoBranch(ctx, master, 0.28);
@@ -1049,25 +1107,61 @@ export function playWeaponSfx(kind: WeaponSfxKind): void {
     osc.start(now);
     osc.stop(now + 0.9);
   } else if (kind === 'sniper-shot') {
-    playFilteredNoise(ctx, master, now, 0.42, 'highpass', 1800, 320, 0.65, 1.1);
+    playSubPunch(ctx, master, now, 175, 32, 0.32, 0.72);
+    playFilteredNoise(ctx, master, now, 0.44, 'highpass', 2200, 280, 0.72, 1.1);
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(240, now);
-    osc.frequency.exponentialRampToValueAtTime(38, now + 0.34);
-    g.gain.setValueAtTime(0.45, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+    osc.frequency.setValueAtTime(320, now);
+    osc.frequency.exponentialRampToValueAtTime(36, now + 0.36);
+    g.gain.setValueAtTime(0.54, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
     osc.connect(g).connect(master);
     osc.start(now);
-    osc.stop(now + 0.38);
+    osc.stop(now + 0.4);
+  } else if (kind === 'revolver-shot') {
+    playSubPunch(ctx, master, now, 195, 38, 0.24, 0.74);
+    playFilteredNoise(ctx, master, now, 0.28, 'bandpass', 1900, 320, 0.68, 0.95);
+    const snap = ctx.createOscillator();
+    const sg = ctx.createGain();
+    snap.type = 'sawtooth';
+    snap.frequency.setValueAtTime(520, now);
+    snap.frequency.exponentialRampToValueAtTime(64, now + 0.18);
+    sg.gain.setValueAtTime(0.56, now);
+    sg.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+    snap.connect(sg).connect(master);
+    snap.start(now);
+    snap.stop(now + 0.22);
+  } else if (kind === 'photon-ray') {
+    const osc = ctx.createOscillator();
+    const harm = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'sine';
+    harm.type = 'triangle';
+    osc.frequency.setValueAtTime(880, now);
+    osc.frequency.exponentialRampToValueAtTime(1420, now + 0.085);
+    harm.frequency.setValueAtTime(1760, now);
+    harm.frequency.exponentialRampToValueAtTime(2840, now + 0.085);
+    g.gain.setValueAtTime(0.01, now);
+    g.gain.linearRampToValueAtTime(0.26, now + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+    osc.connect(g);
+    harm.connect(g);
+    g.connect(master);
+    osc.start(now);
+    harm.start(now);
+    osc.stop(now + 0.11);
+    harm.stop(now + 0.11);
+    playFilteredNoise(ctx, master, now, 0.08, 'highpass', 3400, 5200, 0.12);
   } else if (kind === 'minigun-shot') {
-    playFilteredNoise(ctx, master, now, 0.075, 'bandpass', 1400, 620, 0.34, 1.6);
+    playSubPunch(ctx, master, now, 150, 52, 0.06, 0.34);
+    playFilteredNoise(ctx, master, now, 0.075, 'bandpass', 1650, 620, 0.4, 1.5);
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = 'square';
-    osc.frequency.setValueAtTime(190, now);
+    osc.frequency.setValueAtTime(210, now);
     osc.frequency.exponentialRampToValueAtTime(68, now + 0.06);
-    g.gain.setValueAtTime(0.22, now);
+    g.gain.setValueAtTime(0.26, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.068);
     osc.connect(g).connect(master);
     osc.start(now);

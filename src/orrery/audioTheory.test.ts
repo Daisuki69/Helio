@@ -2,12 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   advanceFootstepCadence,
+  CHILL_TRACK,
+  computeDynamicLayerLevels,
   computeMasterGains,
   evaluateStepEvents,
   getActiveTrack,
   getSurfaceAudioMood,
   midiToFreq,
   ORBITAL_TRACK,
+  SOUNDTRACK_PRESETS,
+  TENSION_TRACK,
 } from './audioTheory';
 
 test('audioTheory music frequencies and multi-instrument track scheduling', () => {
@@ -70,4 +74,19 @@ test('audioTheory footstep cadence triggers at natural stride intervals when gro
   const step2 = advanceFootstepCadence(step1.nextDistance, 0.9, true, false);
   assert.equal(step2.triggered, true);
   assert.ok(step2.nextDistance < 0.5);
+});
+
+test('audioTheory soundtrack presets and dynamic combat intensity layers', () => {
+  assert.equal(SOUNDTRACK_PRESETS.length, 4);
+  assert.equal(getActiveTrack('surface', 'temperate', 'cinematic').id, ORBITAL_TRACK.id);
+  assert.equal(getActiveTrack('orbital', 'temperate', 'tension').id, TENSION_TRACK.id);
+  assert.equal(getActiveTrack('orbital', 'temperate', 'chill').id, CHILL_TRACK.id);
+  assert.equal(getActiveTrack('surface', 'volcanic', 'auto').id, 'surface-volcanic');
+
+  const calm = computeDynamicLayerLevels(0);
+  const peak = computeDynamicLayerLevels(1);
+  assert.equal(calm.tensionBrassGain, 0);
+  assert.equal(peak.tensionBrassGain, 1);
+  assert.ok(peak.filterCutoffHz > calm.filterCutoffHz + 1500);
+  assert.ok(peak.drumGain > calm.drumGain);
 });
