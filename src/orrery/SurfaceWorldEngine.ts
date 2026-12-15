@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { PlanetData, StarData } from '../data/systems';
-import { buildVaginaMoonAssembly } from './builders';
+import { buildRelativisticQuasarAssembly, buildVaginaMoonAssembly } from './builders';
+import { createSurfaceInnerShieldMaterial } from './shaders';
 import { generatePlanetTextures } from './proceduralTextures';
 import {
   isSurfacePointClear,
@@ -29,6 +30,7 @@ import {
   createEarthTrafficFleet,
   generateEarthCityLayout,
   stepEarthTrafficCar,
+  type EarthStreetPropRig,
   type EarthTrafficLoopSpec,
 } from './earthCityGenerator';
 import {
@@ -112,6 +114,9 @@ import {
   type NightGlowHandle,
 } from './surfaceEcosystemMeshes';
 import {
+  SurfaceOrbitalPhenomenaRenderer,
+} from './surfaceOrbitalPhenomena';
+import {
   applySurfaceMouseDown,
   applySurfaceMouseUp,
   computeSurfaceMoonSkyPose,
@@ -127,6 +132,24 @@ import {
   type SurfaceOrbitalLiveSnapshot,
 } from './surfaceOrbitalSync';
 import { getOrBakeTerrainTextures } from './surfacePrewarm';
+import { createSharedOrbitalModelKit } from './orbitalWeaponModels';
+import {
+  addSurfaceBoreHole,
+  addSurfaceEffectZone,
+  clearSurfacePlanetaryEffects,
+  createSurfacePlanetaryEffectsState,
+  findSafeRespawnOutsideHoles,
+  isWaterFrozenAt,
+  packBoreHolesIntoVec4s,
+  packEffectZonesIntoVec4s,
+  sampleBoreHoleAt,
+  samplePlungingMoonPose,
+  sampleSurfaceZoneIntensity,
+  spawnSurfacePlungingMoon,
+  stepSurfacePlanetaryEffects,
+  type SurfaceBoreHole,
+  type SurfacePlanetaryEffectsState,
+} from './surfacePlanetaryEffects';
 import {
   createColonistCombatState,
   evaluateSurfaceHit,
@@ -138,6 +161,14 @@ import {
   applyStructureBlastDamage,
   type DestructibleStructure,
 } from './surfaceDestruction';
+import {
+  computeVehicleChaseCamera,
+  createDrivingVehicleState,
+  findNearestDrivableVehicle,
+  stepVehicleDriving,
+  type DrivableCandidate,
+  type DrivingVehicleState,
+} from './surfaceVehicleDriving';
 import { SurfaceWeaponFx } from './surfaceWeaponsFx';
 import {
   computeChainLightningTargets,
@@ -218,6 +249,26 @@ export interface SurfaceCosmicFeedback {
   accentHex: string;
 }
 
+export interface SurfaceVehicleHudState {
+  driving: boolean;
+  vehicleLabel: string;
+  speedKmh: number;
+  boostFuel: number;
+  nearbyLabel: string | null;
+}
+
+export interface SurfaceMinimapSnapshot {
+  playerX: number;
+  playerZ: number;
+  playerYaw: number;
+  driving: boolean;
+  isEarthCity: boolean;
+  buildings: { x: number; z: number; r: number; intact: boolean }[];
+  vehicles: { x: number; z: number; driving: boolean }[];
+  npcs: { x: number; z: number; hostile: boolean }[];
+  threats: { kind: 'black-hole' | 'leviathan' | 'armada' | 'moon'; x: number; z: number }[];
+}
+
 export interface SurfaceOrbitalLiveBridge {
   stepForSurface: (
     deltaSec: number,
@@ -242,6 +293,13 @@ export interface SurfaceOrbitalLiveBridge {
     destroyed: boolean;
     starPhase?: string;
   };
+  damagePlanetShield?: (
+    planetId: string,
+    damage: number,
+    dirX: number,
+    dirY: number,
+    dirZ: number
+  ) => { active: boolean; hpRatio: number; broke: boolean };
 }
 
 export interface SurfaceWorldCallbacks {
@@ -254,6 +312,7 @@ export interface SurfaceWorldCallbacks {
   onCosmicCategorySelect?: (categoryId: OrbitalWeaponCategoryId) => void;
   onArsenalModeToggle?: () => void;
   onCosmicStrikeFeedback?: (feedback: SurfaceCosmicFeedback) => void;
+  onVehicleHudChange?: (state: SurfaceVehicleHudState) => void;
   onHitFeedback?: (kind: 'body' | 'headshot' | 'kill') => void;
   onColonyStatsChange?: (stats: SurfaceColonyStats) => void;
   onRepulsorChargeChange?: (charge: number) => void;
@@ -983,6 +1042,37 @@ export class SurfaceWorldEngine {
   private domeInitMatrices = new Map<THREE.InstancedMesh, THREE.Matrix4[]>();
   private domeDishMounts: THREE.Group[] = [];
   private alienSiteRigs: AlienSiteRig[] = [];
+  private alienSiteInitPos: { y: number; rotY: number }[] = [];
+  private collapsingBuildings: {
+    rig: AlienSiteRig;
+    initY: number;
+    initRotY: number;
+    x: number;
+    z: number;
+    height: number;
+    tiltDirX: number;
+    tiltDirZ: number;
+    age: number;
+    duration: number;
+    maxTilt: number;
+    dustAccum: number;
+  }[] = [];
+  private rubbleMeshes: THREE.Mesh[] = [];
+  private rubbleGeo: THREE.DodecahedronGeometry | null = null;
+  private rubbleMat: THREE.MeshStandardMaterial | null = null;
+  private streetProps: {
+    kind: 'barrel' | 'hydrant';
+    mesh: THREE.Group;
+    x: number;
+    y: number;
+    z: number;
+    detonated: boolean;
+  }[] = [];
+  private drivingVehicleIdx = -1;
+  private drivingState: DrivingVehicleState | null = null;
+  private driveLookYawOffset = 0;
+  private lastVehicleHudPushMs = 0;
+  private drivableCandidatesScratch: DrivableCandidate[] = [];
   private floatingIslands: THREE.Group[] = [];
   private speechBubbleMats: THREE.SpriteMaterial[] = [];
   private beaconGroup: THREE.Group | null = null;
@@ -1074,11 +1164,56 @@ export class SurfaceWorldEngine {
       uDayFactor: { value: number };
     };
   }[] = [];
-  private skyBlackHoleGroup: THREE.Group | null = null;
-  private skyBlackHoleDisk: THREE.Mesh | null = null;
+  private orbitalPhenomena: SurfaceOrbitalPhenomenaRenderer | null = null;
+  private lastOrbitalSnap: SurfaceOrbitalLiveSnapshot | null = null;
+  private lastOrbitalFrostLevel = 0;
+  private lastOrbitalGreyGoo = 0;
+  private lastOrbitalScorchLevel = 0;
+  private lastOrbitalShieldRatio = 0;
+  private lastOrbitalBlackHolePull = 0;
+  private lastOrbitalStormStrikeMs = 0;
+  private hasLiquidOcean = false;
+  private earthLampProps: EarthStreetPropRig[] = [];
+  private surfaceShieldDome: THREE.Mesh | null = null;
+  private surfaceShieldMat: THREE.ShaderMaterial | null = null;
+  private surfaceShieldRipple = 0;
+  private abyssFallSec = 0;
+  private surfaceEffects: SurfacePlanetaryEffectsState = createSurfacePlanetaryEffectsState();
+  private surfaceEffectUniforms = {
+    uSurfTime: { value: 0 },
+    uSurfNoise: { value: getSharedNoiseLutTexture() },
+    uCryo0: { value: new THREE.Vector4() },
+    uCryo1: { value: new THREE.Vector4() },
+    uCryo2: { value: new THREE.Vector4() },
+    uCryo3: { value: new THREE.Vector4() },
+    uCryoGlobal: { value: 0 },
+    uGoo0: { value: new THREE.Vector4() },
+    uGoo1: { value: new THREE.Vector4() },
+    uGoo2: { value: new THREE.Vector4() },
+    uGoo3: { value: new THREE.Vector4() },
+    uGooGlobal: { value: 0 },
+    uHeat0: { value: new THREE.Vector4() },
+    uHeat1: { value: new THREE.Vector4() },
+    uHeat2: { value: new THREE.Vector4() },
+    uHeat3: { value: new THREE.Vector4() },
+    uHeatGlobal: { value: 0 },
+    uHole0: { value: new THREE.Vector4() },
+    uHole1: { value: new THREE.Vector4() },
+    uHole2: { value: new THREE.Vector4() },
+    uHole3: { value: new THREE.Vector4() },
+    uHole4: { value: new THREE.Vector4() },
+    uHole5: { value: new THREE.Vector4() },
+  };
+  private surfaceModelKit: ReturnType<typeof createSharedOrbitalModelKit> | null = null;
+  private boreHoleMeshes = new Map<number, THREE.Group>();
+  private plungingMoonVisuals = new Map<number, { group: THREE.Group; moonMesh: THREE.Mesh; coneMesh: THREE.Mesh }>();
+  private nanoSwarmMesh: THREE.InstancedMesh | null = null;
+  private nanoSwarmDummy = new THREE.Object3D();
+  private nanoCorrosionAccum = 0;
   private nightGlowHandles: NightGlowHandle[] = [];
   private fluidUniforms: { uTime: { value: number } } | null = null;
   private skyPulsarGroup: THREE.Group | null = null;
+  private skyQuasarUpdate: ((elapsedSec: number) => void) | null = null;
   private orbitalBridge: SurfaceOrbitalLiveBridge | null = null;
   private timeOptions = { isPlaying: true, timeScaleDaysPerSec: 12 };
   private startSimDays = 0;
@@ -1238,9 +1373,15 @@ export class SurfaceWorldEngine {
     if (this.isGasGiant) {
       return 0;
     }
-    const h = this.chunkManager
+    if (sampleBoreHoleAt(this.surfaceEffects, x, z)) {
+      return -460;
+    }
+    let h = this.chunkManager
       ? this.chunkManager.sampleGroundHeightAt(x, z)
       : this.baseGroundHeightAt(x, z);
+    if (this.hasLiquidOcean && h < -1.61 && isWaterFrozenAt(this.surfaceEffects, x, z)) {
+      h = -1.61;
+    }
     return h < this.frozenOceanLevel ? this.frozenOceanLevel : h;
   }
 
@@ -1741,30 +1882,13 @@ export class SurfaceWorldEngine {
     this.skyScene.add(coronaSprite);
     this.disposables.push(coronaTex, coronaMat);
 
-    if (isRemnant) {
-      const pulsarGroup = new THREE.Group();
-      pulsarGroup.position.copy(sunPos);
-      const jetGeo = new THREE.ConeGeometry(4.2, 72, 16, 1, true);
-      const jetMat = new THREE.MeshBasicMaterial({
-        color: 0x38bdf8,
-        transparent: true,
-        opacity: 0.46,
-        blending: THREE.AdditiveBlending,
-        side: THREE.DoubleSide,
-        depthWrite: false,
-        fog: false,
-      });
-      const jetNorth = new THREE.Mesh(jetGeo, jetMat);
-      jetNorth.position.y = 36;
-      jetNorth.rotation.x = Math.PI;
-      const jetSouth = new THREE.Mesh(jetGeo, jetMat);
-      jetSouth.position.y = -36;
-      pulsarGroup.add(jetNorth, jetSouth);
-      pulsarGroup.rotation.z = 0.48;
-      this.skyScene.add(pulsarGroup);
-      this.skyPulsarGroup = pulsarGroup;
-      this.disposables.push(jetGeo, jetMat);
-    }
+    const quasar = buildRelativisticQuasarAssembly(26, 520, this.disposables);
+    quasar.group.position.copy(sunPos);
+    quasar.group.rotation.z = 0.42;
+    quasar.group.visible = isRemnant;
+    this.skyScene.add(quasar.group);
+    this.skyPulsarGroup = quasar.group;
+    this.skyQuasarUpdate = quasar.update;
 
     if (this.planet.rings) {
       const ringGeo = new THREE.RingGeometry(390, 560, 96);
@@ -1879,28 +2003,15 @@ export class SurfaceWorldEngine {
       }
     }
 
-    const bhGroup = new THREE.Group();
-    bhGroup.visible = false;
-    const bhCoreGeo = new THREE.SphereGeometry(24, 24, 20);
-    const bhCoreMat = new THREE.MeshBasicMaterial({ color: 0x000000, fog: false });
-    const bhCore = new THREE.Mesh(bhCoreGeo, bhCoreMat);
-    const bhDiskGeo = new THREE.RingGeometry(27, 68, 48);
-    const bhDiskMat = new THREE.MeshBasicMaterial({
-      color: 0xff8c24,
-      transparent: true,
-      opacity: 0.88,
-      side: THREE.DoubleSide,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-      fog: false,
-    });
-    const bhDisk = new THREE.Mesh(bhDiskGeo, bhDiskMat);
-    bhDisk.rotation.x = Math.PI * 0.36;
-    bhGroup.add(bhCore, bhDisk);
-    this.skyScene.add(bhGroup);
-    this.skyBlackHoleGroup = bhGroup;
-    this.skyBlackHoleDisk = bhDisk;
-    this.disposables.push(bhCoreGeo, bhCoreMat, bhDiskGeo, bhDiskMat);
+    this.orbitalPhenomena = new SurfaceOrbitalPhenomenaRenderer(this.skyScene, this.scene);
+    const surfShieldGeo = new THREE.SphereGeometry(620, 36, 24);
+    this.surfaceShieldMat = createSurfaceInnerShieldMaterial();
+    this.surfaceShieldDome = new THREE.Mesh(surfShieldGeo, this.surfaceShieldMat);
+    this.surfaceShieldDome.visible = false;
+    this.surfaceShieldDome.renderOrder = 36;
+    this.surfaceShieldDome.frustumCulled = false;
+    this.scene.add(this.surfaceShieldDome);
+    this.disposables.push(surfShieldGeo, this.surfaceShieldMat);
   }
 
   private buildTerrainAndPlaza(maxAnisotropy: number): void {
@@ -1993,38 +2104,235 @@ export class SurfaceWorldEngine {
         metalness: 0.05,
         vertexColors: true,
       });
+      const isEarthCityTerrain = this.ecosystemProfile.hasHumanCity;
+      const fxUniforms = this.surfaceEffectUniforms;
+      const fxGlslDecl = `
+        uniform float uSurfTime;
+        uniform sampler2D uSurfNoise;
+        uniform vec4 uCryo0;
+        uniform vec4 uCryo1;
+        uniform vec4 uCryo2;
+        uniform vec4 uCryo3;
+        uniform float uCryoGlobal;
+        uniform vec4 uGoo0;
+        uniform vec4 uGoo1;
+        uniform vec4 uGoo2;
+        uniform vec4 uGoo3;
+        uniform float uGooGlobal;
+        uniform vec4 uHeat0;
+        uniform vec4 uHeat1;
+        uniform vec4 uHeat2;
+        uniform vec4 uHeat3;
+        uniform float uHeatGlobal;
+        uniform vec4 uHole0;
+        uniform vec4 uHole1;
+        uniform vec4 uHole2;
+        uniform vec4 uHole3;
+        uniform vec4 uHole4;
+        uniform vec4 uHole5;
+        float surfZoneEval(vec4 z, vec2 p, float nb) {
+          if (z.z <= 0.1 || z.w <= 0.005) return 0.0;
+          float r = z.z * (0.86 + nb * 0.28);
+          float d = length(p - z.xy);
+          return clamp((1.0 - d / max(0.1, r)) * 2.4, 0.0, 1.0) * z.w;
+        }
+        float surfMaxZone(vec4 z0, vec4 z1, vec4 z2, vec4 z3, float glob, vec2 p, float nb) {
+          float m = glob;
+          m = max(m, surfZoneEval(z0, p, nb));
+          m = max(m, surfZoneEval(z1, p, nb));
+          m = max(m, surfZoneEval(z2, p, nb));
+          m = max(m, surfZoneEval(z3, p, nb));
+          return clamp(m, 0.0, 1.0);
+        }
+        vec2 surfHoleCheck(vec4 h, vec2 p, float nb) {
+          if (h.z <= 0.5) return vec2(0.0);
+          float d = length(p - h.xy);
+          float openR = h.z * (0.90 + (nb - 0.5) * 0.14);
+          if (d < openR) return vec2(1.0, 1.0);
+          float rim = 1.0 - smoothstep(openR, openR + h.z * 0.34, d);
+          return vec2(0.0, rim);
+        }
+        vec2 surfEvalHoles(vec2 p, float nb) {
+          vec2 acc = vec2(0.0);
+          vec2 h;
+          h = surfHoleCheck(uHole0, p, nb); acc = max(acc, h);
+          h = surfHoleCheck(uHole1, p, nb); acc = max(acc, h);
+          h = surfHoleCheck(uHole2, p, nb); acc = max(acc, h);
+          h = surfHoleCheck(uHole3, p, nb); acc = max(acc, h);
+          h = surfHoleCheck(uHole4, p, nb); acc = max(acc, h);
+          h = surfHoleCheck(uHole5, p, nb); acc = max(acc, h);
+          return acc;
+        }
+        vec3 surfGrassColor(vec2 p, vec4 nMacro, vec4 nFine) {
+          float bladeA = texture2D(uSurfNoise, vec2(p.x * 0.85, p.y * 2.9)).g;
+          float bladeB = texture2D(uSurfNoise, vec2(p.x * 2.7 + 0.37, p.y * 0.92)).b;
+          float tuft = clamp(bladeA * 0.58 + bladeB * 0.42, 0.0, 1.0);
+          float clover = smoothstep(0.58, 0.88, nMacro.b);
+          vec3 deepBlade = vec3(0.022, 0.082, 0.024);
+          vec3 midMeadow = vec3(0.048, 0.148, 0.036);
+          vec3 sunlitTip = vec3(0.092, 0.205, 0.052);
+          vec3 col = mix(deepBlade, midMeadow, smoothstep(0.22, 0.72, tuft));
+          col = mix(col, sunlitTip, smoothstep(0.62, 0.95, tuft) * (0.55 + nFine.g * 0.45));
+          return mix(col, vec3(0.068, 0.165, 0.044), clover * 0.35);
+        }
+      `;
       terrainMat.onBeforeCompile = (shader) => {
         shader.uniforms.uCliffColor = { value: cliffColor };
         shader.uniforms.uStrataScale = { value: this.planet.surfaceStyle === 'mars' ? 4.4 : 3.2 };
+        shader.uniforms.uIsEarthCity = { value: isEarthCityTerrain ? 1.0 : 0.0 };
+        shader.uniforms.uSurfTime = fxUniforms.uSurfTime;
+        shader.uniforms.uSurfNoise = fxUniforms.uSurfNoise;
+        shader.uniforms.uCryo0 = fxUniforms.uCryo0;
+        shader.uniforms.uCryo1 = fxUniforms.uCryo1;
+        shader.uniforms.uCryo2 = fxUniforms.uCryo2;
+        shader.uniforms.uCryo3 = fxUniforms.uCryo3;
+        shader.uniforms.uCryoGlobal = fxUniforms.uCryoGlobal;
+        shader.uniforms.uGoo0 = fxUniforms.uGoo0;
+        shader.uniforms.uGoo1 = fxUniforms.uGoo1;
+        shader.uniforms.uGoo2 = fxUniforms.uGoo2;
+        shader.uniforms.uGoo3 = fxUniforms.uGoo3;
+        shader.uniforms.uGooGlobal = fxUniforms.uGooGlobal;
+        shader.uniforms.uHeat0 = fxUniforms.uHeat0;
+        shader.uniforms.uHeat1 = fxUniforms.uHeat1;
+        shader.uniforms.uHeat2 = fxUniforms.uHeat2;
+        shader.uniforms.uHeat3 = fxUniforms.uHeat3;
+        shader.uniforms.uHeatGlobal = fxUniforms.uHeatGlobal;
+        shader.uniforms.uHole0 = fxUniforms.uHole0;
+        shader.uniforms.uHole1 = fxUniforms.uHole1;
+        shader.uniforms.uHole2 = fxUniforms.uHole2;
+        shader.uniforms.uHole3 = fxUniforms.uHole3;
+        shader.uniforms.uHole4 = fxUniforms.uHole4;
+        shader.uniforms.uHole5 = fxUniforms.uHole5;
         shader.vertexShader =
-          'varying vec3 vTerrainWorldPos;\nvarying vec3 vTerrainWorldNormal;\n' +
+          'attribute float aCrater;\nvarying vec3 vTerrainWorldPos;\nvarying vec3 vTerrainWorldNormal;\nvarying float vCraterMask;\n' +
           shader.vertexShader.replace(
             '#include <project_vertex>',
             `#include <project_vertex>
             vTerrainWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
-            vTerrainWorldNormal = normalize(mat3(modelMatrix) * objectNormal);`
+            vTerrainWorldNormal = normalize(mat3(modelMatrix) * objectNormal);
+            vCraterMask = aCrater;`
           );
         shader.fragmentShader =
-          'uniform vec3 uCliffColor;\nuniform float uStrataScale;\nvarying vec3 vTerrainWorldPos;\nvarying vec3 vTerrainWorldNormal;\n' +
+          'uniform vec3 uCliffColor;\nuniform float uStrataScale;\nuniform float uIsEarthCity;\nvarying vec3 vTerrainWorldPos;\nvarying vec3 vTerrainWorldNormal;\nvarying float vCraterMask;\n' +
+          fxGlslDecl +
           shader.fragmentShader
             .replace(
               '#include <color_fragment>',
               `#include <color_fragment>
+              vec2 wp = vTerrainWorldPos.xz;
+              vec4 surfN = texture2D(uSurfNoise, wp * 0.045);
+              vec4 fineN = texture2D(uSurfNoise, wp * 0.24);
+              vec2 holeEval = surfEvalHoles(wp, fineN.g);
+              if (holeEval.x > 0.5) discard;
               float tSlope = clamp(1.0 - abs(normalize(vTerrainWorldNormal).y), 0.0, 1.0);
               float tHeight = smoothstep(3.0, 11.5, vTerrainWorldPos.y);
               float tStrataWave = sin(vTerrainWorldPos.y * uStrataScale + sin(vTerrainWorldPos.x * 0.24 + vTerrainWorldPos.z * 0.19) * 2.1) * 0.5 + 0.5;
               float tCliffMix = clamp(smoothstep(0.08, 0.34, tSlope) * 0.85 + tHeight * 0.52, 0.0, 1.0);
               vec3 tRockCol = mix(uCliffColor * 0.72, uCliffColor * 1.18, tStrataWave);
-              diffuseColor.rgb = mix(diffuseColor.rgb, tRockCol, tCliffMix * 0.68);`
+              diffuseColor.rgb = mix(diffuseColor.rgb, tRockCol, tCliffMix * 0.68);
+              vec3 lushGrassCol = surfGrassColor(wp, surfN, fineN);
+              float craterBreak = smoothstep(0.06, 0.38, vCraterMask + (fineN.r - 0.5) * 0.18);
+              vec3 blastedSoilCol = vec3(0.032, 0.024, 0.019) * (0.65 + fineN.g * 0.65);
+              if (uIsEarthCity > 0.5) {
+                float outerGrassMask = smoothstep(-0.25, 0.55, vTerrainWorldPos.y)
+                  * (1.0 - smoothstep(0.14, 0.34, tSlope))
+                  * (1.0 - smoothstep(10.5, 19.0, vTerrainWorldPos.y))
+                  * (1.0 - craterBreak);
+                diffuseColor.rgb = mix(diffuseColor.rgb, lushGrassCol, outerGrassMask * 0.88);
+                if (abs(wp.x) <= 116.5 && abs(wp.y) <= 116.5) {
+                  float dxR = abs(mod(wp.x, 44.0) - 22.0);
+                  float dzR = abs(mod(wp.y, 44.0) - 22.0);
+                  float minR = min(dxR, dzR);
+                  float inRoad = step(minR, 6.0);
+                  float inPark = step(max(abs(wp.x), abs(wp.y)), 14.3);
+                  float curbEdge = step(5.85, minR) * step(minR, 6.55);
+                  vec3 asphaltCol = vec3(0.022, 0.026, 0.035) * (0.82 + fineN.g * 0.36);
+                  float dashNS = step(dxR, 0.17) * step(8.2, dzR) * step(fract(wp.y * 0.11), 0.38);
+                  float dashEW = step(dzR, 0.17) * step(8.2, dxR) * step(fract(wp.x * 0.11), 0.38);
+                  float xwNS = step(6.3, dzR) * step(dzR, 8.0) * step(dxR, 4.6) * step(fract(wp.x * 0.65), 0.52);
+                  float xwEW = step(6.3, dxR) * step(dxR, 8.0) * step(dzR, 4.6) * step(fract(wp.y * 0.65), 0.52);
+                  asphaltCol = mix(asphaltCol, vec3(0.85, 0.56, 0.04), clamp(dashNS + dashEW, 0.0, 1.0));
+                  asphaltCol = mix(asphaltCol, vec3(0.72, 0.78, 0.86), clamp(xwNS + xwEW, 0.0, 1.0));
+                  float tileSeam = step(0.93, max(fract(wp.x * 0.34), fract(wp.y * 0.34)));
+                  vec3 sidewalkCol = mix(vec3(0.145, 0.162, 0.190), vec3(0.102, 0.115, 0.138), tileSeam) * (0.88 + fineN.g * 0.24);
+                  sidewalkCol = mix(sidewalkCol, vec3(0.065, 0.075, 0.092), curbEdge * 0.62);
+                  float parkBorder = smoothstep(13.2, 14.3, max(abs(wp.x), abs(wp.y)));
+                  vec3 parkGrass = mix(lushGrassCol, vec3(0.06, 0.045, 0.028), parkBorder * 0.65);
+                  vec3 streetCol = mix(mix(sidewalkCol, parkGrass, inPark), asphaltCol, inRoad);
+                  float edgeFade = 1.0 - smoothstep(115.2, 116.5, max(abs(wp.x), abs(wp.y)));
+                  float rubbleRim = smoothstep(0.04, 0.20, vCraterMask) * (1.0 - craterBreak);
+                  streetCol = mix(streetCol, vec3(0.12, 0.11, 0.10), rubbleRim * 0.75);
+                  diffuseColor.rgb = mix(diffuseColor.rgb, mix(streetCol, blastedSoilCol, craterBreak), edgeFade);
+                }
+              }
+              if (holeEval.y > 0.02) {
+                diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.04, 0.025, 0.02), holeEval.y * 0.92);
+              }
+              float sCryo = surfMaxZone(uCryo0, uCryo1, uCryo2, uCryo3, uCryoGlobal, wp, surfN.g);
+              float sGoo = surfMaxZone(uGoo0, uGoo1, uGoo2, uGoo3, uGooGlobal, wp, surfN.b);
+              float sHeat = surfMaxZone(uHeat0, uHeat1, uHeat2, uHeat3, uHeatGlobal, wp, surfN.r);
+              if (sCryo > 0.01) {
+                float iceCrack = smoothstep(0.16, 0.0, fineN.r);
+                vec3 iceCol = mix(vec3(0.70, 0.89, 0.99), vec3(0.96, 0.99, 1.0), iceCrack * 0.78 + surfN.g * 0.22);
+                diffuseColor.rgb = mix(diffuseColor.rgb, iceCol, sCryo * 0.92);
+              }
+              if (sGoo > 0.01) {
+                vec2 gUv = wp * 0.12 + vec2(uSurfTime * 0.032, -uSurfTime * 0.025);
+                vec4 gTex = texture2D(uSurfNoise, gUv);
+                float hexCell = smoothstep(0.18, 0.02, gTex.r);
+                vec3 gooBase = mix(vec3(0.08, 0.06, 0.14), vec3(0.34, 0.16, 0.56), hexCell * 0.85 + gTex.a * 0.25);
+                diffuseColor.rgb = mix(diffuseColor.rgb, gooBase, sGoo * 0.94);
+              }
+              if (sHeat > 0.01) {
+                vec3 charCol = mix(vec3(0.16, 0.05, 0.03), vec3(0.42, 0.10, 0.04), surfN.g);
+                diffuseColor.rgb = mix(diffuseColor.rgb, charCol, sHeat * 0.86);
+              }`
             )
             .replace(
               '#include <roughnessmap_fragment>',
               `#include <roughnessmap_fragment>
               float tSlopeRough = smoothstep(0.10, 0.36, clamp(1.0 - abs(normalize(vTerrainWorldNormal).y), 0.0, 1.0));
-              roughnessFactor = mix(roughnessFactor, 0.96, tSlopeRough * 0.55);`
+              roughnessFactor = mix(roughnessFactor, 0.96, tSlopeRough * 0.55);
+              float rCryo = surfMaxZone(uCryo0, uCryo1, uCryo2, uCryo3, uCryoGlobal, vTerrainWorldPos.xz, 0.5);
+              float rGoo = surfMaxZone(uGoo0, uGoo1, uGoo2, uGoo3, uGooGlobal, vTerrainWorldPos.xz, 0.5);
+              roughnessFactor = mix(roughnessFactor, 0.14, rCryo * 0.88);
+              roughnessFactor = mix(roughnessFactor, 0.28, rGoo * 0.72);`
+            )
+            .replace(
+              '#include <emissivemap_fragment>',
+              `#include <emissivemap_fragment>
+              vec2 eWp = vTerrainWorldPos.xz;
+              vec4 eN = texture2D(uSurfNoise, eWp * 0.045);
+              vec2 eHole = surfEvalHoles(eWp, texture2D(uSurfNoise, eWp * 0.24).g);
+              float eGoo = surfMaxZone(uGoo0, uGoo1, uGoo2, uGoo3, uGooGlobal, eWp, eN.b);
+              float eHeat = surfMaxZone(uHeat0, uHeat1, uHeat2, uHeat3, uHeatGlobal, eWp, eN.r);
+              if (eHole.y > 0.04) {
+                float rimCrack = smoothstep(0.28, 0.0, texture2D(uSurfNoise, eWp * 0.18).r);
+                totalEmissiveRadiance += vec3(1.85, 0.42, 0.06) * eHole.y * (0.28 + rimCrack * 1.15);
+              }
+              if (eGoo > 0.01) {
+                vec2 gUv1 = eWp * 0.14 + vec2(uSurfTime * 0.045, -uSurfTime * 0.035);
+                vec2 gUv2 = eWp * 0.22 - vec2(uSurfTime * 0.03, uSurfTime * 0.04);
+                float gVein = smoothstep(0.16, 0.0, min(texture2D(uSurfNoise, gUv1).r, texture2D(uSurfNoise, gUv2).r));
+                float frontRim = smoothstep(0.05, 0.45, eGoo) * (1.0 - smoothstep(0.55, 0.98, eGoo));
+                float gPulse = 0.65 + 0.35 * sin(uSurfTime * 5.2 + eWp.x * 0.25 + eWp.y * 0.25);
+                totalEmissiveRadiance += vec3(0.42, 0.08, 0.88) * (gVein * 0.72 * eGoo + frontRim * 0.95) * gPulse;
+              }
+              if (eHeat > 0.01) {
+                vec2 hUv1 = eWp * 0.08 + vec2(uSurfTime * 0.015, -uSurfTime * 0.01);
+                vec2 hUv2 = eWp * 0.15 - vec2(uSurfTime * 0.012, uSurfTime * 0.018);
+                float hCrack = smoothstep(0.20, 0.0, min(texture2D(uSurfNoise, hUv1).r, texture2D(uSurfNoise, hUv2).r));
+                float hGlow = (0.18 + hCrack * 1.05) * eHeat;
+                totalEmissiveRadiance += mix(vec3(0.95, 0.10, 0.01), vec3(1.85, 0.52, 0.06), hCrack) * hGlow;
+              }
+              if (vCraterMask > 0.45) {
+                float slag = smoothstep(0.45, 0.95, vCraterMask) * smoothstep(0.22, 0.0, texture2D(uSurfNoise, eWp * 0.16).r);
+                totalEmissiveRadiance += vec3(1.6, 0.35, 0.05) * slag;
+              }`
             );
       };
-      terrainMat.customProgramCacheKey = () => 'surface-terrain-strata-shared';
+      terrainMat.customProgramCacheKey = () =>
+        isEarthCityTerrain ? 'surface-terrain-earth-m4d-v1' : 'surface-terrain-biome-m4d-v1';
 
       const chunkMgr = new SurfaceChunkManager({
         planetId: this.planet.id,
@@ -2051,6 +2359,7 @@ export class SurfaceWorldEngine {
         const waterGeo = new THREE.PlaneGeometry(3400, 3400);
         waterGeo.rotateX(-Math.PI / 2);
         const isFrozenOcean = Boolean(this.arrival?.frozenOcean);
+        this.hasLiquidOcean = !isFrozenOcean;
         const isUranusSea = this.planet.surfaceStyle === 'uranus';
         const fluidUniforms = {
           uTime: { value: 0 },
@@ -2069,6 +2378,29 @@ export class SurfaceWorldEngine {
         waterMat.onBeforeCompile = (shader) => {
           shader.uniforms.uTime = fluidUniforms.uTime;
           shader.uniforms.uNoiseLut = fluidUniforms.uNoiseLut;
+          shader.uniforms.uSurfTime = fxUniforms.uSurfTime;
+          shader.uniforms.uSurfNoise = fxUniforms.uSurfNoise;
+          shader.uniforms.uCryo0 = fxUniforms.uCryo0;
+          shader.uniforms.uCryo1 = fxUniforms.uCryo1;
+          shader.uniforms.uCryo2 = fxUniforms.uCryo2;
+          shader.uniforms.uCryo3 = fxUniforms.uCryo3;
+          shader.uniforms.uCryoGlobal = fxUniforms.uCryoGlobal;
+          shader.uniforms.uGoo0 = fxUniforms.uGoo0;
+          shader.uniforms.uGoo1 = fxUniforms.uGoo1;
+          shader.uniforms.uGoo2 = fxUniforms.uGoo2;
+          shader.uniforms.uGoo3 = fxUniforms.uGoo3;
+          shader.uniforms.uGooGlobal = fxUniforms.uGooGlobal;
+          shader.uniforms.uHeat0 = fxUniforms.uHeat0;
+          shader.uniforms.uHeat1 = fxUniforms.uHeat1;
+          shader.uniforms.uHeat2 = fxUniforms.uHeat2;
+          shader.uniforms.uHeat3 = fxUniforms.uHeat3;
+          shader.uniforms.uHeatGlobal = fxUniforms.uHeatGlobal;
+          shader.uniforms.uHole0 = fxUniforms.uHole0;
+          shader.uniforms.uHole1 = fxUniforms.uHole1;
+          shader.uniforms.uHole2 = fxUniforms.uHole2;
+          shader.uniforms.uHole3 = fxUniforms.uHole3;
+          shader.uniforms.uHole4 = fxUniforms.uHole4;
+          shader.uniforms.uHole5 = fxUniforms.uHole5;
           shader.vertexShader =
             'varying vec3 vFluidWorldPos;\n' +
             shader.vertexShader.replace(
@@ -2078,6 +2410,7 @@ export class SurfaceWorldEngine {
             );
           shader.fragmentShader =
             'uniform float uTime;\nuniform sampler2D uNoiseLut;\nvarying vec3 vFluidWorldPos;\n' +
+            fxGlslDecl +
             shader.fragmentShader
               .replace(
                 '#include <color_fragment>',
@@ -2088,10 +2421,29 @@ export class SurfaceWorldEngine {
                     float iCrack = smoothstep(0.08, 0.0, iLut.r);
                     diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.92, 0.98, 1.0), iCrack * 0.8 + iLut.g * 0.22);`
                   : `#include <color_fragment>
-                    vec2 wUv1 = vFluidWorldPos.xz * 0.032 + vec2(uTime * 0.022, uTime * 0.014);
-                    vec2 wUv2 = vFluidWorldPos.xz * 0.056 - vec2(uTime * 0.016, -uTime * 0.019);
+                    vec2 fwp = vFluidWorldPos.xz;
+                    if (surfEvalHoles(fwp, texture2D(uNoiseLut, fwp * 0.24).g).x > 0.5) discard;
+                    vec2 wUv1 = fwp * 0.032 + vec2(uTime * 0.022, uTime * 0.014);
+                    vec2 wUv2 = fwp * 0.056 - vec2(uTime * 0.016, -uTime * 0.019);
                     float wRipple = (texture2D(uNoiseLut, wUv1).a + texture2D(uNoiseLut, wUv2).a) * 0.5;
-                    diffuseColor.rgb *= (0.90 + wRipple * 0.22);`
+                    diffuseColor.rgb *= (0.90 + wRipple * 0.22);
+                    vec4 fN = texture2D(uNoiseLut, fwp * 0.035);
+                    float wCryo = surfMaxZone(uCryo0, uCryo1, uCryo2, uCryo3, uCryoGlobal, fwp, fN.g);
+                    float wGoo = surfMaxZone(uGoo0, uGoo1, uGoo2, uGoo3, uGooGlobal, fwp, fN.b);
+                    float wHeat = surfMaxZone(uHeat0, uHeat1, uHeat2, uHeat3, uHeatGlobal, fwp, fN.r);
+                    if (wCryo > 0.01) {
+                      float wCrack = smoothstep(0.12, 0.0, texture2D(uNoiseLut, fwp * 0.055).r);
+                      vec3 glacierCol = mix(vec3(0.68, 0.90, 1.0), vec3(0.96, 0.99, 1.0), wCrack * 0.82 + fN.g * 0.20);
+                      diffuseColor.rgb = mix(diffuseColor.rgb, glacierCol, wCryo);
+                      diffuseColor.a = mix(diffuseColor.a, 1.0, wCryo);
+                    }
+                    if (wGoo > 0.01) {
+                      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.16, 0.09, 0.28), wGoo * 0.92);
+                      diffuseColor.a = mix(diffuseColor.a, 0.98, wGoo);
+                    }
+                    if (wHeat > 0.01) {
+                      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.55, 0.22, 0.12), wHeat * 0.65);
+                    }`
               )
               .replace(
                 '#include <roughnessmap_fragment>',
@@ -2100,11 +2452,28 @@ export class SurfaceWorldEngine {
                   : `#include <roughnessmap_fragment>
                     vec2 rUv1 = vFluidWorldPos.xz * 0.038 + vec2(uTime * 0.025, -uTime * 0.016);
                     float rWave = texture2D(uNoiseLut, rUv1).a;
-                    roughnessFactor = clamp(roughnessFactor + (0.5 - rWave) * 0.14, 0.08, 0.34);`
+                    roughnessFactor = clamp(roughnessFactor + (0.5 - rWave) * 0.14, 0.08, 0.34);
+                    float rwCryo = surfMaxZone(uCryo0, uCryo1, uCryo2, uCryo3, uCryoGlobal, vFluidWorldPos.xz, 0.5);
+                    roughnessFactor = mix(roughnessFactor, 0.10, rwCryo);`
+              )
+              .replace(
+                '#include <emissivemap_fragment>',
+                `#include <emissivemap_fragment>
+                vec2 ewP = vFluidWorldPos.xz;
+                float ewGoo = surfMaxZone(uGoo0, uGoo1, uGoo2, uGoo3, uGooGlobal, ewP, 0.5);
+                float ewHeat = surfMaxZone(uHeat0, uHeat1, uHeat2, uHeat3, uHeatGlobal, ewP, 0.5);
+                if (ewGoo > 0.01) {
+                  float gv = smoothstep(0.16, 0.0, texture2D(uNoiseLut, ewP * 0.14 + vec2(uTime * 0.04, -uTime * 0.03)).r);
+                  totalEmissiveRadiance += vec3(0.65, 0.18, 1.2) * (0.28 + gv * 0.95) * ewGoo;
+                }
+                if (ewHeat > 0.01) {
+                  float hv = smoothstep(0.24, 0.0, texture2D(uNoiseLut, ewP * 0.1 + vec2(uTime * 0.05, uTime * 0.03)).r);
+                  totalEmissiveRadiance += vec3(1.6, 0.42, 0.08) * (0.25 + hv * 0.95) * ewHeat;
+                }`
               );
         };
         waterMat.customProgramCacheKey = () =>
-          isFrozenOcean ? 'surface-frozen-ocean-v1' : 'surface-animated-water-v2';
+          isFrozenOcean ? 'surface-frozen-ocean-v1' : 'surface-animated-water-m4c-v1';
         const water = new THREE.Mesh(waterGeo, waterMat);
         water.position.y = -1.65;
         water.receiveShadow = !this.isSoftwareGl;
@@ -2202,12 +2571,13 @@ export class SurfaceWorldEngine {
     const prof = this.ecosystemProfile;
     if (prof.hasHumanCity) {
       const cityAssets = createEarthCitySharedAssets(this.disposables, this.nightGlowHandles);
-      const roadsGroup = buildEarthMetropolisStreetscape(
+      const streetBuilt = buildEarthMetropolisStreetscape(
         (x, z) => this.groundHeightAt(x, z),
         this.disposables,
         this.nightGlowHandles
       );
-      this.scene.add(roadsGroup);
+      this.earthLampProps = streetBuilt.streetProps;
+      this.scene.add(streetBuilt.group);
 
       const cityPlans = generateEarthCityLayout();
       const placeholderGeo = new THREE.BoxGeometry(1, 1, 1);
@@ -2263,6 +2633,7 @@ export class SurfaceWorldEngine {
           roofTopY: plan.height,
         };
         this.alienSiteRigs.push(site);
+        this.alienSiteInitPos.push({ y: site.group.position.y, rotY: site.group.rotation.y });
 
         const boxIdx = this.staticBoxColliders.length;
         this.staticBoxColliders.push({
@@ -2323,6 +2694,7 @@ export class SurfaceWorldEngine {
         instanceIndex: 0,
         colliderIndices: [cColIdx],
       });
+      this.spawnEarthStreetProps();
       return;
     }
 
@@ -2655,18 +3027,21 @@ export class SurfaceWorldEngine {
         };
       }
       if (this.ecosystemProfile.hasHumanCity) {
-        if (rand() < 0.16) {
-          const corner = Math.floor(rand() * 4);
-          const cx = corner % 2 === 0 ? -48 : 48;
-          const cz = corner < 2 ? -48 : 48;
-          return {
-            x: cx + (rand() - 0.5) * 16 + (cx < 0 ? -12 : 12),
-            z: cz + (rand() - 0.5) * 16 + (cz < 0 ? -12 : 12),
-          };
+        if (rand() < 0.06) {
+          const ang = rand() * Math.PI * 2;
+          const r = 7.8 + rand() * 5.0;
+          return { x: Math.cos(ang) * r, z: Math.sin(ang) * r };
         }
-        const angle = rand() * Math.PI * 2;
-        const dist = 96 + Math.sqrt(rand()) * 176;
-        return { x: Math.cos(angle) * dist, z: Math.sin(angle) * dist };
+        for (let attempt = 0; attempt < 24; attempt++) {
+          const angle = rand() * Math.PI * 2;
+          const dist = 132 + Math.sqrt(rand()) * 172;
+          const tx = Math.cos(angle) * dist;
+          const tz = Math.sin(angle) * dist;
+          if ((Math.abs(tx) > 125 || Math.abs(tz) > 125) && this.groundHeightAt(tx, tz) >= -1.35) {
+            return { x: tx, z: tz };
+          }
+        }
+        return { x: 148 + rand() * 80, z: (rand() - 0.5) * 140 };
       }
       const angle = rand() * Math.PI * 2;
       const dist = 21 + Math.sqrt(rand()) * 252;
@@ -3788,7 +4163,10 @@ export class SurfaceWorldEngine {
       }
     }
 
+    this.updateCollapsingBuildings(dt);
+
     for (let i = 0; i < this.roverEntities.length; i++) {
+      if (i === this.drivingVehicleIdx) continue;
       const rv = this.roverEntities[i];
       const st = rv.state;
       if (st.destroyed) continue;
@@ -4510,6 +4888,22 @@ export class SurfaceWorldEngine {
     if (this.chunkManager) {
       this.chunkManager.carveCrater(cx, cz, radius, depth, scorch);
     }
+    const lampBlastR = radius + 4.5;
+    for (let i = 0; i < this.earthLampProps.length; i++) {
+      const lp = this.earthLampProps[i];
+      if (lp.fallen) continue;
+      const dx = lp.x - cx;
+      const dz = lp.z - cz;
+      const d = Math.hypot(dx, dz);
+      if (d <= lampBlastR) {
+        lp.fallen = true;
+        const inv = 1 / Math.max(0.1, d);
+        lp.fallDirX = dx * inv;
+        lp.fallDirZ = dz * inv;
+        _hitPos.set(lp.x, lp.baseY + 2.4, lp.z);
+        this.weaponFx.spawnDebrisBurst(_hitPos, 0xfbbf24, 6, 8, false);
+      }
+    }
     if (
       this.plazaRingMesh &&
       this.plazaRingMesh.visible &&
@@ -4521,7 +4915,138 @@ export class SurfaceWorldEngine {
     }
   }
 
+  private spawnEarthStreetProps(): void {
+    const barrelGeo = new THREE.CylinderGeometry(0.42, 0.44, 1.18, 12);
+    const bandGeo = new THREE.CylinderGeometry(0.445, 0.445, 0.22, 12);
+    const hydrantGeo = new THREE.CylinderGeometry(0.18, 0.22, 0.82, 10);
+    const barrelMat = new THREE.MeshStandardMaterial({
+      color: 0xdc2626,
+      roughness: 0.42,
+      metalness: 0.45,
+    });
+    const bandMat = new THREE.MeshStandardMaterial({
+      color: 0xfacc15,
+      emissive: 0xf59e0b,
+      emissiveIntensity: 0.2,
+      roughness: 0.35,
+    });
+    const hydrantMat = new THREE.MeshStandardMaterial({
+      color: 0x0284c7,
+      roughness: 0.36,
+      metalness: 0.55,
+    });
+    this.disposables.push(barrelGeo, bandGeo, hydrantGeo, barrelMat, bandMat, hydrantMat);
+
+    const spots: [number, number][] = [
+      [-15, -15], [15, -15], [-15, 15], [15, 15],
+      [-29, -15], [29, -15], [-29, 15], [29, 15],
+      [-15, -29], [15, -29], [-15, 29], [15, 29],
+      [-59, -15], [59, -15], [-59, 15], [59, 15],
+      [-15, -59], [15, -59], [-15, 59], [15, 59],
+    ];
+    for (let i = 0; i < spots.length; i++) {
+      const [px, pz] = spots[i];
+      const py = this.groundHeightAt(px, pz);
+      const isBarrel = i % 3 !== 2;
+      const g = new THREE.Group();
+      if (isBarrel) {
+        const body = new THREE.Mesh(barrelGeo, barrelMat);
+        body.position.y = 0.59;
+        const band = new THREE.Mesh(bandGeo, bandMat);
+        band.position.y = 0.62;
+        g.add(body, band);
+      } else {
+        const body = new THREE.Mesh(hydrantGeo, hydrantMat);
+        body.position.y = 0.41;
+        g.add(body);
+      }
+      g.position.set(px, py, pz);
+      this.scene.add(g);
+      this.streetProps.push({
+        kind: isBarrel ? 'barrel' : 'hydrant',
+        mesh: g,
+        x: px,
+        y: py,
+        z: pz,
+        detonated: false,
+      });
+    }
+  }
+
+  private triggerStreetPropsInRadius(cx: number, cz: number, radius: number): void {
+    const rSq = (radius + 1.1) * (radius + 1.1);
+    for (let i = 0; i < this.streetProps.length; i++) {
+      const sp = this.streetProps[i];
+      if (sp.detonated) continue;
+      const dx = sp.x - cx;
+      const dz = sp.z - cz;
+      if (dx * dx + dz * dz > rSq) continue;
+      sp.detonated = true;
+      sp.mesh.visible = false;
+      _hitPos.set(sp.x, sp.y + 0.6, sp.z);
+      if (sp.kind === 'barrel') {
+        this.weaponFx.spawnRing(sp.x, sp.y + 0.2, sp.z, 0xf97316, 0.5, 11, 0.44, 0.95);
+        this.weaponFx.spawnDebrisBurst(_hitPos, 0xf97316, 18, 14, false);
+        this.carveCraterAt(sp.x, sp.z, 4.5, 0.85, 0.9);
+        this.handleExplosiveBlast(_hitPos, 11.5, 22, 110, 'fuel-barrel', 'Fuel Barrel Blast');
+        playWeaponSfx('c4-detonate');
+      } else {
+        this.weaponFx.spawnRing(sp.x, sp.y + 0.25, sp.z, 0x38bdf8, 0.4, 7.5, 0.55, 0.9);
+        this.weaponFx.spawnDebrisBurst(_hitPos, 0x7dd3fc, 22, 15, false);
+        playWeaponSfx('cryo-freeze');
+      }
+    }
+  }
+
+  private spawnRubbleMound(x: number, y: number, z: number, radius: number): void {
+    if (!this.rubbleGeo) {
+      this.rubbleGeo = new THREE.DodecahedronGeometry(1, 1);
+      this.rubbleMat = new THREE.MeshStandardMaterial({
+        color: 0x475569,
+        roughness: 0.94,
+        metalness: 0.08,
+      });
+      this.disposables.push(this.rubbleGeo, this.rubbleMat);
+    }
+    const mound = new THREE.Mesh(this.rubbleGeo, this.rubbleMat!);
+    mound.scale.set(radius * 0.95, Math.max(1.2, radius * 0.28), radius * 0.95);
+    mound.position.set(x, y + 0.15, z);
+    mound.rotation.y = (x * 0.37 + z * 0.71) % (Math.PI * 2);
+    this.scene.add(mound);
+    this.rubbleMeshes.push(mound);
+  }
+
+  private updateCollapsingBuildings(dt: number): void {
+    for (let i = this.collapsingBuildings.length - 1; i >= 0; i--) {
+      const cb = this.collapsingBuildings[i];
+      cb.age += dt;
+      const t = Math.min(1, cb.age / cb.duration);
+      const ease = t * t;
+      cb.rig.group.position.y = cb.initY - cb.height * 0.82 * ease;
+      cb.rig.group.rotation.set(
+        cb.tiltDirZ * cb.maxTilt * ease,
+        cb.initRotY,
+        -cb.tiltDirX * cb.maxTilt * ease
+      );
+      cb.dustAccum += dt;
+      if (cb.dustAccum >= 0.24) {
+        cb.dustAccum = 0;
+        _hitPos.set(
+          cb.x + (Math.random() - 0.5) * 4,
+          cb.initY + 1.2,
+          cb.z + (Math.random() - 0.5) * 4
+        );
+        this.weaponFx.spawnDebrisBurst(_hitPos, 0x94a3b8, 6, 8.5, false);
+      }
+      if (t >= 1) {
+        cb.rig.group.visible = false;
+        this.collapsingBuildings.splice(i, 1);
+      }
+    }
+  }
+
   private damageStructuresAt(cx: number, cz: number, radius: number, damage: number): boolean {
+    this.triggerStreetPropsInRadius(cx, cz, radius);
     const streamedDestroyed = this.chunkManager
       ? this.chunkManager.damageStreamedPropsAt(cx, cz, radius)
       : 0;
@@ -4607,9 +5132,31 @@ export class SurfaceWorldEngine {
         } else if (s.kind === 'biodome' && this.alienSiteRigs[s.instanceIndex]) {
           anyMajorChanged = true;
           const rig = this.alienSiteRigs[s.instanceIndex];
-          rig.group.visible = false;
-          this.weaponFx.spawnDebrisBurst(_hitPos, rig.debrisColorHex, 16, 12.0, false);
-          this.weaponFx.spawnDebrisBurst(_hitPos, rig.glowColorHex, 12, 10.0, false);
+          const initPos = this.alienSiteInitPos[s.instanceIndex] ?? {
+            y: rig.group.position.y,
+            rotY: rig.group.rotation.y,
+          };
+          const dx = s.x - cx;
+          const dz = s.z - cz;
+          const dLen = Math.hypot(dx, dz) || 1;
+          this.collapsingBuildings.push({
+            rig,
+            initY: initPos.y,
+            initRotY: initPos.rotY,
+            x: s.x,
+            z: s.z,
+            height: Math.max(10, rig.roofTopY || s.radius * 2.4),
+            tiltDirX: dx / dLen,
+            tiltDirZ: dz / dLen,
+            age: 0,
+            duration: 2.2,
+            maxTilt: 0.64 + ((s.instanceIndex * 0.13) % 0.28),
+            dustAccum: 0,
+          });
+          this.spawnRubbleMound(s.x, s.y, s.z, s.radius);
+          this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.28);
+          this.weaponFx.spawnDebrisBurst(_hitPos, rig.debrisColorHex, 18, 12.5, false);
+          this.weaponFx.spawnDebrisBurst(_hitPos, rig.glowColorHex, 12, 10.5, false);
           playWeaponSfx('structure-collapse');
         } else if (s.kind === 'beacon' && this.beaconGroup) {
           anyMajorChanged = true;
@@ -4922,7 +5469,8 @@ export class SurfaceWorldEngine {
       const gx = origin.x + dir.x * t;
       const gy = origin.y + dir.y * t;
       const gz = origin.z + dir.z * t;
-      const terrY = this.groundHeightAt(gx, gz);
+      const rawTerrY = this.groundHeightAt(gx, gz);
+      const terrY = this.hasLiquidOcean && rawTerrY < -1.65 ? -1.65 : rawTerrY;
       if (gy <= terrY) {
         let lo = prevT;
         let hi = t;
@@ -4931,7 +5479,9 @@ export class SurfaceWorldEngine {
           const mx = origin.x + dir.x * mid;
           const my = origin.y + dir.y * mid;
           const mz = origin.z + dir.z * mid;
-          if (my <= this.groundHeightAt(mx, mz)) hi = mid;
+          const rawMidY = this.groundHeightAt(mx, mz);
+          const midTerrY = this.hasLiquidOcean && rawMidY < -1.65 ? -1.65 : rawMidY;
+          if (my <= midTerrY) hi = mid;
           else lo = mid;
         }
         bestDist = hi;
@@ -4939,7 +5489,8 @@ export class SurfaceWorldEngine {
         bestNpcIdx = -1;
         bestX = origin.x + dir.x * hi;
         bestZ = origin.z + dir.z * hi;
-        bestY = this.groundHeightAt(bestX, bestZ) + 0.06;
+        const rawEndY = this.groundHeightAt(bestX, bestZ);
+        bestY = (this.hasLiquidOcean && rawEndY < -1.65 ? -1.65 : rawEndY) + 0.06;
         break;
       }
       prevT = t;
@@ -5264,9 +5815,48 @@ export class SurfaceWorldEngine {
     for (let i = 0; i < this.domeDishMounts.length; i++) {
       this.domeDishMounts[i].visible = true;
     }
+    this.collapsingBuildings.length = 0;
+    for (let i = 0; i < this.rubbleMeshes.length; i++) {
+      this.scene.remove(this.rubbleMeshes[i]);
+    }
+    this.rubbleMeshes.length = 0;
+    for (let i = 0; i < this.streetProps.length; i++) {
+      this.streetProps[i].detonated = false;
+      this.streetProps[i].mesh.visible = true;
+    }
+    for (let i = 0; i < this.earthLampProps.length; i++) {
+      const lp = this.earthLampProps[i];
+      lp.fallen = false;
+      lp.fallProgress = 0;
+      lp.group.position.set(lp.x, lp.baseY, lp.z);
+      lp.group.rotation.x = 0;
+      lp.group.rotation.z = 0;
+      lp.group.visible = true;
+    }
+    clearSurfacePlanetaryEffects(this.surfaceEffects);
+    this.abyssFallSec = 0;
+    for (const grp of this.boreHoleMeshes.values()) {
+      this.scene.remove(grp);
+    }
+    this.boreHoleMeshes.clear();
+    for (const v of this.plungingMoonVisuals.values()) {
+      this.scene.remove(v.group);
+    }
+    this.plungingMoonVisuals.clear();
+    if (this.nanoSwarmMesh) {
+      this.nanoSwarmMesh.visible = false;
+    }
+    if (this.drivingVehicleIdx >= 0) {
+      this.exitDrivingVehicle();
+    }
     for (let i = 0; i < this.alienSiteRigs.length; i++) {
       const rig = this.alienSiteRigs[i];
+      const initPos = this.alienSiteInitPos[i];
       rig.group.visible = true;
+      if (initPos) {
+        rig.group.position.y = initPos.y;
+        rig.group.rotation.set(0, initPos.rotY, 0);
+      }
       if (rig.canopyMesh) rig.canopyMesh.visible = true;
     }
     if (this.beaconGroup) {
@@ -5493,7 +6083,6 @@ export class SurfaceWorldEngine {
     const fxX = muzzleOrigin.x + skyHit.dirX * 92;
     const fxY = muzzleOrigin.y + skyHit.dirY * 92;
     const fxZ = muzzleOrigin.z + skyHit.dirZ * 92;
-    this.weaponFx.spawnRing(fxX, fxY, fxZ, accentNum, 1.8, 18, 0.48, 0.95, Math.PI * 0.5, 0);
 
     const res = this.orbitalBridge?.strikeCosmicTarget?.(
       this.planet.id,
@@ -5514,7 +6103,9 @@ export class SurfaceWorldEngine {
           label = `${res.targetName.toUpperCase()} SUPERNOVA TRIGGERED!`;
           this.cameraTrauma = 1;
           playWeaponSfx('star-supernova');
-          this.weaponFx.spawnRing(fxX, fxY, fxZ, 0xfef08a, 4, 48, 0.9, 1, Math.PI * 0.5, 0);
+        } else if (weaponId === 'black-hole') {
+          label = `${res.targetName.toUpperCase()} DEPLOYED`;
+          playWeaponSfx('black-hole');
         } else {
           label = `${res.targetName.toUpperCase()} · ${Math.max(1, Math.round(res.hpRatio * 100))}%`;
           playWeaponSfx('star-flare');
@@ -5523,7 +6114,6 @@ export class SurfaceWorldEngine {
         label = `${res.targetName.toUpperCase()} SHATTERED!`;
         this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.65);
         playWeaponSfx('moon-shatter');
-        this.weaponFx.spawnRing(fxX, fxY, fxZ, 0xf97316, 3, 34, 0.72, 0.96, Math.PI * 0.5, 0);
         _hitPos.set(fxX, fxY, fxZ);
         this.weaponFx.spawnDebrisBurst(_hitPos, accentNum, 28, 22, false);
       } else {
@@ -5546,6 +6136,48 @@ export class SurfaceWorldEngine {
       destroyed: false,
       accentHex,
     });
+    return true;
+  }
+
+  private tryInterceptShotWithShield(
+    muzzleOrigin: THREE.Vector3,
+    dir: THREE.Vector3,
+    damage: number,
+    accentNum: number,
+    accentHex: string,
+    beamWidth: number,
+    forceIntercept = false
+  ): boolean {
+    if (this.lastOrbitalShieldRatio <= 0.01) return false;
+    if (!forceIntercept && dir.y <= 0.04) return false;
+    const shieldRadius = 620;
+    const hitDist = Math.max(120, shieldRadius * 0.92);
+    _rayEnd.copy(muzzleOrigin).addScaledVector(dir, hitDist);
+    this.weaponFx.spawnColoredBeam(muzzleOrigin, _rayEnd, accentNum, 0x99f6e4, beamWidth, 0.34);
+    this.weaponFx.spawnRing(_rayEnd.x, _rayEnd.y, _rayEnd.z, 0x2dd4bf, 4, 48, 0.55, 0.95);
+    this.weaponFx.spawnDebrisBurst(_rayEnd, 0x5eead4, 14, 28, false);
+    if (this.surfaceShieldMat) {
+      this.surfaceShieldMat.uniforms.uImpactDir.value.set(dir.x, dir.y, dir.z).normalize();
+    }
+    this.surfaceShieldRipple = 1.0;
+    const res = this.orbitalBridge?.damagePlanetShield?.(
+      this.planet.id,
+      Math.max(8, damage),
+      dir.x,
+      Math.max(0.15, dir.y),
+      dir.z
+    );
+    const nextRatio = res ? res.hpRatio : Math.max(0, this.lastOrbitalShieldRatio - 0.12);
+    this.lastOrbitalShieldRatio = res && res.broke ? 0 : nextRatio;
+    this.callbacks.onCosmicStrikeFeedback?.({
+      label: res?.broke ? 'SHIELD BROKEN' : `SHIELD ${Math.max(1, Math.round(nextRatio * 100))}%`,
+      hpRatio: nextRatio,
+      destroyed: Boolean(res?.broke),
+      accentHex: res?.broke ? '#F43F5E' : '#14B8A6',
+    });
+    this.callbacks.onHitFeedback?.(res?.broke ? 'kill' : 'body');
+    this.cameraTrauma = Math.min(1, this.cameraTrauma + (res?.broke ? 0.65 : 0.24));
+    playWeaponSfx(res?.broke ? 'cryo-shatter' : 'shield-block');
     return true;
   }
 
@@ -5578,48 +6210,65 @@ export class SurfaceWorldEngine {
     const accentNum = parseInt(spec.accentHex.replace('#', ''), 16) || 0xf59e0b;
 
     if (spec.id === 'terra-shield') {
-      this.resetColonists();
-      this.orbitalBridge?.strikeCosmicTarget?.(
+      const shieldRes = this.orbitalBridge?.strikeCosmicTarget?.(
         this.planet.id,
         'planet',
         null,
         'terra-shield',
         0,
-        spec.accentHex
+        spec.accentHex,
+        _boltDir.x,
+        Math.max(0.4, Math.abs(_boltDir.y)),
+        _boltDir.z
       );
-      this.weaponFx.spawnRing(
-        this.playerPos.x,
-        this.playerPos.y,
-        this.playerPos.z,
-        0x34d399,
-        1.2,
-        36,
-        0.75,
-        0.95
-      );
+      if (shieldRes?.hit && !shieldRes.destroyed) {
+        this.playerSurvival.hp = this.playerSurvival.maxHp;
+        this.emitPlayerSurvival(true);
+        this.weaponFx.spawnRing(
+          this.playerPos.x,
+          this.playerPos.y,
+          this.playerPos.z,
+          0x14b8a6,
+          1.2,
+          36,
+          0.72,
+          0.95
+        );
+        this.callbacks.onCosmicStrikeFeedback?.({
+          label: `${this.planet.name.toUpperCase()} SHIELD ACTIVE · ${Math.max(1, Math.round(shieldRes.hpRatio * 100))}%`,
+          hpRatio: shieldRes.hpRatio,
+          destroyed: false,
+          accentHex: spec.accentHex,
+        });
+      }
       playWeaponSfx('terra-shield');
-      this.callbacks.onCosmicStrikeFeedback?.({
-        label: `${this.planet.name.toUpperCase()} & COLONY RESTORED`,
-        hpRatio: 1,
-        destroyed: false,
-        accentHex: spec.accentHex,
-      });
       this.syncDataset();
       return true;
     }
 
     const skyHit = this.castSkyTargetHit(_boltDir);
+    const width =
+      spec.id === 'death-beam' || spec.id === 'solar-flare'
+        ? 4.2
+        : spec.id === 'railgun' || spec.id === 'nova-bomb'
+          ? 3.2
+          : 2.2;
+    const skyDamage =
+      spec.damage > 0
+        ? Math.max(24, spec.damage * (spec.continuous ? 1.85 : 1.4))
+        : 22;
+
+    if (
+      this.lastOrbitalShieldRatio > 0.01 &&
+      spec.id !== 'moon-throw' &&
+      (skyHit !== null || _boltDir.y > 0.05)
+    ) {
+      this.tryInterceptShotWithShield(_boltOrigin, _boltDir, skyDamage, accentNum, spec.accentHex, width, true);
+      this.syncDataset();
+      return true;
+    }
+
     if (skyHit) {
-      const skyDamage =
-        spec.damage > 0
-          ? Math.max(24, spec.damage * (spec.continuous ? 1.85 : 1.4))
-          : 22;
-      const width =
-        spec.id === 'death-beam' || spec.id === 'solar-flare'
-          ? 4.2
-          : spec.id === 'railgun' || spec.id === 'nova-bomb'
-            ? 3.2
-            : 2.2;
       this.dispatchCosmicSkyHit(skyHit, spec.id, skyDamage, spec.accentHex, _boltOrigin, width);
       playWeaponSfx(spec.id);
       this.cameraTrauma = Math.min(1, this.cameraTrauma + (spec.continuous ? 0.16 : 0.36));
@@ -5627,42 +6276,52 @@ export class SurfaceWorldEngine {
       return true;
     }
 
-    if (spec.id === 'black-hole' && _boltDir.y > 0.14) {
-      const res = this.orbitalBridge?.strikeCosmicTarget?.(
-        this.planet.id,
-        'space',
-        null,
-        'black-hole',
-        spec.damage,
-        spec.accentHex,
-        _boltDir.x,
-        _boltDir.y,
-        _boltDir.z
-      );
+    const orbitalTargetKind =
+      spec.id === 'black-hole' || spec.id === 'wormhole-rift' ? 'space' : 'planet';
+    const orbitalRes = this.orbitalBridge?.strikeCosmicTarget?.(
+      this.planet.id,
+      orbitalTargetKind,
+      null,
+      spec.id,
+      spec.damage,
+      spec.accentHex,
+      _boltDir.x,
+      _boltDir.y,
+      _boltDir.z
+    );
+
+    if (
+      spec.id === 'black-hole' ||
+      spec.id === 'wormhole-rift' ||
+      spec.id === 'invasion-fleet'
+    ) {
       _rayEnd.copy(_boltOrigin).addScaledVector(_boltDir, 220);
-      this.weaponFx.spawnColoredBeam(_boltOrigin, _rayEnd, 0xa855f7, 0xf3e8ff, 3.0, 0.45);
-      const bx = _boltOrigin.x + _boltDir.x * 85;
-      const by = _boltOrigin.y + _boltDir.y * 85;
-      const bz = _boltOrigin.z + _boltDir.z * 85;
-      this.weaponFx.spawnRing(bx, by, bz, 0xa855f7, 2.5, 28, 0.72, 0.95, Math.PI * 0.5, 0);
-      playWeaponSfx('black-hole');
-      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.42);
+      this.weaponFx.spawnColoredBeam(_boltOrigin, _rayEnd, accentNum, 0xffffff, 2.6, 0.36);
+      playWeaponSfx(spec.id);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.38);
+      const deployLabel =
+        spec.id === 'black-hole'
+          ? 'SINGULARITY'
+          : spec.id === 'wormhole-rift'
+            ? 'PORTAL OPEN'
+            : 'ARMADA';
       this.callbacks.onCosmicStrikeFeedback?.({
-        label: res?.hit ? 'ORBITAL SINGULARITY DEPLOYED' : 'SINGULARITY LAUNCHED',
-        hpRatio: 1,
-        destroyed: false,
+        label: deployLabel,
+        hpRatio: orbitalRes?.hpRatio ?? 1,
+        destroyed: Boolean(orbitalRes?.destroyed),
         accentHex: spec.accentHex,
       });
+      this.triggerPanicAround(this.playerPos.x, this.playerPos.z, 55);
       this.syncDataset();
       return true;
     }
 
-    const groundHit = this.castSurfaceShotRay(this.camera.position, _boltDir, 260);
+    const groundHit = this.castSurfaceShotRay(this.camera.position, _boltDir, 320);
     let gx = groundHit.hitX;
     let gz = groundHit.hitZ;
     if (groundHit.kind === 'none') {
-      gx = this.playerPos.x + _boltDir.x * 58;
-      gz = this.playerPos.z + _boltDir.z * 58;
+      gx = this.playerPos.x + _boltDir.x * 68;
+      gz = this.playerPos.z + _boltDir.z * 68;
     }
     if (this.isGasGiant) {
       const maxR = this.getWalkMaxRadius() - 2;
@@ -5675,7 +6334,53 @@ export class SurfaceWorldEngine {
     const gy = groundHit.kind === 'none' ? this.groundHeightAt(gx, gz) : groundHit.hitY;
     _hitPos.set(gx, gy, gz);
 
-    if (
+    if (spec.id === 'space-worm') {
+      this.weaponFx.spawnColoredBeam(_boltOrigin, _hitPos, accentNum, 0xfdf2f8, 2.8, 0.34);
+      this.orbitalPhenomena?.setLeviathanGroundAnchor(gx, gz);
+      this.carveCraterAt(gx, gz, 22, 4.2, 1.0);
+      addSurfaceBoreHole(this.surfaceEffects, gx, gz, 20, 'through-planet');
+      addSurfaceEffectZone(this.surfaceEffects, 'heat', gx, gz, 24, 42, 6, 0.02);
+      this.damageStructuresAt(gx, gz, 30, 320);
+      this.handleExplosiveBlast(_hitPos, 28, 36, 160, 'space-worm', 'Space Leviathan');
+      this.weaponFx.spawnRing(gx, gy + 0.3, gz, 0xf472b6, 1.4, 34, 0.68, 0.95);
+      this.callbacks.onCosmicStrikeFeedback?.({
+        label: 'LEVIATHAN',
+        hpRatio: orbitalRes?.hpRatio ?? 1,
+        destroyed: Boolean(orbitalRes?.destroyed),
+        accentHex: spec.accentHex,
+      });
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.54);
+    } else if (spec.id === 'grey-goo') {
+      this.weaponFx.spawnColoredBeam(_boltOrigin, _hitPos, 0xa855f7, 0xf5d0fe, 2.6, 0.32);
+      addSurfaceEffectZone(this.surfaceEffects, 'goo', gx, gz, 20, 680, 18, 0);
+      this.weaponFx.spawnRing(gx, gy + 0.25, gz, 0xa855f7, 1.0, 24, 0.55, 0.92);
+      this.callbacks.onCosmicStrikeFeedback?.({
+        label: 'NANO-SWARM',
+        hpRatio: orbitalRes?.hpRatio ?? 1,
+        destroyed: Boolean(orbitalRes?.destroyed),
+        accentHex: spec.accentHex,
+      });
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.24);
+    } else if (spec.id === 'moon-throw') {
+      this.weaponFx.spawnColoredBeam(_boltOrigin, _hitPos, 0xf59e0b, 0xfef3c7, 2.2, 0.3);
+      spawnSurfacePlungingMoon(
+        this.surfaceEffects,
+        gx,
+        gz,
+        _boltDir.x * 0.52 + 0.14,
+        0.78,
+        _boltDir.z * 0.52 + 0.12,
+        4.6
+      );
+      this.weaponFx.spawnRing(gx, gy + 0.25, gz, 0xf59e0b, 1.0, 34, 1.1, 0.92);
+      this.callbacks.onCosmicStrikeFeedback?.({
+        label: 'MOON INBOUND',
+        hpRatio: orbitalRes?.hpRatio ?? 1,
+        destroyed: Boolean(orbitalRes?.destroyed),
+        accentHex: spec.accentHex,
+      });
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.34);
+    } else if (
       spec.id === 'solar-lance' ||
       spec.id === 'death-beam' ||
       spec.id === 'railgun' ||
@@ -5683,9 +6388,19 @@ export class SurfaceWorldEngine {
     ) {
       const beamW = spec.id === 'death-beam' || spec.id === 'solar-flare' ? 3.8 : 2.1;
       this.weaponFx.spawnColoredBeam(_boltOrigin, _hitPos, accentNum, 0xffffff, beamW, 0.28);
-      const blastR = spec.id === 'death-beam' ? 24 : spec.id === 'solar-flare' ? 20 : 12;
+      const blastR = spec.id === 'death-beam' ? 24 : spec.id === 'solar-flare' ? 22 : 12;
       const craterR = spec.id === 'death-beam' ? 16 : spec.id === 'solar-flare' ? 14 : 7.5;
-      this.carveCraterAt(gx, gz, craterR, craterR * 0.2, 1.0);
+      this.carveCraterAt(gx, gz, craterR, craterR * 0.22, 1.0);
+      if (spec.id === 'death-beam') {
+        addSurfaceBoreHole(this.surfaceEffects, gx, gz, 18, 'through-planet');
+      } else if (spec.id === 'railgun') {
+        addSurfaceBoreHole(this.surfaceEffects, gx, gz, 9.5, 'pit');
+      }
+      if (spec.id === 'solar-flare' || spec.id === 'solar-lance' || spec.id === 'death-beam') {
+        const initHeatR = spec.id === 'solar-flare' ? 28 : spec.id === 'death-beam' ? 24 : 16;
+        const maxHeatR = spec.id === 'solar-flare' ? 240 : spec.id === 'death-beam' ? 140 : 64;
+        addSurfaceEffectZone(this.surfaceEffects, 'heat', gx, gz, initHeatR, maxHeatR, 14, 0.012);
+      }
       this.damageStructuresAt(gx, gz, blastR, spec.id === 'death-beam' ? 320 : 180);
       this.handleExplosiveBlast(
         _hitPos,
@@ -5696,87 +6411,59 @@ export class SurfaceWorldEngine {
         spec.name
       );
       this.weaponFx.spawnRing(gx, gy + 0.3, gz, accentNum, 1.0, blastR * 1.15, 0.45, 0.95);
-      const planetRes = this.orbitalBridge?.strikeCosmicTarget?.(
-        this.planet.id,
-        'planet',
-        null,
-        spec.id,
-        Math.max(8, spec.damage * 0.28),
-        spec.accentHex
-      );
-      if (planetRes && planetRes.hit && !planetRes.destroyed && spec.id === 'death-beam') {
+      if (orbitalRes && orbitalRes.hit && !orbitalRes.destroyed) {
         this.callbacks.onCosmicStrikeFeedback?.({
-          label: `${this.planet.name.toUpperCase()} CRUST · ${Math.max(1, Math.round(planetRes.hpRatio * 100))}%`,
-          hpRatio: planetRes.hpRatio,
+          label: `${Math.max(1, Math.round(orbitalRes.hpRatio * 100))}%`,
+          hpRatio: orbitalRes.hpRatio,
           destroyed: false,
           accentHex: spec.accentHex,
         });
       }
       this.cameraTrauma = Math.min(1, this.cameraTrauma + (spec.continuous ? 0.18 : 0.46));
-    } else if (
-      spec.id === 'meteor-barrage' ||
-      spec.id === 'moon-throw' ||
-      spec.id === 'mirv-nukes' ||
-      spec.id === 'invasion-fleet'
-    ) {
-      const count = spec.id === 'moon-throw' ? 1 : spec.id === 'mirv-nukes' ? 3 : 2;
-      const spread = spec.id === 'moon-throw' ? 0 : 14;
-      for (let k = 0; k < count; k++) {
-        const tx = gx + (k === 0 ? 0 : (Math.random() - 0.5) * spread * 2);
-        const tz = gz + (k === 0 ? 0 : (Math.random() - 0.5) * spread * 2);
-        const ty = this.groundHeightAt(tx, tz);
-        if (spec.id === 'invasion-fleet') {
-          this.weaponFx.spawnOrbitalStrikeBeacon(tx, ty + 0.05, tz);
-        } else {
-          this.weaponFx.spawnSkyMeteor(
-            new THREE.Vector3(tx, ty, tz),
-            spec.id === 'moon-throw' ? 26 : 16,
-            spec.id === 'moon-throw' ? 42 : 28
-          );
-        }
-      }
-      if (spec.id === 'moon-throw' || spec.id === 'mirv-nukes') {
-        this.orbitalBridge?.strikeCosmicTarget?.(
-          this.planet.id,
-          'planet',
-          null,
-          spec.id,
-          spec.damage * 0.22,
-          spec.accentHex
+    } else if (spec.id === 'meteor-barrage' || spec.id === 'mirv-nukes') {
+      if (this.lastOrbitalShieldRatio > 0.01) {
+        this.tryInterceptShotWithShield(
+          _boltOrigin,
+          _hitPos.set(_boltDir.x * 0.35, 0.88, _boltDir.z * 0.35).normalize(),
+          spec.id === 'mirv-nukes' ? 62 : 44,
+          accentNum,
+          spec.accentHex,
+          3.4,
+          true
         );
+      } else {
+        const count = spec.id === 'mirv-nukes' ? 3 : 2;
+        for (let k = 0; k < count; k++) {
+          const tx = gx + (k === 0 ? 0 : (Math.random() - 0.5) * 28);
+          const tz = gz + (k === 0 ? 0 : (Math.random() - 0.5) * 28);
+          const ty = this.groundHeightAt(tx, tz);
+          this.weaponFx.spawnSkyMeteor(new THREE.Vector3(tx, ty, tz), 16, 28);
+        }
       }
       this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.34);
     } else if (spec.id === 'nova-bomb') {
       this.weaponFx.spawnMiniNuke(_boltOrigin, _boltDir, 44, 30);
-      this.orbitalBridge?.strikeCosmicTarget?.(
-        this.planet.id,
-        'planet',
-        null,
-        'nova-bomb',
-        spec.damage * 0.45,
-        spec.accentHex
-      );
+      addSurfaceBoreHole(this.surfaceEffects, gx, gz, 22, 'through-planet');
+      this.callbacks.onCosmicStrikeFeedback?.({
+        label: 'CORE NOVA',
+        hpRatio: orbitalRes?.hpRatio ?? 1,
+        destroyed: Boolean(orbitalRes?.destroyed),
+        accentHex: spec.accentHex,
+      });
       this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.52);
-    } else if (spec.id === 'black-hole' || spec.id === 'wormhole-rift') {
-      if (spec.id === 'black-hole') {
-        this.weaponFx.spawnVortexOrb(_boltOrigin, _boltDir, 24, 34);
-      } else {
-        this.weaponFx.spawnAntiGravField(_hitPos, 20);
-      }
-      this.weaponFx.spawnRing(gx, gy + 0.3, gz, accentNum, 1.2, 22, 0.55, 0.92);
-      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.28);
     } else if (spec.id === 'cryo-ray') {
       this.weaponFx.spawnColoredBeam(_boltOrigin, _hitPos, 0x67e8f9, 0xf0f9ff, 2.2, 0.24);
-      this.weaponFx.spawnRing(gx, gy + 0.2, gz, 0x67e8f9, 0.8, 16, 0.42, 0.9);
+      addSurfaceEffectZone(this.surfaceEffects, 'cryo', gx, gz, 24, 175, 16, 0);
+      this.weaponFx.spawnRing(gx, gy + 0.2, gz, 0x67e8f9, 0.8, 22, 0.48, 0.9);
       for (let i = 0; i < this.people.length; i++) {
         const p = this.people[i];
         if (p.combat.gibbed || !p.combat.alive) continue;
-        if (Math.hypot(p.pos.x - gx, p.pos.y - gz) <= 14) {
+        if (Math.hypot(p.pos.x - gx, p.pos.y - gz) <= 20) {
           p.combat.burnTimer = 0;
           p.physics.x = p.pos.x;
           p.physics.z = p.pos.y;
           p.physics.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
-          applyNpcFreeze(p.physics, _boltDir.x * 12, _boltDir.z * 12, 6.5);
+          applyNpcFreeze(p.physics, _boltDir.x * 12, _boltDir.z * 12, 7.5);
           p.iceBlock.visible = true;
         }
       }
@@ -5792,15 +6479,14 @@ export class SurfaceWorldEngine {
         this.weaponFx.spawnRing(ox, oy + 0.2, oz, 0x60a5fa, 0.5, 9, 0.35, 0.9);
         this.damageStructuresAt(ox, oz, 10, 110);
       }
-      this.handleExplosiveBlast(_hitPos, 18, 28, 130, 'lightning-storm', 'Orbital Ion Storm');
+      this.handleExplosiveBlast(_hitPos, 18, 28, 130, 'lightning-storm', 'Ion Storm');
+      this.callbacks.onCosmicStrikeFeedback?.({
+        label: 'ION STORM',
+        hpRatio: orbitalRes?.hpRatio ?? 1,
+        destroyed: Boolean(orbitalRes?.destroyed),
+        accentHex: spec.accentHex,
+      });
       this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.38);
-    } else {
-      this.carveCraterAt(gx, gz, 12, 2.6, 0.95);
-      this.damageStructuresAt(gx, gz, 18, 200);
-      this.handleExplosiveBlast(_hitPos, 18, 30, 165, spec.id, spec.name);
-      this.weaponFx.spawnRing(gx, gy + 0.2, gz, accentNum, 0.8, 20, 0.52, 0.92);
-      this.weaponFx.spawnDebrisBurst(_hitPos, accentNum, 20, 16, false);
-      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.32);
     }
 
     this.triggerPanicAround(gx, gz, 38);
@@ -5838,6 +6524,25 @@ export class SurfaceWorldEngine {
     this.lastThreatX = this.playerPos.x;
     this.lastThreatZ = this.playerPos.z;
     this.weaponViewmodel?.triggerFire();
+
+    if (this.lastOrbitalShieldRatio > 0.01 && _boltDir.y > 0.06) {
+      const quickHit = this.castSurfaceShotRay(this.camera.position, _boltDir, 180);
+      if (quickHit.kind === 'none') {
+        this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.05, _boltOrigin);
+        const gAccent = parseInt(spec.accentHex.replace('#', ''), 16) || 0x38bdf8;
+        this.tryInterceptShotWithShield(
+          _boltOrigin,
+          _boltDir,
+          Math.max(10, spec.impulse * 0.65),
+          gAccent,
+          spec.accentHex,
+          1.4,
+          true
+        );
+        this.syncDataset();
+        return true;
+      }
+    }
 
     if (this.activeWeapon === 'pulse-blaster') {
       this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.05, _boltOrigin);
@@ -7405,6 +8110,187 @@ export class SurfaceWorldEngine {
     playWeaponSfx('jump');
   }
 
+  private getVehicleDisplayLabel(idx: number): string {
+    const rv = this.roverEntities[idx];
+    if (!rv) return 'Vehicle';
+    if (rv.traffic) {
+      switch (rv.traffic.assetKey) {
+        case 'sedan_sports':
+          return 'Sports Car';
+        case 'truck':
+          return 'Utility Truck';
+        case 'ambulance':
+          return 'Ambulance';
+        default:
+          return 'City Sedan';
+      }
+    }
+    return 'Planetary Rover';
+  }
+
+  private exitDrivingVehicle(): void {
+    if (this.drivingVehicleIdx < 0) return;
+    const rv = this.roverEntities[this.drivingVehicleIdx];
+    if (rv && this.drivingState) {
+      const sideX = Math.cos(this.drivingState.yaw) * 2.8;
+      const sideZ = -Math.sin(this.drivingState.yaw) * 2.8;
+      const ex = this.drivingState.x + sideX;
+      const ez = this.drivingState.z + sideZ;
+      const ey = this.groundHeightAt(ex, ez);
+      this.playerPos.set(ex, ey + EYE_HEIGHT, ez);
+      this.yaw = this.drivingState.yaw + Math.PI;
+      this.targetYaw = this.yaw;
+      this.pitch = -0.05;
+      this.targetPitch = -0.05;
+      rv.rig.root.rotation.order = 'XYZ';
+      rv.rig.root.rotation.set(0, this.drivingState.yaw, 0);
+    }
+    this.drivingVehicleIdx = -1;
+    this.drivingState = null;
+    this.driveLookYawOffset = 0;
+    this.callbacks.onVehicleHudChange?.({
+      driving: false,
+      vehicleLabel: '',
+      speedKmh: 0,
+      boostFuel: 1,
+      nearbyLabel: null,
+    });
+  }
+
+  public toggleDriveVehicle(): boolean {
+    if (!this.playerSurvival.alive || this.planetDestroyed) return false;
+    if (this.drivingVehicleIdx >= 0) {
+      this.exitDrivingVehicle();
+      playWeaponSfx('ui-weapon-holster');
+      return false;
+    }
+    this.drivableCandidatesScratch.length = 0;
+    for (let i = 0; i < this.roverEntities.length; i++) {
+      const rv = this.roverEntities[i];
+      this.drivableCandidatesScratch.push({
+        index: i,
+        x: rv.state.x,
+        z: rv.state.z,
+        destroyed: rv.state.destroyed,
+        label: this.getVehicleDisplayLabel(i),
+      });
+    }
+    const found = findNearestDrivableVehicle(
+      this.playerPos.x,
+      this.playerPos.z,
+      this.drivableCandidatesScratch,
+      6.5
+    );
+    if (!found) return false;
+    const rv = this.roverEntities[found.index];
+    this.setSniperScoped(false);
+    this.drivingVehicleIdx = found.index;
+    this.drivingState = createDrivingVehicleState(
+      rv.state.x,
+      rv.state.y,
+      rv.state.z,
+      rv.state.yaw
+    );
+    this.driveLookYawOffset = 0;
+    this.playerVel.set(0, 0, 0);
+    this.verticalVel = 0;
+    this.isGrounded = true;
+    playWeaponSfx('ui-weapon-equip');
+    this.callbacks.onVehicleHudChange?.({
+      driving: true,
+      vehicleLabel: found.label,
+      speedKmh: 0,
+      boostFuel: 1,
+      nearbyLabel: null,
+    });
+    return true;
+  }
+
+  public fillMinimapSnapshot(out: SurfaceMinimapSnapshot): boolean {
+    if (this.disposed) return false;
+    out.playerX = this.playerPos.x;
+    out.playerZ = this.playerPos.z;
+    out.playerYaw =
+      this.drivingVehicleIdx >= 0 && this.drivingState
+        ? this.drivingState.yaw + Math.PI
+        : this.yaw;
+    out.driving = this.drivingVehicleIdx >= 0;
+    out.isEarthCity = this.ecosystemProfile.hasHumanCity;
+
+    out.buildings.length = 0;
+    for (let i = 0; i < this.destructibles.length; i++) {
+      const d = this.destructibles[i];
+      if (d.kind !== 'biodome' && d.kind !== 'beacon') continue;
+      out.buildings.push({ x: d.x, z: d.z, r: d.radius, intact: !d.destroyed });
+    }
+
+    out.vehicles.length = 0;
+    for (let i = 0; i < this.roverEntities.length; i++) {
+      const rv = this.roverEntities[i];
+      if (rv.state.destroyed) continue;
+      out.vehicles.push({
+        x: rv.state.x,
+        z: rv.state.z,
+        driving: i === this.drivingVehicleIdx,
+      });
+    }
+
+    out.npcs.length = 0;
+    for (let i = 0; i < this.people.length; i++) {
+      const p = this.people[i];
+      if (!p.combat.alive || p.combat.gibbed) continue;
+      out.npcs.push({ x: p.pos.x, z: p.pos.y, hostile: false });
+    }
+    for (let i = 0; i < this.alienEntities.length; i++) {
+      const a = this.alienEntities[i].state;
+      if (!a.alive) continue;
+      out.npcs.push({ x: a.x, z: a.z, hostile: true });
+    }
+
+    out.threats.length = 0;
+    const snap = this.lastOrbitalSnap;
+    if (snap) {
+      const pR = Math.max(1, snap.planetRadiusVisual || 26);
+      const mapScale = 120 / pR;
+      for (let i = 0; i < snap.blackHoles.length; i++) {
+        const bh = snap.blackHoles[i];
+        out.threats.push({
+          kind: 'black-hole',
+          x: this.playerPos.x + bh.relX * mapScale,
+          z: this.playerPos.z + bh.relZ * mapScale,
+        });
+      }
+      for (let i = 0; i < snap.leviathans.length; i++) {
+        const head = snap.leviathans[i].segments[0];
+        if (!head) continue;
+        out.threats.push({
+          kind: 'leviathan',
+          x: this.playerPos.x + head.relX * mapScale,
+          z: this.playerPos.z + head.relZ * mapScale,
+        });
+      }
+      for (let i = 0; i < snap.ships.length; i++) {
+        const sh = snap.ships[i];
+        if (sh.kind !== 'dreadnought') continue;
+        out.threats.push({
+          kind: 'armada',
+          x: this.playerPos.x + sh.relX * mapScale,
+          z: this.playerPos.z + sh.relZ * mapScale,
+        });
+      }
+      for (let i = 0; i < snap.projectiles.length; i++) {
+        const pr = snap.projectiles[i];
+        if (pr.kind !== 'moon-throw') continue;
+        out.threats.push({
+          kind: 'moon',
+          x: this.playerPos.x + pr.relX * mapScale,
+          z: this.playerPos.z + pr.relZ * mapScale,
+        });
+      }
+    }
+    return true;
+  }
+
   private updatePlayer(deltaSec: number): void {
     const dt = Math.min(deltaSec, 0.05);
     this.elapsedTime += dt;
@@ -7412,10 +8298,12 @@ export class SurfaceWorldEngine {
     if (!this.planetDestroyed) {
       const survStep = stepPlayerSurvival(this.playerSurvival, dt);
       if (survStep.justRespawned) {
-        const startY = this.groundHeightAt(0, 18) + EYE_HEIGHT;
-        this.playerPos.set(0, startY, 18);
+        const safe = findSafeRespawnOutsideHoles(this.surfaceEffects, 0, 18);
+        const startY = this.groundHeightAt(safe.x, safe.z) + EYE_HEIGHT;
+        this.playerPos.set(safe.x, startY, safe.z);
         this.playerVel.set(0, 0, 0);
         this.verticalVel = 0;
+        this.abyssFallSec = 0;
         this.isGrounded = true;
         this.pitch = -0.04;
         this.targetPitch = -0.04;
@@ -7504,6 +8392,133 @@ export class SurfaceWorldEngine {
 
     const forward = THREE.MathUtils.clamp(keyForward + this.padForward, -1, 1);
     const right = THREE.MathUtils.clamp(keyRight + this.padRight, -1, 1);
+
+    if (this.drivingVehicleIdx >= 0 && this.drivingState) {
+      const rv = this.roverEntities[this.drivingVehicleIdx];
+      if (!rv || rv.state.destroyed) {
+        this.exitDrivingVehicle();
+      } else {
+        const maxR = this.isGasGiant
+          ? this.getWalkMaxRadius()
+          : Math.max(this.getWalkMaxRadius(), Math.hypot(this.drivingState.x, this.drivingState.z) + 520);
+        const stepRes = stepVehicleDriving(
+          this.drivingState,
+          {
+            throttle: forward,
+            steer: right,
+            handbrake: this.pressedKeys.has('Space'),
+            boost: this.pressedKeys.has('ShiftLeft') || this.pressedKeys.has('ShiftRight'),
+          },
+          dt,
+          (x, z) => this.groundHeightAt(x, z),
+          this.staticColliders,
+          this.staticBoxColliders,
+          maxR
+        );
+        const ds = this.drivingState;
+        rv.state.x = ds.x;
+        rv.state.y = ds.y;
+        rv.state.z = ds.z;
+        rv.state.yaw = ds.yaw;
+        rv.state.wheelSpin = ds.wheelSpin;
+        if (rv.traffic) {
+          rv.traffic.x = ds.x;
+          rv.traffic.y = ds.y;
+          rv.traffic.z = ds.z;
+          rv.traffic.yaw = ds.yaw;
+          rv.traffic.wheelSpin = ds.wheelSpin;
+        }
+        rv.rig.root.position.set(ds.x, ds.y, ds.z);
+        rv.rig.root.rotation.order = 'YXZ';
+        rv.rig.root.rotation.set(-ds.pitch, ds.yaw, ds.roll);
+        for (let w = 0; w < rv.rig.wheels.length; w++) {
+          rv.rig.wheels[w].rotation.x = ds.wheelSpin;
+        }
+        this.playerPos.set(ds.x, ds.y + EYE_HEIGHT, ds.z);
+        this.playerSpeedVx = Math.sin(ds.yaw) * ds.speed;
+        this.playerSpeedVz = Math.cos(ds.yaw) * ds.speed;
+
+        if (stepRes.impactSpeed > 14) {
+          this.cameraTrauma = Math.min(1, this.cameraTrauma + Math.min(0.45, stepRes.impactSpeed * 0.015));
+          playWeaponSfx('land-impact');
+        }
+        if (Math.abs(ds.speed) > 6.5) {
+          this.triggerStreetPropsInRadius(ds.x, ds.z, 2.3);
+          const hitDir = _hitDir.set(Math.sin(ds.yaw), 0.35, Math.cos(ds.yaw)).normalize();
+          for (let i = 0; i < this.people.length; i++) {
+            const p = this.people[i];
+            if (!p.combat.alive || p.combat.gibbed) continue;
+            if (Math.hypot(p.pos.x - ds.x, p.pos.y - ds.z) < 2.4) {
+              _hitPos.set(p.pos.x, p.root.position.y + 0.9, p.pos.y);
+              this.damageColonist(
+                i,
+                Math.min(140, Math.abs(ds.speed) * 4.2),
+                _hitPos,
+                hitDir,
+                false,
+                false,
+                Math.abs(ds.speed) * 1.15,
+                6.4
+              );
+            }
+          }
+        }
+
+        const camPose = computeVehicleChaseCamera(
+          ds,
+          this.driveLookYawOffset,
+          this.pitch,
+          (x, z) => this.groundHeightAt(x, z)
+        );
+        const camAlpha = 1 - Math.exp(-11 * dt);
+        this.camera.position.x += (camPose.camX - this.camera.position.x) * camAlpha;
+        this.camera.position.y += (camPose.camY - this.camera.position.y) * camAlpha;
+        this.camera.position.z += (camPose.camZ - this.camera.position.z) * camAlpha;
+        this.camera.lookAt(camPose.lookX, camPose.lookY, camPose.lookZ);
+
+        const nowMs = performance.now();
+        if (nowMs - this.lastVehicleHudPushMs >= 65) {
+          this.lastVehicleHudPushMs = nowMs;
+          this.callbacks.onVehicleHudChange?.({
+            driving: true,
+            vehicleLabel: this.getVehicleDisplayLabel(this.drivingVehicleIdx),
+            speedKmh: stepRes.speedKmh,
+            boostFuel: ds.boostFuel,
+            nearbyLabel: null,
+          });
+        }
+        return;
+      }
+    } else {
+      const nowMs = performance.now();
+      if (nowMs - this.lastVehicleHudPushMs >= 140) {
+        this.lastVehicleHudPushMs = nowMs;
+        this.drivableCandidatesScratch.length = 0;
+        for (let i = 0; i < this.roverEntities.length; i++) {
+          const rv = this.roverEntities[i];
+          this.drivableCandidatesScratch.push({
+            index: i,
+            x: rv.state.x,
+            z: rv.state.z,
+            destroyed: rv.state.destroyed,
+            label: this.getVehicleDisplayLabel(i),
+          });
+        }
+        const near = findNearestDrivableVehicle(
+          this.playerPos.x,
+          this.playerPos.z,
+          this.drivableCandidatesScratch,
+          6.5
+        );
+        this.callbacks.onVehicleHudChange?.({
+          driving: false,
+          vehicleLabel: '',
+          speedKmh: 0,
+          boostFuel: 1,
+          nearbyLabel: near ? near.label : null,
+        });
+      }
+    }
 
     if (this.grappleRemainingSec > 0) {
       this.grappleRemainingSec = Math.max(0, this.grappleRemainingSec - dt);
@@ -7632,10 +8647,27 @@ export class SurfaceWorldEngine {
           this.verticalVel -= gravity * dt;
         }
         this.playerPos.y += this.verticalVel * dt;
-        const maxCeilingY = floorEyeY + 46;
+        const maxCeilingY = Math.max(0, floorEyeY) + 46;
         if (this.playerPos.y > maxCeilingY) {
           this.playerPos.y = maxCeilingY;
           if (this.verticalVel > 0) this.verticalVel = 0;
+        }
+        const activeHole = sampleBoreHoleAt(this.surfaceEffects, this.playerPos.x, this.playerPos.z);
+        if (activeHole && this.playerPos.y < -4.5) {
+          this.abyssFallSec += dt;
+          this.cameraTrauma = Math.max(this.cameraTrauma, Math.min(0.75, this.abyssFallSec * 0.3));
+          if (this.abyssFallSec >= 2.5 || this.playerPos.y < -95) {
+            this.abyssFallSec = 0;
+            this.damagePlayer(
+              999,
+              'abyss-fall',
+              activeHole.kind === 'through-planet'
+                ? 'Fell into planetary core'
+                : 'Fell into abyssal pit'
+            );
+          }
+        } else {
+          this.abyssFallSec = 0;
         }
         if (this.playerPos.y <= floorEyeY) {
           if (this.verticalVel < -2.2) {
@@ -7956,12 +8988,19 @@ export class SurfaceWorldEngine {
     const halfSpan = 17;
     const span = halfSpan * 2;
     const t = this.elapsedTime;
+    const isCryoBlizzard = this.lastOrbitalFrostLevel > 0.25;
+    const fallMult = isCryoBlizzard ? 2.6 : this.planet.surfaceStyle === 'earth' ? 1.55 : 1.0;
+    const ptsMat = this.atmoParticles.material as THREE.PointsMaterial;
+    if (isCryoBlizzard) {
+      ptsMat.color.setHex(0xe0f2fe);
+      ptsMat.opacity = Math.min(0.85, 0.45 + this.lastOrbitalFrostLevel * 0.4);
+    }
 
     for (let i = 0; i < this.atmoCount; i++) {
       const idx = i * 3;
-      const sway = Math.sin(t * 1.4 + i * 0.7) * 0.16;
+      const sway = Math.sin(t * 1.4 + i * 0.7) * (isCryoBlizzard ? 0.65 : 0.16);
       let px = pos[idx] + (vel[idx] + sway) * dt;
-      let py = pos[idx + 1] + vel[idx + 1] * dt;
+      let py = pos[idx + 1] + (isCryoBlizzard ? -Math.abs(vel[idx + 1]) * fallMult - 1.8 : vel[idx + 1] * fallMult) * dt;
       let pz = pos[idx + 2] + (vel[idx + 2] + sway * 0.5) * dt;
 
       if (px - cx > halfSpan) px -= span;
@@ -8090,23 +9129,122 @@ export class SurfaceWorldEngine {
     const sy = solar.sunDirY * sunDist;
     const sz = solar.sunDirZ * sunDist;
 
+    this.lastOrbitalSnap = snap;
+    const isStarRemnant = starPhase === 'remnant';
+
     if (this.sunMesh) {
       this.sunMesh.position.set(sx, sy, sz);
-      this.sunMesh.visible = solar.sunDirY > -0.14 && sunVisibilityMul > 0.18;
+      this.sunMesh.visible = !isStarRemnant && solar.sunDirY > -0.14 && sunVisibilityMul > 0.18;
     }
     if (this.coronaSprite) {
       this.coronaSprite.position.set(sx, sy, sz);
       this.coronaSprite.visible = solar.sunDirY > -0.18 && sunVisibilityMul > 0.06;
-      const baseCoronaOp = this.arrival?.starIsRemnant ? 0.88 : 0.72;
-      (this.coronaSprite.material as THREE.SpriteMaterial).opacity =
-        baseCoronaOp * sunVisibilityMul;
+      const baseCoronaOp = isStarRemnant ? 0.88 : 0.72;
+      const cm = this.coronaSprite.material as THREE.SpriteMaterial;
+      cm.opacity = baseCoronaOp * sunVisibilityMul;
+      if (isStarRemnant) cm.color.setHex(0x38bdf8);
     }
     if (this.skyPulsarGroup) {
       this.skyPulsarGroup.position.set(sx, sy, sz);
-      this.skyPulsarGroup.visible = solar.sunDirY > -0.18 && sunVisibilityMul > 0.18;
+      this.skyPulsarGroup.visible = isStarRemnant && solar.sunDirY > -0.18 && sunVisibilityMul > 0.18;
+      if (this.skyPulsarGroup.visible) {
+        this.skyQuasarUpdate?.(this.elapsedTime);
+      }
     }
 
     let supernovaGlow = 0;
+    const phen = this.orbitalPhenomena?.sync(snap, dt);
+    this.lastOrbitalFrostLevel = phen?.frostLevel ?? 0;
+    this.lastOrbitalGreyGoo = phen?.greyGooRatio ?? 0;
+    this.lastOrbitalScorchLevel = Math.min(1, (snap?.scorchLevel ?? 0) * 1.15);
+    this.lastOrbitalShieldRatio = phen?.shieldRatio ?? 0;
+    this.lastOrbitalBlackHolePull = phen?.blackHolePull ?? 0;
+
+    if (this.surfaceShieldRipple > 0) {
+      this.surfaceShieldRipple = Math.max(0, this.surfaceShieldRipple - dt * 1.9);
+    }
+    if (this.surfaceShieldDome && this.surfaceShieldMat) {
+      const shieldVisible = this.lastOrbitalShieldRatio > 0.01;
+      this.surfaceShieldDome.visible = shieldVisible;
+      if (shieldVisible) {
+        this.surfaceShieldDome.position.set(this.playerPos.x, -60, this.playerPos.z);
+        this.surfaceShieldMat.uniforms.uTime.value = this.elapsedTime;
+        this.surfaceShieldMat.uniforms.uHealthRatio.value = this.lastOrbitalShieldRatio;
+        this.surfaceShieldMat.uniforms.uImpactRipple.value = Math.max(
+          snap?.shieldRipple ?? 0,
+          this.surfaceShieldRipple
+        );
+      }
+    }
+
+    if (phen) {
+      for (let i = 0; i < phen.leviathanBreaches.length; i++) {
+        const b = phen.leviathanBreaches[i];
+        this.carveCraterAt(b.x, b.z, 24, 4.2, 1.0);
+        addSurfaceBoreHole(this.surfaceEffects, b.x, b.z, 22, 'through-planet');
+        addSurfaceEffectZone(this.surfaceEffects, 'heat', b.x, b.z, 26, 46, 8, 0.018);
+        this.damageStructuresAt(b.x, b.z, 34, 340);
+        _hitPos.set(b.x, 1.0, b.z);
+        this.handleExplosiveBlast(_hitPos, 32, 38, 165, 'space-worm', 'Space Leviathan');
+        this.weaponFx.spawnRing(b.x, 0.6, b.z, 0xf472b6, 2.0, 38, 0.78, 0.95);
+        this.weaponFx.spawnDebrisBurst(_hitPos, 0xf97316, 22, 28, false);
+        this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.62);
+      }
+      if (phen.blackHolePull > 0.06) {
+        this.cameraTrauma = Math.max(this.cameraTrauma, Math.min(0.45, phen.blackHolePull * 0.42));
+        for (let i = 0; i < this.people.length; i++) {
+          const p = this.people[i];
+          if (p.combat.gibbed || !p.combat.alive) continue;
+          if (phen.blackHolePull > 0.35 && p.physics.mode === 'walk') {
+            p.physics.x = p.pos.x;
+            p.physics.z = p.pos.y;
+            p.physics.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
+            triggerNpcRagdoll(
+              p.physics,
+              phen.blackHoleDirX * 8,
+              6 + phen.blackHolePull * 14,
+              phen.blackHoleDirZ * 8,
+              (i * 0.29) % 1
+            );
+          } else if (p.physics.mode === 'ragdoll') {
+            p.physics.vy += phen.blackHolePull * 24 * dt;
+            p.physics.vx += phen.blackHoleDirX * phen.blackHolePull * 12 * dt;
+            p.physics.vz += phen.blackHoleDirZ * phen.blackHolePull * 12 * dt;
+          }
+        }
+      }
+      if (phen.leviathanTremor > 0.1) {
+        this.cameraTrauma = Math.max(this.cameraTrauma, phen.leviathanTremor * 0.45);
+        this.triggerPanicAround(this.playerPos.x, this.playerPos.z, 60);
+      }
+      if (phen.frostLevel > 0.45) {
+        for (let i = 0; i < this.people.length; i++) {
+          const p = this.people[i];
+          if (p.combat.gibbed || !p.combat.alive || p.physics.frozenTimer > 1) continue;
+          if (Math.random() < dt * 0.35) {
+            p.physics.x = p.pos.x;
+            p.physics.z = p.pos.y;
+            p.physics.y = Math.max(p.root.position.y, this.groundHeightAt(p.pos.x, p.pos.y));
+            applyNpcFreeze(p.physics, 0, 0, 8.0);
+            p.iceBlock.visible = true;
+          }
+        }
+      }
+      if (phen.stormStriking && performance.now() - this.lastOrbitalStormStrikeMs > 380) {
+        this.lastOrbitalStormStrikeMs = performance.now();
+        const sa = Math.random() * Math.PI * 2;
+        const sd = 14 + Math.random() * 44;
+        const lx = this.playerPos.x + Math.cos(sa) * sd;
+        const lz = this.playerPos.z + Math.sin(sa) * sd;
+        const ly = this.groundHeightAt(lx, lz);
+        this.arcStartScratch.set(lx + (Math.random() - 0.5) * 8, ly + 62, lz + (Math.random() - 0.5) * 8);
+        this.arcEndScratch.set(lx, ly + 0.2, lz);
+        this.weaponFx.spawnLightningArc(this.arcStartScratch, this.arcEndScratch, 0x93c5fd);
+        this.weaponFx.spawnRing(lx, ly + 0.2, lz, 0x38bdf8, 0.6, 10, 0.36, 0.9);
+        this.damageStructuresAt(lx, lz, 9, 85);
+      }
+    }
+
     if (snap) {
       const cat = detectSurfaceOrbitalCatastrophe(
         this.planetDestroyed,
@@ -8131,28 +9269,6 @@ export class SurfaceWorldEngine {
         this.handleExplosiveBlast(_hitPos, 18, 28, Math.round(95 * cat.impactStrength), 'orbital-rain', 'Orbital Bombardment');
         this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.55 + cat.impactStrength * 0.35);
         playWeaponSfx('orbital-impact');
-      }
-
-      if (this.skyBlackHoleGroup) {
-        if (cat.hasNearbyBlackHole && snap.blackHoles.length > 0) {
-          const bh = snap.blackHoles[0];
-          const bLen = Math.max(1, Math.hypot(bh.relX, bh.relY, bh.relZ));
-          const bx = bh.relX / bLen;
-          const by = Math.max(0.24, Math.abs(bh.relY) / bLen + 0.32);
-          const bz = bh.relZ / bLen;
-          const invB = 1 / Math.max(1e-5, Math.hypot(bx, by, bz));
-          this.skyBlackHoleGroup.visible = true;
-          this.skyBlackHoleGroup.position.set(bx * invB * 460, by * invB * 460, bz * invB * 460);
-          const bhScale = THREE.MathUtils.clamp((bh.worldRadius * 28) / Math.max(120, bLen), 0.7, 3.6);
-          this.skyBlackHoleGroup.scale.setScalar(bhScale);
-          this.skyBlackHoleGroup.lookAt(0, 0, 0);
-          if (this.skyBlackHoleDisk) {
-            this.skyBlackHoleDisk.rotation.z += dt * 2.8;
-          }
-          this.cameraTrauma = Math.max(this.cameraTrauma, Math.min(0.32, 0.08 * bhScale));
-        } else {
-          this.skyBlackHoleGroup.visible = false;
-        }
       }
 
       if (cat.planetExplodedNow) {
@@ -8208,11 +9324,31 @@ export class SurfaceWorldEngine {
         this.skyUniforms.uHorizon.value.lerp(engulfDark, engulfCover * 0.96);
       }
 
+      if (this.lastOrbitalFrostLevel > 0.05) {
+        const cryoCol = _tmpColorD.setHex(0xbae6fd);
+        this.skyUniforms.uHorizon.value.lerp(cryoCol, this.lastOrbitalFrostLevel * 0.55);
+      }
+      if (this.lastOrbitalGreyGoo > 0.05) {
+        const gooCol = _tmpColorD.setHex(0x581c87);
+        this.skyUniforms.uZenith.value.lerp(gooCol, this.lastOrbitalGreyGoo * 0.65);
+        this.skyUniforms.uHorizon.value.lerp(gooCol, this.lastOrbitalGreyGoo * 0.55);
+      }
+
       if (this.scene.fog instanceof THREE.FogExp2) {
         this.scene.fog.color
           .copy(nightH)
           .lerp(this.skyBaseFog, solar.dayFactor)
           .lerp(sunsetH, atmoTwilight * 0.55);
+        if (this.lastOrbitalFrostLevel > 0.05) {
+          this.scene.fog.color.lerp(_tmpColorD.setHex(0xcbeeff), this.lastOrbitalFrostLevel * 0.6);
+        }
+        if (this.lastOrbitalGreyGoo > 0.05) {
+          this.scene.fog.color.lerp(_tmpColorD.setHex(0x4c1d95), this.lastOrbitalGreyGoo * 0.55);
+        }
+        if (this.lastOrbitalShieldRatio > 0.01) {
+          const shHex = this.lastOrbitalShieldRatio > 0.45 ? 0x0d4f58 : 0x6b2814;
+          this.scene.fog.color.lerp(_tmpColorD.setHex(shHex), 0.72);
+        }
         if (engulfCover > 0.01) {
           this.scene.fog.color.lerp(_tmpColorD.setHex(0x060204), engulfCover * 0.96);
         }
@@ -8328,6 +9464,7 @@ export class SurfaceWorldEngine {
     if (this.fluidUniforms) {
       this.fluidUniforms.uTime.value = this.elapsedTime;
     }
+    this.updateSurfacePlanetaryEffectsVisuals(Math.min(deltaSec, 0.05));
     if (this.skyPulsarGroup) {
       this.skyPulsarGroup.rotation.y += deltaSec * 2.8;
     }
@@ -8495,7 +9632,9 @@ export class SurfaceWorldEngine {
     this.renderer.clearDepth();
     this.renderer.render(this.scene, this.camera);
     this.renderer.autoClear = prevAutoClear;
-    this.weaponViewmodel.render(this.renderer);
+    if (this.drivingVehicleIdx < 0) {
+      this.weaponViewmodel.render(this.renderer);
+    }
   }
 
   private handleResize = (): void => {
@@ -8550,6 +9689,16 @@ export class SurfaceWorldEngine {
     } else if (e.code === 'Tab') {
       e.preventDefault();
       this.togglePointerLock();
+      return;
+    } else if (e.key === 'e' || e.key === 'E') {
+      if (!e.repeat) {
+        this.toggleDriveVehicle();
+      }
+      return;
+    } else if (e.key === 'h' || e.key === 'H') {
+      if (!e.repeat && this.drivingVehicleIdx >= 0) {
+        playWeaponSfx('colonist-greet');
+      }
       return;
     } else if (e.key === 'r' || e.key === 'R') {
       playWeaponSfx('planet-restore');
@@ -8719,7 +9868,10 @@ export class SurfaceWorldEngine {
         !this.mouseButtons.middleDown;
       if (wasIdle) {
         try {
-          this.renderer.domElement.setPointerCapture(e.pointerId);
+          try {
+        this.renderer.domElement.setPointerCapture(e.pointerId);
+      } catch {
+      }
         } catch {
           void 0;
         }
@@ -8998,6 +10150,352 @@ export class SurfaceWorldEngine {
     this.tick();
   };
 
+  private ensureSurfaceModelKit(): ReturnType<typeof createSharedOrbitalModelKit> {
+    if (!this.surfaceModelKit) {
+      this.surfaceModelKit = createSharedOrbitalModelKit();
+    }
+    return this.surfaceModelKit;
+  }
+
+  private buildBoreHoleShaftMesh(hole: SurfaceBoreHole): THREE.Group {
+    const grp = new THREE.Group();
+    grp.position.set(hole.x, 0.2, hole.z);
+
+    const wallGeo = new THREE.CylinderGeometry(hole.radius * 0.96, hole.radius * 0.88, hole.depth, 28, 8, true);
+    wallGeo.translate(0, -hole.depth * 0.5, 0);
+    const wallMat = new THREE.MeshStandardMaterial({
+      color: 0x160f0d,
+      emissive: hole.kind === 'through-planet' ? 0xd9380b : 0x7c1d0c,
+      emissiveIntensity: hole.kind === 'through-planet' ? 0.68 : 0.36,
+      roughness: 0.94,
+      metalness: 0.08,
+      side: THREE.BackSide,
+    });
+    const wallMesh = new THREE.Mesh(wallGeo, wallMat);
+    grp.add(wallMesh);
+
+    const rimGeo = new THREE.TorusGeometry(hole.radius * 0.95, Math.max(0.7, hole.radius * 0.065), 8, 28);
+    rimGeo.rotateX(Math.PI * 0.5);
+    const rimMat = new THREE.MeshStandardMaterial({
+      color: 0x261a16,
+      emissive: 0xf97316,
+      emissiveIntensity: 0.72,
+      roughness: 0.88,
+    });
+    const rimMesh = new THREE.Mesh(rimGeo, rimMat);
+    rimMesh.position.y = -0.15;
+    grp.add(rimMesh);
+
+    const bottomGeo = new THREE.CircleGeometry(hole.radius * 0.9, 24);
+    bottomGeo.rotateX(-Math.PI * 0.5);
+    const bottomMat = new THREE.MeshBasicMaterial({
+      color: hole.kind === 'through-planet' ? 0xff7b29 : 0x090606,
+      side: THREE.DoubleSide,
+    });
+    const bottomMesh = new THREE.Mesh(bottomGeo, bottomMat);
+    bottomMesh.position.y = -hole.depth + 2;
+    grp.add(bottomMesh);
+
+    if (hole.kind === 'through-planet') {
+      const coreGlowGeo = new THREE.RingGeometry(hole.radius * 0.35, hole.radius * 0.88, 28);
+      coreGlowGeo.rotateX(-Math.PI * 0.5);
+      const coreGlowMat = new THREE.MeshBasicMaterial({
+        color: 0xfde047,
+        transparent: true,
+        opacity: 0.85,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      });
+      const coreGlow = new THREE.Mesh(coreGlowGeo, coreGlowMat);
+      coreGlow.position.y = -hole.depth * 0.45;
+      grp.add(coreGlow);
+      this.disposables.push(coreGlowGeo, coreGlowMat);
+    }
+
+    this.disposables.push(wallGeo, wallMat, rimGeo, rimMat, bottomGeo, bottomMat);
+    return grp;
+  }
+
+  private updateSurfacePlanetaryEffectsVisuals(dt: number): void {
+    const events = stepSurfacePlanetaryEffects(
+      this.surfaceEffects,
+      dt,
+      this.lastOrbitalFrostLevel,
+      this.lastOrbitalGreyGoo,
+      this.lastOrbitalScorchLevel,
+      this.lastOrbitalShieldRatio > 0.01,
+      230
+    );
+
+    const u = this.surfaceEffectUniforms;
+    u.uSurfTime.value = this.elapsedTime;
+    u.uCryoGlobal.value = this.surfaceEffects.globalFrost;
+    u.uGooGlobal.value = this.surfaceEffects.globalGoo;
+    u.uHeatGlobal.value = this.surfaceEffects.globalHeat;
+    packEffectZonesIntoVec4s(this.surfaceEffects.cryoZones, [
+      u.uCryo0.value,
+      u.uCryo1.value,
+      u.uCryo2.value,
+      u.uCryo3.value,
+    ]);
+    packEffectZonesIntoVec4s(this.surfaceEffects.gooZones, [
+      u.uGoo0.value,
+      u.uGoo1.value,
+      u.uGoo2.value,
+      u.uGoo3.value,
+    ]);
+    packEffectZonesIntoVec4s(this.surfaceEffects.heatZones, [
+      u.uHeat0.value,
+      u.uHeat1.value,
+      u.uHeat2.value,
+      u.uHeat3.value,
+    ]);
+    packBoreHolesIntoVec4s(this.surfaceEffects.boreHoles, [
+      u.uHole0.value,
+      u.uHole1.value,
+      u.uHole2.value,
+      u.uHole3.value,
+      u.uHole4.value,
+      u.uHole5.value,
+    ]);
+
+    const activeHoleIds = new Set<number>();
+    for (let i = 0; i < this.surfaceEffects.boreHoles.length; i++) {
+      const hole = this.surfaceEffects.boreHoles[i];
+      activeHoleIds.add(hole.id);
+      if (!this.boreHoleMeshes.has(hole.id)) {
+        const shaft = this.buildBoreHoleShaftMesh(hole);
+        this.scene.add(shaft);
+        this.boreHoleMeshes.set(hole.id, shaft);
+      }
+    }
+    for (const [id, grp] of this.boreHoleMeshes.entries()) {
+      if (!activeHoleIds.has(id)) {
+        this.scene.remove(grp);
+        this.boreHoleMeshes.delete(id);
+      }
+    }
+
+    if (this.surfaceEffects.boreHoles.length > 0) {
+      if (this.drivingVehicleIdx >= 0 && this.drivingState) {
+        const carHole = sampleBoreHoleAt(this.surfaceEffects, this.drivingState.x, this.drivingState.z);
+        if (carHole) {
+          this.abyssFallSec += dt;
+          if (this.abyssFallSec >= 2.2) {
+            this.exitDrivingVehicle();
+            this.abyssFallSec = 0;
+            this.damagePlayer(999, 'abyss-fall', 'Drove into planetary abyss');
+          }
+        }
+      }
+      for (let i = 0; i < this.people.length; i++) {
+        const p = this.people[i];
+        if (!p.combat.alive || p.combat.gibbed) continue;
+        if (sampleBoreHoleAt(this.surfaceEffects, p.pos.x, p.pos.y)) {
+          p.root.position.y -= 28 * dt;
+          if (p.root.position.y < -36) {
+            _hitPos.set(p.pos.x, p.root.position.y, p.pos.y);
+            _hitDir.set(0, -1, 0);
+            this.damageColonist(i, 999, _hitPos, _hitDir, false, false, 0, 0);
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < this.earthLampProps.length; i++) {
+      const lp = this.earthLampProps[i];
+      if (!lp.fallen || lp.fallProgress >= 1) continue;
+      lp.fallProgress = Math.min(1, lp.fallProgress + dt * 1.9);
+      const tilt = lp.fallProgress * lp.fallProgress * (Math.PI * 0.48);
+      lp.group.rotation.x = lp.fallDirZ * tilt;
+      lp.group.rotation.z = -lp.fallDirX * tilt;
+      lp.group.position.y = this.groundHeightAt(lp.x, lp.z);
+    }
+
+    let activeGooCount = 0;
+    for (let i = 0; i < this.surfaceEffects.gooZones.length; i++) {
+      if (this.surfaceEffects.gooZones[i].active) activeGooCount++;
+    }
+    const hasGoo = activeGooCount > 0 || this.surfaceEffects.globalGoo > 0.05;
+    if (hasGoo) {
+      if (!this.nanoSwarmMesh) {
+        const nanoGeo = new THREE.OctahedronGeometry(0.28, 0);
+        const nanoMat = new THREE.MeshStandardMaterial({
+          color: 0x3b0764,
+          emissive: 0xc026d3,
+          emissiveIntensity: 1.45,
+          roughness: 0.25,
+          metalness: 0.88,
+        });
+        const swarm = new THREE.InstancedMesh(nanoGeo, nanoMat, 160);
+        swarm.frustumCulled = false;
+        this.scene.add(swarm);
+        this.nanoSwarmMesh = swarm;
+        this.disposables.push(nanoGeo, nanoMat, swarm);
+      }
+      this.nanoSwarmMesh.visible = true;
+      const d = this.nanoSwarmDummy;
+      const activeZones = this.surfaceEffects.gooZones.filter((z) => z.active);
+      for (let i = 0; i < 160; i++) {
+        const zone = activeZones.length > 0 ? activeZones[i % activeZones.length] : null;
+        const seed = i * 1.61803;
+        const ang = seed * 6.283 + this.elapsedTime * (0.45 + (i % 7) * 0.08);
+        const rad = zone
+          ? zone.radius * (0.72 + ((i * 0.37) % 0.32))
+          : 6 + ((i * 1.9) % 48);
+        const px = (zone ? zone.x : this.playerPos.x) + Math.cos(ang) * rad;
+        const pz = (zone ? zone.z : this.playerPos.z) + Math.sin(ang) * rad;
+        const gy = Math.max(-2, this.groundHeightAt(px, pz));
+        const lift = 0.35 + ((this.elapsedTime * 3.8 + i * 0.43) % 7.5);
+        d.position.set(px, gy + lift, pz);
+        d.rotation.set(this.elapsedTime * 3 + i, this.elapsedTime * 2.1, i);
+        const sc = 0.65 + 0.65 * Math.sin(this.elapsedTime * 6 + i);
+        d.scale.setScalar(sc);
+        d.updateMatrix();
+        this.nanoSwarmMesh.setMatrixAt(i, d.matrix);
+      }
+      this.nanoSwarmMesh.instanceMatrix.needsUpdate = true;
+
+      this.nanoCorrosionAccum += dt;
+      if (this.nanoCorrosionAccum >= 0.28) {
+        this.nanoCorrosionAccum = 0;
+        for (let i = 0; i < this.destructibles.length; i++) {
+          const s = this.destructibles[i];
+          if (s.destroyed) continue;
+          const gInt = sampleSurfaceZoneIntensity(
+            this.surfaceEffects.gooZones,
+            this.surfaceEffects.globalGoo,
+            s.x,
+            s.z
+          );
+          if (gInt > 0.35) {
+            this.damageStructuresAt(s.x, s.z, 2.5, 42 * gInt);
+            _hitPos.set(s.x, s.y + 3.5, s.z);
+            this.weaponFx.spawnDebrisBurst(_hitPos, 0xa855f7, 5, 7, false);
+          }
+        }
+        for (let i = 0; i < this.earthLampProps.length; i++) {
+          const lp = this.earthLampProps[i];
+          if (lp.fallen) continue;
+          const gInt = sampleSurfaceZoneIntensity(
+            this.surfaceEffects.gooZones,
+            this.surfaceEffects.globalGoo,
+            lp.x,
+            lp.z
+          );
+          if (gInt > 0.48) {
+            lp.fallen = true;
+            lp.fallDirX = Math.cos(i);
+            lp.fallDirZ = Math.sin(i);
+          }
+        }
+      }
+    } else if (this.nanoSwarmMesh) {
+      this.nanoSwarmMesh.visible = false;
+    }
+
+    const activeMoonIds = new Set<number>();
+    for (let i = 0; i < this.surfaceEffects.plungingMoons.length; i++) {
+      const moon = this.surfaceEffects.plungingMoons[i];
+      activeMoonIds.add(moon.id);
+      let vis = this.plungingMoonVisuals.get(moon.id);
+      if (!vis) {
+        const kit = this.ensureSurfaceModelKit();
+        const grp = new THREE.Group();
+        const moonMesh = new THREE.Mesh(kit.crateredMoonGeo, kit.matMoonVertex);
+        moonMesh.scale.setScalar(moon.radius);
+        const coneGeo = new THREE.ConeGeometry(moon.radius * 1.48, moon.radius * 4.2, 20, 1, true);
+        const coneMat = new THREE.MeshBasicMaterial({
+          color: 0xff6b2b,
+          transparent: true,
+          opacity: 0.62,
+          blending: THREE.AdditiveBlending,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        const coneMesh = new THREE.Mesh(coneGeo, coneMat);
+        coneMesh.position.y = moon.radius * 1.85;
+        grp.add(moonMesh, coneMesh);
+        this.scene.add(grp);
+        this.disposables.push(coneGeo, coneMat);
+        vis = { group: grp, moonMesh, coneMesh };
+        this.plungingMoonVisuals.set(moon.id, vis);
+      }
+      const pose = samplePlungingMoonPose(moon);
+      vis.group.position.set(pose.x, pose.y, pose.z);
+      vis.moonMesh.rotation.y += dt * 1.25;
+      vis.moonMesh.rotation.x += dt * 0.72;
+      _hitPos.set(moon.targetX, 0, moon.targetZ);
+      vis.group.lookAt(_hitPos);
+      vis.group.rotateX(-Math.PI * 0.5);
+      vis.coneMesh.scale.setScalar(0.85 + pose.progress * 0.45);
+      if (pose.rumble > 0.08) {
+        this.cameraTrauma = Math.max(this.cameraTrauma, pose.rumble * 0.55);
+      }
+    }
+    for (const [id, vis] of this.plungingMoonVisuals.entries()) {
+      if (!activeMoonIds.has(id)) {
+        this.scene.remove(vis.group);
+        this.plungingMoonVisuals.delete(id);
+      }
+    }
+
+    for (let i = 0; i < events.shieldBlockedMoons.length; i++) {
+      const bm = events.shieldBlockedMoons[i];
+      _hitPos.set(bm.x, bm.y, bm.z);
+      const dx = bm.x - this.playerPos.x;
+      const dy = Math.max(20, bm.y + 60);
+      const dz = bm.z - this.playerPos.z;
+      const len = Math.max(1, Math.hypot(dx, dy, dz));
+      if (this.surfaceShieldMat) {
+        this.surfaceShieldMat.uniforms.uImpactDir.value.set(dx / len, dy / len, dz / len);
+      }
+      this.surfaceShieldRipple = 1.0;
+      this.weaponFx.spawnRing(bm.x, bm.y, bm.z, 0x2dd4bf, 12, 165, 1.35, 0.98);
+      this.weaponFx.spawnRing(bm.x, bm.y - 4, bm.z, 0xf59e0b, 8, 120, 1.15, 0.94);
+      this.weaponFx.spawnDebrisBurst(_hitPos, 0xf97316, 36, 62, false);
+      const res = this.orbitalBridge?.damagePlanetShield?.(
+        this.planet.id,
+        145,
+        dx / len,
+        dy / len,
+        dz / len
+      );
+      const nextRatio = res ? res.hpRatio : Math.max(0, this.lastOrbitalShieldRatio - 0.55);
+      this.lastOrbitalShieldRatio = res && res.broke ? 0 : nextRatio;
+      this.cameraTrauma = 0.82;
+      playWeaponSfx(res?.broke ? 'cryo-shatter' : 'shield-block');
+      this.callbacks.onCosmicStrikeFeedback?.({
+        label: res?.broke ? 'SHIELD BROKEN' : `SHIELD ${Math.max(1, Math.round(nextRatio * 100))}%`,
+        hpRatio: nextRatio,
+        destroyed: Boolean(res?.broke),
+        accentHex: res?.broke ? '#F43F5E' : '#14B8A6',
+      });
+    }
+
+    for (let i = 0; i < events.impactedMoons.length; i++) {
+      const m = events.impactedMoons[i];
+      const gy = Math.max(-2, this.groundHeightAt(m.targetX, m.targetZ));
+      this.carveCraterAt(m.targetX, m.targetZ, 30, 4.2, 1.0);
+      addSurfaceBoreHole(this.surfaceEffects, m.targetX, m.targetZ, 24, 'pit');
+      addSurfaceEffectZone(this.surfaceEffects, 'heat', m.targetX, m.targetZ, 38, 130, 24, 0.01);
+      this.damageStructuresAt(m.targetX, m.targetZ, 72, 480);
+      _hitPos.set(m.targetX, gy + 1.5, m.targetZ);
+      this.handleExplosiveBlast(_hitPos, 68, 52, 260, 'moon-throw', 'Rogue Moon Impact');
+      this.weaponFx.spawnRing(m.targetX, gy + 0.8, m.targetZ, 0xfef08a, 4.0, 96, 1.4, 0.98);
+      this.weaponFx.spawnRing(m.targetX, gy + 1.2, m.targetZ, 0xf97316, 2.5, 140, 1.8, 0.92);
+      this.weaponFx.spawnDebrisBurst(_hitPos, 0xf97316, 28, 36, false);
+      this.cameraTrauma = 1.0;
+      playWeaponSfx('mini-nuke');
+      this.callbacks.onCosmicStrikeFeedback?.({
+        label: 'MOON IMPACT',
+        hpRatio: Math.max(0, (this.lastOrbitalSnap?.planetHpRatio ?? 0.5)),
+        destroyed: this.planetDestroyed,
+        accentHex: '#F59E0B',
+      });
+    }
+  }
+
   public dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
@@ -9028,6 +10526,10 @@ export class SurfaceWorldEngine {
 
     this.chunkManager?.dispose();
     this.chunkManager = null;
+    this.orbitalPhenomena?.dispose();
+    this.orbitalPhenomena = null;
+    this.surfaceModelKit?.dispose();
+    this.surfaceModelKit = null;
     this.weaponFx?.dispose();
     this.weaponViewmodel?.dispose();
     for (const item of this.disposables) {

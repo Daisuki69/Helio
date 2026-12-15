@@ -50,6 +50,7 @@ export interface ChunkBuildResult {
   normals: Float32Array;
   colors: Float32Array;
   uvs: Float32Array;
+  cratersMask: Float32Array;
   indices: Uint32Array;
 }
 
@@ -299,6 +300,7 @@ export function buildChunkMeshBuffers(req: ChunkBuildRequest): ChunkBuildResult 
   const normals = new Float32Array(totalVerts * 3);
   const colors = new Float32Array(totalVerts * 3);
   const uvs = new Float32Array(totalVerts * 2);
+  const cratersMask = new Float32Array(totalVerts);
   const indices = new Uint32Array(totalIndices);
 
   const originX = req.cx * CHUNK_SIZE;
@@ -320,6 +322,7 @@ export function buildChunkMeshBuffers(req: ChunkBuildRequest): ChunkBuildResult 
   const padSide = side + 2;
   const padHeights = new Float32Array(padSide * padSide);
   const padScorch = new Float32Array(padSide * padSide);
+  const padCrater = new Float32Array(padSide * padSide);
   const inv2Step = 1 / (2 * step);
 
   for (let pr = 0; pr < padSide; pr++) {
@@ -331,10 +334,12 @@ export function buildChunkMeshBuffers(req: ChunkBuildRequest): ChunkBuildResult 
       if (req.craters.length === 0) {
         padHeights[pidx] = baseY;
         padScorch[pidx] = 0;
+        padCrater[pidx] = 0;
       } else {
         const c = evaluateCratersAtPoint(req.craters, wx, wz, req.maxDepth);
         padHeights[pidx] = baseY + c.offset;
         padScorch[pidx] = c.scorch;
+        padCrater[pidx] = clamp(Math.max(c.scorch, -c.offset * 0.85), 0, 1);
       }
     }
   }
@@ -409,6 +414,7 @@ export function buildChunkMeshBuffers(req: ChunkBuildRequest): ChunkBuildResult 
       colors[idx * 3] = cr;
       colors[idx * 3 + 1] = cg;
       colors[idx * 3 + 2] = cb;
+      cratersMask[idx] = padCrater[pidx];
     }
   }
 
@@ -453,6 +459,7 @@ export function buildChunkMeshBuffers(req: ChunkBuildRequest): ChunkBuildResult 
       colors[dst * 3 + 2] = colors[src * 3 + 2];
       uvs[dst * 2] = uvs[src * 2];
       uvs[dst * 2 + 1] = uvs[src * 2 + 1];
+      cratersMask[dst] = cratersMask[src];
     }
     for (let k = 0; k < seg; k++) {
       const topA = edge.indices[k];
@@ -486,8 +493,13 @@ export function buildChunkMeshBuffers(req: ChunkBuildRequest): ChunkBuildResult 
     normals,
     colors,
     uvs,
+    cratersMask,
     indices,
   };
+}
+
+export function isInsideEarthCityExclusion(x: number, z: number): boolean {
+  return Math.abs(x) <= 124 && Math.abs(z) <= 124;
 }
 
 export function generateDeterministicChunkProps(
@@ -514,6 +526,7 @@ export function generateDeterministicChunkProps(
     if (isStreamedPropDestroyed(registry, key, id)) continue;
     const x = originX + 6 + rand() * (CHUNK_SIZE - 12);
     const z = originZ + 6 + rand() * (CHUNK_SIZE - 12);
+    if (terrainStyle === 'earth-metro' && isInsideEarthCityExclusion(x, z)) continue;
     const baseY = sampleInfiniteTerrainHeight(x, z, terrainStyle, seedOffset);
     const y = baseY + sampleCraterOffsetFromRegistry(registry, x, z);
     if (y < waterCutoffY) continue;

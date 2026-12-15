@@ -17,6 +17,7 @@ import {
   type GravitationalLensingPassHandle,
 } from './dualKawaseBloom';
 import { evaluateKeplerOrbit, type LiveOrbitalState } from './kepler';
+import { sharedGlbAssetManager } from './glbAssetManager';
 import {
   createPlanetCivilization,
   formatPopulationCount,
@@ -29,6 +30,7 @@ import {
   computeDescentMetrics,
   computeLogZoomDistance,
   computeOrbitFocusPosition,
+  computeSpaceFlightRamp,
   computeStarApproachMetrics,
   computeSunlitOrbitAzimuth,
   getPlanetEntryThreshold,
@@ -284,6 +286,7 @@ export class OrreryEngine {
   private targetYaw = 0;
   private targetPitch = 0;
   private cameraVelocity = new THREE.Vector3();
+  private wasdHoldSec = 0;
   private pressedKeys = new Set<string>();
   private padForward = 0;
   private padRight = 0;
@@ -350,12 +353,16 @@ export class OrreryEngine {
     planetX: 0,
     planetY: 0,
     planetZ: 0,
+    planetRadiusVisual: 26,
     planetHpRatio: 1,
     planetDestroyed: false,
     planetDestroyedCause: '',
     isSplitting: false,
     scorchLevel: 0,
     frostLevel: 0,
+    shieldRatio: 0,
+    shieldRipple: 0,
+    greyGooRatio: 0,
     starPhase: 'intact',
     starWaveRadius: 0,
     starMaxWaveRadius: 3400,
@@ -364,6 +371,11 @@ export class OrreryEngine {
     lastImpactStrength: 0,
     moons: [],
     blackHoles: [],
+    leviathans: [],
+    ships: [],
+    portals: [],
+    storms: [],
+    projectiles: [],
   };
   private lastPopEmitMs = 0;
   private defenseSatGeo: THREE.BufferGeometry | null = null;
@@ -528,6 +540,19 @@ export class OrreryEngine {
     this.defenseSatBatch.count = 0;
     this.defenseSatBatch.frustumCulled = false;
     this.scene.add(this.defenseSatBatch);
+    if (typeof window !== 'undefined') {
+      void sharedGlbAssetManager
+        .extractInstancedParts('/models/space/orbital_satellite.glb', 4.8, 1)
+        .then((parts) => {
+          if (!parts || parts.geometries.length === 0 || !this.defenseSatBatch || this.disposed) {
+            return;
+          }
+          const oldGeo = this.defenseSatGeo;
+          this.defenseSatGeo = parts.geometries[0];
+          this.defenseSatBatch.geometry = this.defenseSatGeo;
+          oldGeo?.dispose();
+        });
+    }
 
     this.shuttleGeo = new THREE.ConeGeometry(1.1, 3.6, 5);
     this.shuttleGeo.rotateX(Math.PI * 0.5);
@@ -735,6 +760,23 @@ export class OrreryEngine {
       const impactDir = _spaceHitDir.set(dirX, dirY, dirZ);
       if (impactDir.lengthSq() < 1e-4) impactDir.set(0, 1, 0);
       impactDir.normalize();
+      if (weaponId === 'black-hole') {
+        const towardPlanet = built
+          ? _worldExitDir.subVectors(built.rootGroup.position, starPos).normalize()
+          : impactDir;
+        const bhPos = _spaceHitPos
+          .copy(starPos)
+          .addScaledVector(towardPlanet, star.data.radiusVisual * 1.42);
+        this.weaponFx.spawnBlackHoleAt(bhPos, Math.max(175, damage * 1.6), 11.5, 68);
+        return {
+          hit: true,
+          targetKind: 'sun',
+          targetName: `${star.data.name.split(' (')[0]} SINGULARITY`,
+          destroyed: this.starState.phase !== 'intact',
+          triggeredSupernova: false,
+          hpRatio: Math.max(0, this.starState.hp / Math.max(1, this.starState.maxHp)),
+        };
+      }
       _spaceHitPos.copy(starPos).addScaledVector(impactDir, -star.data.radiusVisual);
       const prevPhase = this.starState.phase;
       this.handleStarHit(damage, weaponId, _spaceHitPos, accentHex);
@@ -765,7 +807,14 @@ export class OrreryEngine {
       }
       this.getMoonWorldPos(mKey, mRef.planet, mRef.moon, _moonWorldPos);
       _spaceHitDir.set(dirX, dirY, dirZ).normalize();
-      this.damageMoon(mKey, damage, weaponId, accentHex, _moonWorldPos, _spaceHitDir, 0);
+      if (weaponId === 'black-hole') {
+        const bhPos = _spaceHitPos
+          .copy(_moonWorldPos)
+          .addScaledVector(_spaceHitDir, -Math.max(18, mRef.moon.data.radiusVisual * 1.6));
+        this.weaponFx.spawnBlackHoleAt(bhPos, Math.max(150, damage), 8.5, 48);
+      } else {
+        this.damageMoon(mKey, damage, weaponId, accentHex, _moonWorldPos, _spaceHitDir, 0);
+      }
       return {
         hit: true,
         targetKind: 'moon',
@@ -776,70 +825,115 @@ export class OrreryEngine {
       };
     }
 
-    if (targetKind === 'planet' && built) {
-      if (weaponId === 'terra-shield') {
-        this.restorePlanet(planetId);
+    if (built) {
+      if (!this.isPlanetIntact(planetId)) {
         return {
-          hit: true,
+          hit: false,
           targetKind: 'planet',
           targetName: built.data.name,
+          destroyed: true,
+          triggeredSupernova: false,
+          hpRatio: 0,
+        };
+      }
+
+      const pPos = built.rootGroup.position;
+      const pR = built.data.radiusVisual;
+      const hemiDir = _spaceHitDir
+        .set(dirX * 0.72, Math.max(0.58, Math.abs(dirY)), dirZ * 0.72)
+        .normalize();
+
+      if (weaponId === 'black-hole') {
+        const bhPos = _spaceHitPos.copy(pPos).addScaledVector(hemiDir, pR * 1.62);
+        this.weaponFx.spawnBlackHoleAt(
+          bhPos,
+          Math.max(115, damage * 0.9),
+          13.5,
+          Math.max(34, pR * 0.56)
+        );
+        const integ = this.planetIntegrity.get(planetId);
+        const maxHp = Math.max(1, integ?.maxHp ?? PLANET_DEFAULT_MAX_HP);
+        return {
+          hit: true,
+          targetKind: 'space',
+          targetName: 'Low-Orbit Singularity',
+          destroyed: Boolean(integ?.destroyed),
+          triggeredSupernova: false,
+          hpRatio: Math.max(0, (integ?.hp ?? maxHp) / maxHp),
+        };
+      }
+
+      if (weaponId === 'wormhole-rift') {
+        const portalPos = _spaceHitPos.copy(pPos).addScaledVector(hemiDir, pR * 1.56);
+        const inward = _worldExitDir.copy(hemiDir).negate();
+        this.weaponFx.fireFreeAim(
+          'wormhole-rift',
+          portalPos,
+          inward,
+          0,
+          accentHex,
+          this.builtSystem.planets,
+          this.isPlanetIntact,
+          this.handlePlanetHit,
+          portalPos,
+          inward,
+          0,
+          this.spaceHooks
+        );
+        return {
+          hit: true,
+          targetKind: 'space',
+          targetName: 'Quantum Portal',
           destroyed: false,
           triggeredSupernova: false,
           hpRatio: 1,
         };
       }
-      const pPos = built.rootGroup.position;
-      _spaceHitDir.set(dirX, Math.max(0.25, Math.abs(dirY)), dirZ).normalize();
-      _spaceHitPos.copy(pPos).addScaledVector(_spaceHitDir, built.data.radiusVisual);
-      const imp = _worldExitDir.copy(_spaceHitDir).multiplyScalar(-24);
-      this.handlePlanetHit(
-        built,
-        weaponId,
-        damage,
-        accentHex,
-        imp,
-        _spaceHitPos,
-        _spaceHitDir
-      );
-      const integ = this.planetIntegrity.get(planetId);
-      const maxHp = Math.max(1, integ?.maxHp ?? PLANET_DEFAULT_MAX_HP);
-      return {
-        hit: true,
-        targetKind: 'planet',
-        targetName: built.data.name,
-        destroyed: Boolean(integ?.destroyed),
-        triggeredSupernova: false,
-        hpRatio: Math.max(0, (integ?.hp ?? maxHp) / maxHp),
-      };
-    }
 
-    if (weaponId === 'black-hole' && built) {
-      const pPos = built.rootGroup.position;
-      const aim = _spaceHitDir.set(dirX, Math.max(0.2, dirY), dirZ).normalize();
-      const bhOrigin = _spaceHitPos
-        .copy(pPos)
-        .addScaledVector(aim, built.data.radiusVisual * 3.4);
+      const launchDist =
+        weaponId === 'moon-throw'
+          ? pR * 11.5
+          : weaponId === 'nova-bomb' || weaponId === 'mirv-nukes' || weaponId === 'meteor-barrage'
+            ? pR * 2.5
+            : pR * 1.95;
+      const fireOrigin = _spaceHitPos.copy(pPos).addScaledVector(hemiDir, launchDist);
+      const fireDir = _worldExitDir.copy(hemiDir).negate();
+      const moonSpeed = weaponId === 'moon-throw' ? Math.max(48, (pR * 10.4) / 4.6) : undefined;
+
       this.weaponFx.fireFreeAim(
-        'black-hole',
-        bhOrigin,
-        aim,
+        weaponId,
+        fireOrigin,
+        fireDir,
         damage,
         accentHex,
         this.builtSystem.planets,
         this.isPlanetIntact,
         this.handlePlanetHit,
-        bhOrigin,
-        aim,
-        0,
-        this.spaceHooks
+        fireOrigin,
+        fireDir,
+        weaponId === 'railgun' ? 1.0 : 0,
+        this.spaceHooks,
+        moonSpeed
       );
+
+      const integ = this.planetIntegrity.get(planetId);
+      const maxHp = Math.max(1, integ?.maxHp ?? PLANET_DEFAULT_MAX_HP);
       return {
         hit: true,
-        targetKind: 'space',
-        targetName: 'Sky Singularity',
-        destroyed: false,
+        targetKind: 'planet',
+        targetName:
+          weaponId === 'terra-shield'
+            ? `${built.data.name} Shield`
+            : weaponId === 'space-worm'
+              ? 'Space Leviathan'
+              : weaponId === 'grey-goo'
+                ? 'Nano-Swarm'
+                : weaponId === 'invasion-fleet'
+                  ? 'Invasion Armada'
+                  : built.data.name,
+        destroyed: Boolean(integ?.destroyed),
         triggeredSupernova: false,
-        hpRatio: 1,
+        hpRatio: Math.max(0, (integ?.hp ?? maxHp) / maxHp),
       };
     }
 
@@ -851,6 +945,43 @@ export class OrreryEngine {
       triggeredSupernova: false,
       hpRatio: 1,
     };
+  }
+
+  public damagePlanetShieldFromSurface(
+    planetId: string,
+    damage: number,
+    dirX: number,
+    dirY: number,
+    dirZ: number
+  ): { active: boolean; hpRatio: number; broke: boolean } {
+    if (!this.builtSystem) return { active: false, hpRatio: 0, broke: false };
+    const built = this.builtSystem.planets.find((p) => p.data.id === planetId);
+    if (!built || !this.weaponFx.autonomous.hasActiveShield(planetId)) {
+      return { active: false, hpRatio: 0, broke: false };
+    }
+    const len = Math.max(1e-4, Math.hypot(dirX, dirY, dirZ));
+    const r = built.data.radiusVisual * 1.15;
+    _spaceHitPos
+      .copy(built.rootGroup.position)
+      .addScaledVector(_worldExitDir.set(dirX / len, dirY / len, dirZ / len), r);
+    const res = this.weaponFx.autonomous.interceptWithShield(
+      built,
+      Math.max(1, damage),
+      _spaceHitPos
+    );
+    if (res.broke) {
+      this.weaponFx.spawnShockwaveAt(
+        built.rootGroup.position,
+        built.data.radiusVisual * 1.4,
+        '#2DD4BF',
+        1.2
+      );
+      playWeaponSfx('cryo-shatter');
+    } else {
+      playWeaponSfx('shield-block');
+    }
+    const hpRatio = this.weaponFx.autonomous.getShieldHealthRatio(planetId);
+    return { active: !res.broke && hpRatio > 0, hpRatio, broke: res.broke };
   }
 
   public stepHeadlessForSurface(
@@ -971,10 +1102,22 @@ export class OrreryEngine {
     });
 
     const snap = this.surfaceLiveSnapshot;
+    const autoStats = this.weaponFx.collectSurfaceOrbitalFx(
+      planetId,
+      px,
+      py,
+      pz,
+      snap.leviathans,
+      snap.ships,
+      snap.portals,
+      snap.storms,
+      snap.projectiles
+    );
     snap.simDays = this.simDays;
     snap.planetX = px;
     snap.planetY = py;
     snap.planetZ = pz;
+    snap.planetRadiusVisual = built.data.radiusVisual;
     snap.planetHpRatio = Math.max(0, Math.min(1, hp / maxHp));
     snap.planetDestroyed = destroyed;
     snap.planetDestroyedCause =
@@ -985,6 +1128,9 @@ export class OrreryEngine {
     snap.isSplitting = this.planetSplit.get(planetId)?.stage === 'splitting';
     snap.scorchLevel = scorchAvg;
     snap.frostLevel = frostAvg;
+    snap.shieldRatio = autoStats.shieldRatio;
+    snap.shieldRipple = autoStats.shieldRipple;
+    snap.greyGooRatio = autoStats.greyGooRatio;
     snap.starPhase = this.starState.phase;
     snap.starWaveRadius = this.starState.waveRadius;
     snap.starMaxWaveRadius = this.starState.maxWaveRadius;
@@ -3254,8 +3400,7 @@ export class OrreryEngine {
                 '#FEF08A',
                 impulse,
                 _spaceHitPos,
-                _spaceHitDir,
-                { bypassShield: true }
+                _spaceHitDir
               );
             }
             if (pl.ringMesh && pl.ringOuterRadius) {
@@ -3319,7 +3464,8 @@ export class OrreryEngine {
         this.emitIntegritySnapshot();
       }
       if (this.starState.phase === 'remnant') {
-        star.pulsarJetGroup.rotation.y += physDt * 7.5;
+        star.quasarUpdate(nowMs * 0.001);
+        star.pulsarJetGroup.rotation.y += physDt * 1.4;
       }
     }
 
@@ -3800,10 +3946,10 @@ export class OrreryEngine {
     this.camera.quaternion.setFromEuler(_euler);
 
     if (!this.isOrbitingFocusedBody) {
-      // 3. Free-roam keyboard + GUI Thumb D-Pad thruster movement
       _moveInput.set(0, 0, 0);
       if (Math.abs(forward) > 0.02 || Math.abs(right) > 0.02 || Math.abs(vertical) > 0.02) {
         this.cancelAutoApproach(true);
+        this.wasdHoldSec = Math.min(8.0, this.wasdHoldSec + dt);
         this.camera.getWorldDirection(_camForward).normalize();
         _camRight.crossVectors(_camForward, _worldUp).normalize();
 
@@ -3816,13 +3962,15 @@ export class OrreryEngine {
           if (_moveInput.lengthSq() > 1) _moveInput.normalize();
           const boost =
             this.pressedKeys.has('ShiftLeft') || this.pressedKeys.has('ShiftRight') ? 2.6 : 1.0;
+          const ramp = computeSpaceFlightRamp(this.wasdHoldSec);
           const clearance = this.getNearestSurfaceClearance();
           const baseSpeed = THREE.MathUtils.clamp(clearance * 0.95, 0.5, 960);
-          const flySpeed = baseSpeed * boost;
+          const flySpeed = Math.min(9600, baseSpeed * boost * ramp);
           const accel = 1 - Math.exp(-9.5 * dt);
           this.cameraVelocity.lerp(_moveInput.multiplyScalar(flySpeed), accel);
         }
       } else {
+        this.wasdHoldSec = Math.max(0, this.wasdHoldSec - dt * 3.8);
         const drag = Math.exp(-7.5 * dt);
         this.cameraVelocity.multiplyScalar(drag);
         if (this.cameraVelocity.lengthSq() < 0.0004) {
@@ -4219,8 +4367,8 @@ export class OrreryEngine {
         }
       }
 
-      if (civ.alivePop > 500_000) {
-        const trafficCount = civ.baselinePop >= 1_000_000_000 ? 4 : 2;
+      if (built.data.id === 'earth' && civ.alivePop > 500_000) {
+        const trafficCount = 4;
         for (let t = 0; t < trafficCount && shuttleSlot < 96; t++) {
           const orbitR = r * (1.22 + t * 0.12);
           const ang = -this.shaderElapsed * (0.42 + t * 0.08) + t * 1.7;

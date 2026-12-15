@@ -11,6 +11,7 @@ import {
   createSurfaceMouseButtonState,
   detectSurfaceOrbitalCatastrophe,
   formatLocalClock,
+  projectOrbitalToSurfaceSky,
   VAGINA_SKY_PLANET_SCALE,
   type SurfaceOrbitalLiveSnapshot,
 } from './surfaceOrbitalSync';
@@ -280,12 +281,16 @@ describe('surfaceOrbitalSync day/night cycle, moon orbits, catastrophes, and LMB
       planetX: 810,
       planetY: 0,
       planetZ: 0,
+      planetRadiusVisual: 26,
       planetHpRatio: 0,
       planetDestroyed: true,
       planetDestroyedCause: 'Solar Supernova Vaporization',
       isSplitting: false,
       scorchLevel: 1,
       frostLevel: 0,
+      shieldRatio: 0,
+      shieldRipple: 0,
+      greyGooRatio: 0,
       starPhase: 'supernova',
       starWaveRadius: 820,
       starMaxWaveRadius: 3400,
@@ -294,6 +299,11 @@ describe('surfaceOrbitalSync day/night cycle, moon orbits, catastrophes, and LMB
       lastImpactStrength: 1,
       moons: [],
       blackHoles: [{ relX: 200, relY: 120, relZ: -100, worldRadius: 40, intensity: 1 }],
+      leviathans: [],
+      ships: [],
+      portals: [],
+      storms: [],
+      projectiles: [],
     };
 
     const res = detectSurfaceOrbitalCatastrophe(false, 2, snap);
@@ -306,6 +316,11 @@ describe('surfaceOrbitalSync day/night cycle, moon orbits, catastrophes, and LMB
     const alreadyDead = detectSurfaceOrbitalCatastrophe(true, 3, snap);
     assert.equal(alreadyDead.planetExplodedNow, false);
     assert.equal(alreadyDead.incomingOrbitalImpact, false);
+
+    const proj = projectOrbitalToSurfaceSky(0, 41.6, 0, 5.2, 26, 260);
+    assert.equal(proj.visible, true);
+    assert.ok(Math.abs(proj.y - 156) < 0.1);
+    assert.ok(Math.abs(proj.scale - 52) < 0.1);
   });
 
   it('allows simultaneous Left-Click firing while Right-Click look is held and vice versa', () => {

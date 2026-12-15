@@ -16,6 +16,8 @@ import {
   createHabitableZoneMaterial,
   createMilkyWayMaterial,
   createPlanetaryRingMaterial,
+  createQuasarDiskMaterial,
+  createQuasarJetMaterial,
   createStarCoronaShellMaterial,
   createStarfieldMaterial,
   createStarSurfaceMaterial,
@@ -108,6 +110,102 @@ export interface BuiltPlanet {
   debrisPlume?: DebrisPlumeSystem;
 }
 
+export interface BuiltQuasarHandle {
+  group: THREE.Group;
+  update: (elapsedSec: number) => void;
+}
+
+export function buildRelativisticQuasarAssembly(
+  coreRadius: number,
+  jetLength: number,
+  disposables: { dispose: () => void }[]
+): BuiltQuasarHandle {
+  const group = new THREE.Group();
+
+  const coreGeo = new THREE.SphereGeometry(coreRadius, 24, 18);
+  const coreMat = new THREE.MeshBasicMaterial({
+    color: 0xf0f9ff,
+  });
+  const coreMesh = new THREE.Mesh(coreGeo, coreMat);
+  group.add(coreMesh);
+
+  const einsteinGeo = new THREE.RingGeometry(coreRadius * 1.28, coreRadius * 2.1, 48);
+  const einsteinMat = new THREE.MeshBasicMaterial({
+    color: 0xbae6fd,
+    transparent: true,
+    opacity: 0.78,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const einsteinRing = new THREE.Mesh(einsteinGeo, einsteinMat);
+  group.add(einsteinRing);
+
+  const diskGeo = new THREE.RingGeometry(1.15, 6.8, 64, 4);
+  const diskMat = createQuasarDiskMaterial();
+  const mainDisk = new THREE.Mesh(diskGeo, diskMat);
+  mainDisk.scale.setScalar(coreRadius);
+  mainDisk.rotation.x = Math.PI * 0.5;
+  group.add(mainDisk);
+
+  const lensedDisk = new THREE.Mesh(diskGeo, diskMat);
+  lensedDisk.scale.set(coreRadius * 0.72, coreRadius * 0.72, coreRadius * 0.72);
+  lensedDisk.rotation.x = 0.14;
+  group.add(lensedDisk);
+
+  const jetOuterGeo = new THREE.CylinderGeometry(
+    coreRadius * 0.92,
+    coreRadius * 0.14,
+    jetLength,
+    24,
+    1,
+    true
+  );
+  jetOuterGeo.translate(0, jetLength * 0.5, 0);
+  const jetInnerGeo = new THREE.CylinderGeometry(
+    coreRadius * 0.24,
+    coreRadius * 0.05,
+    jetLength * 1.15,
+    16,
+    1,
+    true
+  );
+  jetInnerGeo.translate(0, jetLength * 0.575, 0);
+  const jetMat = createQuasarJetMaterial();
+
+  const northOuter = new THREE.Mesh(jetOuterGeo, jetMat);
+  const northInner = new THREE.Mesh(jetInnerGeo, jetMat);
+  const southOuter = new THREE.Mesh(jetOuterGeo, jetMat);
+  southOuter.rotation.x = Math.PI;
+  const southInner = new THREE.Mesh(jetInnerGeo, jetMat);
+  southInner.rotation.x = Math.PI;
+  group.add(northOuter, northInner, southOuter, southInner);
+
+  disposables.push(
+    coreGeo,
+    coreMat,
+    einsteinGeo,
+    einsteinMat,
+    diskGeo,
+    diskMat,
+    jetOuterGeo,
+    jetInnerGeo,
+    jetMat
+  );
+
+  return {
+    group,
+    update: (elapsedSec: number) => {
+      diskMat.uniforms.uTime.value = elapsedSec;
+      jetMat.uniforms.uTime.value = elapsedSec;
+      mainDisk.rotation.z = elapsedSec * 1.8;
+      einsteinRing.rotation.z = -elapsedSec * 1.2;
+      const pulse = 1 + Math.sin(elapsedSec * 11) * 0.06;
+      coreMesh.scale.setScalar(pulse);
+    },
+  };
+}
+
 export interface BuiltStar {
   data: StarData;
   rootGroup: THREE.Group;
@@ -117,6 +215,7 @@ export interface BuiltStar {
   glowMat: THREE.SpriteMaterial;
   baseGlowScale: number;
   pulsarJetGroup: THREE.Group;
+  quasarUpdate: (elapsedSec: number) => void;
   surfaceMat: THREE.ShaderMaterial;
   coronaMat: THREE.ShaderMaterial;
   gimbalGroup: THREE.Group;
@@ -358,26 +457,15 @@ function buildStarAssembly(
   rootGroup.add(proxyMesh);
   disposables.push(proxyGeo, proxyMat);
 
-  const pulsarJetGroup = new THREE.Group();
-  const jetGeo = new THREE.ConeGeometry(star.radiusVisual * 0.22, star.radiusVisual * 6.5, 16, 1, true);
-  const jetMat = new THREE.MeshBasicMaterial({
-    color: 0x7dd3fc,
-    transparent: true,
-    opacity: 0.62,
-    blending: THREE.AdditiveBlending,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
-  const northJet = new THREE.Mesh(jetGeo, jetMat);
-  northJet.position.y = star.radiusVisual * 3.35;
-  northJet.rotation.x = Math.PI;
-  const southJet = new THREE.Mesh(jetGeo, jetMat);
-  southJet.position.y = -star.radiusVisual * 3.35;
-  pulsarJetGroup.add(northJet, southJet);
+  const quasar = buildRelativisticQuasarAssembly(
+    star.radiusVisual * 0.34,
+    star.radiusVisual * 7.8,
+    disposables
+  );
+  const pulsarJetGroup = quasar.group;
   pulsarJetGroup.rotation.z = 0.28;
   pulsarJetGroup.visible = false;
   rootGroup.add(pulsarJetGroup);
-  disposables.push(jetGeo, jetMat);
 
   return {
     data: star,
@@ -388,6 +476,7 @@ function buildStarAssembly(
     glowMat,
     baseGlowScale: glowScale,
     pulsarJetGroup,
+    quasarUpdate: quasar.update,
     surfaceMat,
     coronaMat,
     gimbalGroup,

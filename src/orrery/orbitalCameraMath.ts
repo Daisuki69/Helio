@@ -158,3 +158,8 @@ export function computeStarApproachMetrics(
     BASE_SPACE_FOV_DEG - smoothFovT * (BASE_SPACE_FOV_DEG - MIN_SUN_SKIM_FOV_DEG);
   return { warnRadius, minRadius, progress, targetFovDeg };
 }
+
+export function computeSpaceFlightRamp(holdSeconds: number): number {
+  if (!Number.isFinite(holdSeconds) || holdSeconds <= 0) return 1;
+  return 1 + Math.min(9.0, Math.pow(holdSeconds, 1.75) * 0.58);
+}

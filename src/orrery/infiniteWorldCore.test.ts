@@ -6,6 +6,7 @@ import {
   chunkKey,
   createChunkDamageRegistry,
   generateDeterministicChunkProps,
+  isInsideEarthCityExclusion,
   MACRO_CITY_SPACING,
   markStreamedPropDestroyed,
   recordCraterInRegistry,
@@ -85,5 +86,35 @@ describe('infiniteWorldCore deterministic multi-biome terrain, seamless chunks, 
     const propsB = generateDeterministicChunkProps(3, 2, 'mars', 'dune-desert', 1.4, reg);
     assert.equal(propsB.length, propsA.length - 1);
     assert.equal(propsB.some((p) => p.id === propsA[0].id), false);
+
+    const cratered = buildChunkMeshBuffers({
+      requestId: 9,
+      cx: 0,
+      cz: 0,
+      segments: 16,
+      terrainStyle: 'earth-metro',
+      seedOffset: 0.4,
+      palette: ['#4f7a44', '#315435', '#8798a8'],
+      hasHumanColony: true,
+      inhabitantGlowHex: 0x38bdf8,
+      frostBlend: 0,
+      maxDepth: 4.2,
+      craters: [{ x: 48, z: 48, radius: 14, depth: 2.8, scorch: 0.95 }],
+    });
+    const maxCraterMask = cratered.cratersMask.reduce((a, b) => (b > a ? b : a), 0);
+    assert.ok(maxCraterMask > 0.7, `expected crater mask > 0.7, got ${maxCraterMask}`);
+
+    for (let cz = -2; cz <= 2; cz++) {
+      for (let cx = -2; cx <= 2; cx++) {
+        const earthProps = generateDeterministicChunkProps(cx, cz, 'earth', 'earth-metro', 0.4, reg);
+        for (const p of earthProps) {
+          assert.equal(
+            isInsideEarthCityExclusion(p.x, p.z),
+            false,
+            `streamed prop spawned inside Earth city at (${p.x.toFixed(1)}, ${p.z.toFixed(1)})`
+          );
+        }
+      }
+    }
   });
 });

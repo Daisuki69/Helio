@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import * as THREE from 'three';
 import {
+  bakeSkinnedOrStaticScene,
   collapseCharacterHeadBone,
   findCharacterHeadBone,
   GlbAssetManager,
@@ -106,6 +107,25 @@ describe('glbAssetManager normalization, bone collapse, and error-resilient cach
     assert.equal(clips.walk?.name, 'Man_Walk');
     assert.equal(clips.run?.name, 'Man_Run');
     assert.equal(clips.death?.name, 'Man_Death');
+
+    const skinGeo = new THREE.BoxGeometry(2, 4, 12);
+    const count = skinGeo.attributes.position.count;
+    skinGeo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(new Uint16Array(count * 4), 4));
+    const weights = new Float32Array(count * 4);
+    for (let i = 0; i < count; i++) weights[i * 4] = 1;
+    skinGeo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(weights, 4));
+    const bone = new THREE.Bone();
+    const skel = new THREE.Skeleton([bone]);
+    const skinned = new THREE.SkinnedMesh(skinGeo, new THREE.MeshStandardMaterial());
+    skinned.add(bone);
+    skinned.bind(skel);
+    const baked = bakeSkinnedOrStaticScene(skinned);
+    const bakedBox = new THREE.Box3().setFromObject(baked);
+    const bakedSize = new THREE.Vector3();
+    bakedBox.getSize(bakedSize);
+    assert.ok(Math.abs(bakedSize.z - 12) < 1e-3);
+    assert.ok(baked.children.every((c) => !(c as THREE.SkinnedMesh).isSkinnedMesh));
+
     manager.dispose();
   });
 });

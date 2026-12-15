@@ -1266,59 +1266,155 @@ export function buildPandoraFloatingIslands(
     return islands;
   }
 
-  const rockGeo = new THREE.ConeGeometry(1.0, 2.2, 7);
-  rockGeo.rotateX(Math.PI);
-  const topGeo = new THREE.CylinderGeometry(1.02, 0.92, 0.32, 7);
-  const vineGeo = new THREE.CylinderGeometry(0.05, 0.02, 1.8, 5);
-  const treeCapGeo = new THREE.SphereGeometry(0.45, 8, 6);
+  const cragGeo = new THREE.IcosahedronGeometry(1.18, 2);
+  const cPos = cragGeo.attributes.position as THREE.BufferAttribute;
+  const cColors = new Float32Array(cPos.count * 3);
+  const mossCol = new THREE.Color(profile.inhabitantGlowHex).lerp(new THREE.Color(0x1f3a2e), 0.58);
+  const slateCol = new THREE.Color(0x1e293b);
+  const veinCol = new THREE.Color(profile.inhabitantAccentHex);
+  const cv = new THREE.Vector3();
+  for (let i = 0; i < cPos.count; i++) {
+    cv.fromBufferAttribute(cPos, i);
+    const nx = cv.x;
+    const ny = cv.y;
+    const nz = cv.z;
+    const n1 = Math.sin(nx * 4.7 + nz * 3.9 + ny * 2.5);
+    const n2 = Math.cos(nx * 8.3 - nz * 7.1 + ny * 5.2);
+    const strata = Math.sin(ny * 12.0 + n1 * 1.4) * 0.08;
+    let rx = nx;
+    let ry = ny;
+    let rz = nz;
+    if (ny > 0.12) {
+      ry = 0.12 + (ny - 0.12) * 0.24 + n2 * 0.05;
+      const rim = 1.06 + n1 * 0.14 + n2 * 0.06;
+      rx *= rim;
+      rz *= rim;
+    } else {
+      const taper = Math.max(0.14, 1.0 + ny * 0.62);
+      const rough = 1.0 + n1 * 0.18 + n2 * 0.09 + strata;
+      rx *= taper * rough;
+      rz *= taper * rough;
+      ry = ny * 1.85 - Math.abs(n1) * 0.18;
+    }
+    cPos.setXYZ(i, rx, ry, rz);
+    const topBlend = Math.max(0, Math.min(1, (ny + 0.08) * 3.2));
+    const crystalVein = Math.max(0, n2 - 0.72) * 3.2;
+    cColors[i * 3] = slateCol.r * (1 - topBlend) + mossCol.r * topBlend + veinCol.r * crystalVein * 0.35;
+    cColors[i * 3 + 1] = slateCol.g * (1 - topBlend) + mossCol.g * topBlend + veinCol.g * crystalVein * 0.35;
+    cColors[i * 3 + 2] = slateCol.b * (1 - topBlend) + mossCol.b * topBlend + veinCol.b * crystalVein * 0.35;
+  }
+  cragGeo.setAttribute('color', new THREE.BufferAttribute(cColors, 3));
+  cragGeo.computeVertexNormals();
 
-  const rockMat = new THREE.MeshStandardMaterial({
-    color: 0x334155,
-    roughness: 0.88,
+  const cragMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.86,
     metalness: 0.14,
     flatShading: true,
   });
-  const topMat = new THREE.MeshStandardMaterial({
+  const trunkGeo = new THREE.CylinderGeometry(0.05, 0.11, 0.78, 6);
+  const trunkMat = new THREE.MeshStandardMaterial({
+    color: 0x3b2442,
+    roughness: 0.88,
+    metalness: 0.06,
+  });
+  const frondGeo = new THREE.IcosahedronGeometry(0.38, 1);
+  frondGeo.scale(1.35, 0.42, 1.15);
+  const frondMat = new THREE.MeshStandardMaterial({
     color: profile.inhabitantGlowHex,
     emissive: profile.inhabitantGlowHex,
-    emissiveIntensity: 0.36,
-    roughness: 0.62,
+    emissiveIntensity: 0.42,
+    roughness: 0.56,
+    flatShading: true,
   });
-  const vineMat = new THREE.MeshBasicMaterial({
-    color: profile.inhabitantAccentHex,
+  const waterfallCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0.15, 0),
+    new THREE.Vector3(0.18, -0.45, 0.06),
+    new THREE.Vector3(0.24, -1.35, -0.04),
+    new THREE.Vector3(0.2, -2.55, 0.05),
+  ]);
+  const waterfallGeo = new THREE.TubeGeometry(waterfallCurve, 12, 0.045, 5, false);
+  const waterfallMat = new THREE.MeshBasicMaterial({
+    color: 0x67e8f9,
     transparent: true,
-    opacity: 0.72,
+    opacity: 0.52,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
   });
-  disposables.push(rockGeo, topGeo, vineGeo, treeCapGeo, rockMat, topMat, vineMat);
+  const crystalShardGeo = new THREE.OctahedronGeometry(0.22, 0);
+  crystalShardGeo.scale(0.55, 1.9, 0.55);
+  const crystalShardMat = new THREE.MeshStandardMaterial({
+    color: profile.inhabitantAccentHex,
+    emissive: profile.inhabitantAccentHex,
+    emissiveIntensity: 0.9,
+    roughness: 0.22,
+    metalness: 0.45,
+  });
+  disposables.push(
+    cragGeo,
+    cragMat,
+    trunkGeo,
+    trunkMat,
+    frondGeo,
+    frondMat,
+    waterfallGeo,
+    waterfallMat,
+    crystalShardGeo,
+    crystalShardMat
+  );
 
   const count = 12;
   for (let i = 0; i < count; i++) {
     const grp = new THREE.Group();
-    const s = 6.5 + rand() * 12.5;
-    const ang = (i / count) * Math.PI * 2 + rand() * 0.45;
-    const dist = 38 + rand() * (maxRadius * 0.72);
-    const alt = 28 + rand() * 38;
+    const s = 7.2 + rand() * 11.5;
+    const ang = (i / count) * Math.PI * 2 + rand() * 0.42;
+    const dist = 42 + rand() * (maxRadius * 0.72);
+    const alt = 30 + rand() * 38;
 
-    const rock = new THREE.Mesh(rockGeo, rockMat);
-    rock.position.y = -1.1;
-    const top = new THREE.Mesh(topGeo, topMat);
-    top.position.y = 0.12;
-    grp.add(rock, top);
+    const rock = new THREE.Mesh(cragGeo, cragMat);
+    grp.add(rock);
 
-    for (let t = 0; t < 3; t++) {
-      const ta = (t / 3) * Math.PI * 2 + i;
-      const cap = new THREE.Mesh(treeCapGeo, topMat);
-      cap.position.set(Math.cos(ta) * 0.45, 0.52, Math.sin(ta) * 0.45);
-      cap.scale.set(0.85, 0.55, 0.85);
-      grp.add(cap);
+    const spireCount = 2 + (i % 3);
+    for (let t = 0; t < spireCount; t++) {
+      const ta = (t / spireCount) * Math.PI * 2 + i * 1.1;
+      const tr = 0.28 + rand() * 0.35;
+      const tx = Math.cos(ta) * tr;
+      const tz = Math.sin(ta) * tr;
 
-      const vine = new THREE.Mesh(vineGeo, vineMat);
-      vine.position.set(Math.cos(ta) * 0.62, -1.8, Math.sin(ta) * 0.62);
-      grp.add(vine);
+      const trunk = new THREE.Mesh(trunkGeo, trunkMat);
+      trunk.position.set(tx, 0.52, tz);
+      trunk.rotation.z = (rand() - 0.5) * 0.28;
+      trunk.rotation.x = (rand() - 0.5) * 0.28;
+      grp.add(trunk);
+
+      const canopyA = new THREE.Mesh(frondGeo, frondMat);
+      canopyA.position.set(tx, 0.94, tz);
+      canopyA.rotation.y = rand() * Math.PI;
+      canopyA.scale.setScalar(0.85 + rand() * 0.45);
+      grp.add(canopyA);
+
+      const canopyB = new THREE.Mesh(frondGeo, frondMat);
+      canopyB.position.set(tx + 0.14, 1.16, tz - 0.1);
+      canopyB.scale.setScalar(0.62);
+      grp.add(canopyB);
     }
 
+    const wfCount = 2;
+    for (let w = 0; w < wfCount; w++) {
+      const wa = w * Math.PI + i * 0.7;
+      const wf = new THREE.Mesh(waterfallGeo, waterfallMat);
+      wf.position.set(Math.cos(wa) * 0.78, 0.05, Math.sin(wa) * 0.78);
+      wf.rotation.y = -wa;
+      grp.add(wf);
+    }
+
+    const shard = new THREE.Mesh(crystalShardGeo, crystalShardMat);
+    shard.position.set(0, -1.65, 0);
+    shard.rotation.z = 0.18;
+    grp.add(shard);
+
     grp.position.set(Math.cos(ang) * dist, alt, Math.sin(ang) * dist);
-    grp.scale.set(s, s * (0.78 + rand() * 0.42), s);
+    grp.scale.set(s * (0.9 + rand() * 0.25), s * (0.82 + rand() * 0.35), s * (0.9 + rand() * 0.25));
     grp.rotation.y = rand() * Math.PI * 2;
     islands.push(grp);
   }

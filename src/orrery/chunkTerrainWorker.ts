@@ -7,6 +7,7 @@ self.onmessage = (event: MessageEvent<ChunkBuildRequest>) => {
     result.normals.buffer,
     result.colors.buffer,
     result.uvs.buffer,
+    result.cratersMask.buffer,
     result.indices.buffer,
   ]);
 };

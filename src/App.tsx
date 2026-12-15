@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Shield, Users } from 'lucide-react';
+import { Play, Shield, Users } from 'lucide-react';
 import { ControlDock } from './components/ControlDock';
 import {
   OrreryViewport,
@@ -18,6 +18,7 @@ import type {
 import type { PlanetPopulationSnapshot } from './orrery/orbitalCivilization';
 import { audioEngine } from './orrery/audioEngine';
 import type { SoundtrackPreset } from './orrery/audioTheory';
+import { preloadAllHelioAssets } from './orrery/preloadAssets';
 import { playWeaponSfx } from './orrery/sfx';
 import type { SurfaceArrivalState } from './orrery/step4Mechanics';
 import {
@@ -78,6 +79,8 @@ export default function App() {
   const [isFullscreen, setIsFullscreen] = useState(() => isFullscreenActive());
 
   const [viewMode, setViewMode] = useState<'orbital' | 'surface'>('orbital');
+  const [appPhase, setAppPhase] = useState<'splash' | 'menu' | 'playing'>('splash');
+  const [preloadRatio, setPreloadRatio] = useState(0);
   const [surfacePlanet, setSurfacePlanet] = useState<PlanetData | null>(null);
   const [surfaceArrival, setSurfaceArrival] = useState<SurfaceArrivalState | null>(null);
   const [returnedPlanetId, setReturnedPlanetId] = useState<string | null>(null);
@@ -157,6 +160,26 @@ export default function App() {
   useEffect(() => {
     audioEngine.setMusicScene(viewMode, surfacePlanet?.surfaceStyle);
   }, [viewMode, surfacePlanet]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void preloadAllHelioAssets(solarSystem, (p) => {
+      if (!cancelled) setPreloadRatio(p.ratio);
+    }).then(() => {
+      if (cancelled) return;
+      window.setTimeout(() => {
+        if (!cancelled) setAppPhase((prev) => (prev === 'splash' ? 'menu' : prev));
+      }, 220);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [solarSystem]);
+
+  const handleStartPlaying = useCallback(() => {
+    playWeaponSfx('ui-click');
+    setAppPhase('playing');
+  }, []);
 
   const handleToggleAudioMute = useCallback(() => {
     const nextMuted = audioEngine.toggleMute();
@@ -442,17 +465,22 @@ export default function App() {
     surfacePlanet?.atmosphereColor ??
     '#cbd5e1';
 
+  const isPlayingUi = appPhase === 'playing';
+  const effectiveOptions = useMemo(
+    () => (isPlayingUi ? options : { ...options, showLabels: false }),
+    [isPlayingUi, options]
+  );
+
   return (
     <main className="relative w-screen h-screen overflow-hidden bg-[#05070C]">
-      {/* Full-bleed 3D Solar System Canvas */}
       <OrreryViewport
         system={solarSystem}
-        focusedBodyId={focusedBodyId}
-        options={options}
+        focusedBodyId={isPlayingUi ? focusedBodyId : null}
+        options={effectiveOptions}
         epochResetToken={epochResetToken}
         isPausedForSurface={viewMode === 'surface'}
         returnedPlanetId={returnedPlanetId}
-        isWeaponArmed={viewMode === 'orbital' && armedOrbitalWeapon !== null}
+        isWeaponArmed={isPlayingUi && viewMode === 'orbital' && armedOrbitalWeapon !== null}
         planetIntegrity={planetIntegrity}
         moveInputHandlerRef={movePadHandlerRef}
         weaponActionsRef={weaponActionsRef}
@@ -466,6 +494,53 @@ export default function App() {
         onPopulationChange={setPlanetPopulations}
       />
 
+      <div
+        aria-hidden={appPhase !== 'splash'}
+        className={`fixed inset-0 z-[70] flex flex-col items-center justify-center bg-[#05070C] transition-opacity duration-500 ease-out ${
+          appPhase === 'splash' ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+        }`}
+      >
+        <div className="flex flex-col items-center gap-5">
+          <div className="font-display text-4xl sm:text-5xl font-bold tracking-[0.28em] text-white pl-[0.28em]">
+            HELIO
+          </div>
+          <div className="w-56 h-1 rounded-full bg-slate-800/90 overflow-hidden">
+            <div
+              className="h-full bg-amber-400 transition-[width] duration-150 ease-out"
+              style={{ width: `${Math.round(preloadRatio * 100)}%` }}
+            />
+          </div>
+          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+            {Math.round(preloadRatio * 100)}%
+          </span>
+        </div>
+      </div>
+
+      <div
+        aria-hidden={appPhase !== 'menu'}
+        className={`fixed inset-0 z-[60] flex flex-col items-center justify-center transition-all duration-500 ease-out ${
+          appPhase === 'menu'
+            ? 'opacity-100 translate-y-0 pointer-events-auto'
+            : appPhase === 'playing'
+              ? 'opacity-0 -translate-y-12 pointer-events-none'
+              : 'opacity-0 translate-y-4 pointer-events-none'
+        }`}
+      >
+        <div className="flex flex-col items-center gap-7">
+          <h1 className="font-display text-5xl sm:text-6xl font-bold tracking-[0.28em] text-white pl-[0.28em] drop-shadow-[0_4px_24px_rgba(0,0,0,0.85)]">
+            HELIO
+          </h1>
+          <button
+            type="button"
+            onClick={handleStartPlaying}
+            className="flex items-center gap-2.5 px-9 py-3 rounded-full bg-amber-500 hover:bg-amber-400 active:scale-95 text-slate-950 font-semibold text-sm tracking-widest uppercase shadow-[0_0_32px_rgba(245,158,11,0.45)] transition-all duration-200 focus-visible:outline-2 focus-visible:outline-amber-300"
+          >
+            <Play className="w-4 h-4 fill-slate-950" />
+            <span>Play</span>
+          </button>
+        </div>
+      </div>
+
       {viewMode === 'orbital' && (
         <>
           <TopBar
@@ -477,10 +552,10 @@ export default function App() {
             isFullscreen={isFullscreen}
             onToggleFullscreen={handleToggleFullscreen}
             isMobile={isMobile}
-            isHudCollapsed={isHudCollapsed}
+            isHudCollapsed={!isPlayingUi || isHudCollapsed}
           />
 
-          {focusedPlanetObj && focusedPopulation && (
+          {isPlayingUi && focusedPlanetObj && focusedPopulation && (
             <div
               aria-label="Planetary population and orbital defenses"
               className="fixed top-14 right-3 sm:right-4 z-30 pointer-events-none flex items-center gap-2.5 px-3 py-1.5 rounded-lg bg-[#090d16]/90 border border-slate-700/80 text-[11px] font-mono shadow-lg"
@@ -552,11 +627,6 @@ export default function App() {
                 <span className="font-semibold text-white whitespace-nowrap">
                   {armedOrbitalSpec.name}
                 </span>
-                {!isMobile && (
-                  <span className="text-slate-400 truncate max-w-[290px]">
-                    {armedOrbitalSpec.description}
-                  </span>
-                )}
               </div>
               {armedOrbitalSpec.id === 'railgun' && (
                 <div className="w-40 h-1.5 rounded-full bg-slate-900/90 border border-slate-700/80 overflow-hidden">
@@ -581,6 +651,7 @@ export default function App() {
             items={orbitalWeaponItems}
             activeWeaponId={armedOrbitalWeapon}
             isMobile={isMobile}
+            hidden={!isPlayingUi}
             onSelectWeapon={handleSelectOrbitalWeapon}
             utilityAction={
               affectedPlanetsCount > 0
@@ -594,8 +665,7 @@ export default function App() {
             }
           />
 
-          {/* Mobile-Only Movement Pads & Hold-to-Fire Icon Trigger */}
-          {isMobile && (
+          {isPlayingUi && isMobile && (
             <>
               <ThumbMovePad
                 mode="orbital"
@@ -614,12 +684,12 @@ export default function App() {
             </>
           )}
 
-          {/* Lean Collapsible Bottom Control Dock */}
           <ControlDock
             system={solarSystem}
             focusedBodyId={focusedBodyId}
             options={options}
             isCollapsed={isHudCollapsed}
+            hidden={!isPlayingUi}
             isMobile={isMobile}
             isPadCollapsed={isPadCollapsed}
             planetIntegrity={planetIntegrity}

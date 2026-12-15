@@ -171,7 +171,7 @@ export function bakePlanetTerrainBuffers(
     }
   }
 
-  const strength = 3.6;
+  const strength = 4.9;
   const hAt = (x: number, y: number) =>
     heightField[((y + size) % size) * size + ((x + size) % size)];
   for (let py = 0; py < size; py++) {

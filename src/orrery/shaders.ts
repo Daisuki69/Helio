@@ -1420,3 +1420,137 @@ export function createWormholePortalMaterial(
   });
 }
 
+
+export function createQuasarDiskMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+    },
+    vertexShader: `
+      varying vec3 vLocalPos;
+      void main() {
+        vLocalPos = position;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      varying vec3 vLocalPos;
+      ${GLSL_NOISE_3D}
+
+      void main() {
+        float r = length(vLocalPos.xy);
+        float rn = clamp((r - 1.15) / 5.65, 0.0, 1.0);
+        float ang = atan(vLocalPos.y, vLocalPos.x);
+        float spiral = sin(ang * 4.0 - rn * 16.0 - uTime * 5.2) * 0.5 + 0.5;
+        float turb = oFbm3(vec3(cos(ang) * 2.2, sin(ang) * 2.2, rn * 4.5 - uTime * 0.8));
+        float innerEdge = smoothstep(0.0, 0.08, rn);
+        float outerEdge = 1.0 - smoothstep(0.55, 1.0, rn);
+        float doppler = 0.72 + 0.38 * sin(ang + 0.8);
+
+        vec3 hotCore = vec3(1.0, 0.98, 0.92);
+        vec3 midCyan = vec3(0.32, 0.84, 1.0);
+        vec3 outerViolet = vec3(0.58, 0.24, 0.96);
+        vec3 col = rn < 0.35
+          ? mix(hotCore, midCyan, rn / 0.35)
+          : mix(midCyan, outerViolet, (rn - 0.35) / 0.65);
+
+        float alpha = innerEdge * outerEdge * (0.42 + spiral * 0.38 + turb * 0.35);
+        gl_FragColor = vec4(col * (1.25 + spiral * 0.65) * doppler, clamp(alpha, 0.0, 0.96));
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+  });
+}
+
+export function createQuasarJetMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      varying vec2 vUv;
+
+      void main() {
+        float pulse = 0.68 + 0.32 * sin(vUv.y * 26.0 - uTime * 14.0);
+        float helix = 0.72 + 0.28 * sin(vUv.x * 18.849 + vUv.y * 12.0 - uTime * 9.0);
+        float tipFade = (1.0 - smoothstep(0.55, 1.0, vUv.y)) * smoothstep(0.0, 0.06, vUv.y);
+        vec3 col = mix(vec3(0.88, 0.98, 1.0), vec3(0.45, 0.72, 1.0), vUv.y);
+        gl_FragColor = vec4(col * (1.35 * pulse * helix), clamp(tipFade * 0.85, 0.0, 0.92));
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+  });
+}
+
+export function createSurfaceInnerShieldMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uHealthRatio: { value: 1 },
+      uImpactDir: { value: new THREE.Vector3(0, 1, 0) },
+      uImpactRipple: { value: 0 },
+    },
+    vertexShader: `
+      varying vec3 vObjDir;
+      void main() {
+        vObjDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform float uHealthRatio;
+      uniform vec3 uImpactDir;
+      uniform float uImpactRipple;
+      varying vec3 vObjDir;
+      ${GLSL_NOISE_3D}
+
+      void main() {
+        vec3 dNorm = normalize(vObjDir);
+        float hexEdge = oVoronoiEdge(dNorm * 16.0);
+        float hexLine = smoothstep(0.088, 0.0, hexEdge);
+        float scan = 0.78 + 0.22 * sin(dNorm.y * 28.0 - uTime * 3.2);
+        float horizonSeal = smoothstep(0.24, -0.02, dNorm.y);
+
+        float rippleGlow = 0.0;
+        if (uImpactRipple > 0.01) {
+          float ang = acos(clamp(dot(dNorm, normalize(uImpactDir)), -1.0, 1.0));
+          float ringPos = (1.0 - uImpactRipple) * 1.15;
+          float d = abs(ang - ringPos);
+          rippleGlow = exp(-(d * d) / 0.014) * uImpactRipple * 2.25 + exp(-(ang * ang) / 0.028) * uImpactRipple * 1.2;
+        }
+
+        vec3 healthyCol = vec3(0.08, 0.76, 0.78);
+        vec3 warnCol = vec3(0.95, 0.52, 0.14);
+        vec3 critCol = vec3(0.96, 0.18, 0.36);
+        vec3 baseCol = uHealthRatio > 0.45
+          ? mix(warnCol, healthyCol, (uHealthRatio - 0.45) / 0.55)
+          : mix(critCol, warnCol, uHealthRatio / 0.45);
+
+        vec3 sealBg = baseCol * 0.28;
+        vec3 col = mix(sealBg, mix(baseCol, vec3(0.96, 1.0, 1.0), clamp(hexLine * 0.55 + rippleGlow * 0.65, 0.0, 1.0)), clamp(hexLine * 0.85 + rippleGlow + 0.36, 0.0, 1.0));
+        float baseAlpha = clamp(0.16 + hexLine * 0.46 * scan + rippleGlow * 0.74, 0.0, 0.94);
+        float alpha = max(baseAlpha, horizonSeal * 0.97);
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.BackSide,
+  });
+}

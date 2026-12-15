@@ -798,8 +798,8 @@ export class FirstPersonWeaponViewmodel {
 
     mapGlb('sniper-rifle', 'weapon_sniper', 0.78, 0, -0.015, -0.22);
     mapGlb('pulse-blaster', 'weapon_rifle', 0.62, 0, -0.015, -0.18);
-    mapGlb('scatter-shot', 'weapon_shotgun', 0.62, 0, -0.015, -0.18);
-    mapGlb('hand-cannon', 'weapon_revolver', 0.44, 0, -0.01, -0.15);
+    mapGlb('scatter-shot', 'weapon_shotgun', 0.62, 0, -0.015, -0.18, 0x475569);
+    mapGlb('hand-cannon', 'weapon_revolver', 0.46, 0, -0.01, -0.17, 0x64748b);
     mapGlb('lightning-rail', 'weapon_lightning', 0.62, 0, -0.01, -0.2, 0x38bdf8);
     mapGlb('photon-ray', 'weapon_raygun', 0.48, 0, -0.01, -0.17, 0x10b981);
     mapGlb('sawed-off', 'weapon_sawedoff', 0.54, Math.PI, -0.015, -0.18);
@@ -856,7 +856,11 @@ export class FirstPersonWeaponViewmodel {
                 const sm = mats[k] as THREE.MeshStandardMaterial;
                 if (sm && sm.color) {
                   const clonedMat = sm.clone();
-                  clonedMat.color.lerp(tintCol, 0.32);
+                  clonedMat.color.lerp(tintCol, 0.42);
+                  if (!clonedMat.map && clonedMat.metalness < 0.35) {
+                    clonedMat.metalness = 0.68;
+                    clonedMat.roughness = 0.34;
+                  }
                   clonedMat.emissive = tintCol.clone();
                   clonedMat.emissiveIntensity = 0.22;
                   if (Array.isArray(m.material)) m.material[k] = clonedMat;

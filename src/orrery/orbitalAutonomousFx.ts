@@ -17,6 +17,12 @@ import {
 } from './shaders';
 import type { createSharedOrbitalModelKit } from './orbitalWeaponModels';
 import { playWeaponSfx } from './sfx';
+import type {
+  SurfaceSkyLeviathanSnapshot,
+  SurfaceSkyPortalSnapshot,
+  SurfaceSkyShipSnapshot,
+  SurfaceSkyStormSnapshot,
+} from './surfaceOrbitalSync';
 
 export interface AutonomousHitCallback {
   (
@@ -175,10 +181,10 @@ export class OrbitalAutonomousSystem {
       group,
       planetId: target.data.id,
       angle: Math.random() * Math.PI * 2,
-      inclination: (Math.random() - 0.5) * 0.65,
-      orbitRadius: target.data.radiusVisual * 1.66,
+      inclination: 0.42 + Math.random() * 0.34,
+      orbitRadius: target.data.radiusVisual * 1.62,
       age: 0,
-      duration: 12.5,
+      duration: 14.5,
       fireCooldown: 0.28,
     });
   }
@@ -343,6 +349,12 @@ export class OrbitalAutonomousSystem {
     return Boolean(this.shields.get(planetId)?.state.active);
   }
 
+  public getShieldHealthRatio(planetId: string): number {
+    const s = this.shields.get(planetId);
+    if (!s || !s.state.active) return 0;
+    return Math.max(0, s.state.hp / Math.max(1, s.state.maxHp));
+  }
+
   public infectPlanetWithGreyGoo(target: BuiltPlanet, worldHitPos: THREE.Vector3): void {
     target.surfaceMesh.updateMatrixWorld(true);
     _invMat.copy(target.surfaceMesh.matrixWorld).invert();
@@ -456,14 +468,14 @@ export class OrbitalAutonomousSystem {
       }
       d.angle += dt * 0.82;
       const center = target.rootGroup.position;
-      const rx = Math.cos(d.angle) * d.orbitRadius;
-      const rz = Math.sin(d.angle) * d.orbitRadius;
-      const ry = Math.sin(d.angle * 1.5) * d.orbitRadius * Math.sin(d.inclination);
+      const rx = Math.cos(d.angle) * d.orbitRadius * 0.78;
+      const rz = Math.sin(d.angle) * d.orbitRadius * 0.78;
+      const ry = d.orbitRadius * (0.58 + 0.34 * Math.sin(d.angle * 1.5)) * Math.sign(d.inclination || 1);
       d.group.position.set(center.x + rx, center.y + ry, center.z + rz);
       _tmpA.set(
-        center.x - Math.sin(d.angle) * d.orbitRadius,
-        center.y + Math.cos(d.angle * 1.5) * d.orbitRadius * Math.sin(d.inclination),
-        center.z + Math.cos(d.angle) * d.orbitRadius
+        center.x - Math.sin(d.angle) * d.orbitRadius * 0.78,
+        center.y + ry,
+        center.z + Math.cos(d.angle) * d.orbitRadius * 0.78
       );
       d.group.lookAt(_tmpA);
 
@@ -495,9 +507,9 @@ export class OrbitalAutonomousSystem {
         const wob = Math.sin(a.age * 3.8 + k * 1.9) * target.data.radiusVisual * 0.12;
         const s = a.saucers[k];
         s.position.set(
-          center.x + Math.cos(ang) * (orbitR + wob),
-          center.y + Math.sin(ang * 1.3) * orbitR * Math.sin(inc),
-          center.z + Math.sin(ang) * (orbitR + wob)
+          center.x + Math.cos(ang) * (orbitR * 0.8 + wob),
+          center.y + orbitR * (0.52 + 0.32 * Math.sin(ang * 1.3 + k)),
+          center.z + Math.sin(ang) * (orbitR * 0.8 + wob)
         );
         s.rotation.y += dt * 4.5;
       }
@@ -523,6 +535,9 @@ export class OrbitalAutonomousSystem {
         continue;
       }
       w.phase += dt * 1.55;
+      if (w.age > 2.4) {
+        w.axis.applyAxisAngle(w.perp, dt * 0.14).normalize();
+      }
       const center = target.rootGroup.position;
       const r = target.data.radiusVisual;
       const headPose = computeLeviathanPose(
@@ -649,6 +664,107 @@ export class OrbitalAutonomousSystem {
       }
       portal.ringMesh.rotateZ(dt * 1.8);
     }
+  }
+
+  public collectSurfacePhenomena(
+    planetId: string,
+    px: number,
+    py: number,
+    pz: number,
+    outLeviathans: SurfaceSkyLeviathanSnapshot[],
+    outShips: SurfaceSkyShipSnapshot[],
+    outPortals: SurfaceSkyPortalSnapshot[],
+    outStorms: SurfaceSkyStormSnapshot[]
+  ): { shieldRatio: number; shieldRipple: number; greyGooRatio: number } {
+    outLeviathans.length = 0;
+    outShips.length = 0;
+    outPortals.length = 0;
+    outStorms.length = 0;
+
+    for (let i = 0; i < this.leviathans.length; i++) {
+      const w = this.leviathans[i];
+      if (w.planetId !== planetId) continue;
+      const segs = [];
+      for (let s = 0; s < w.segments.length; s++) {
+        const seg = w.segments[s];
+        segs.push({
+          relX: seg.position.x - px,
+          relY: seg.position.y - py,
+          relZ: seg.position.z - pz,
+          radius: seg.scale.x,
+        });
+      }
+      outLeviathans.push({ segments: segs });
+    }
+
+    for (let i = 0; i < this.dreadnoughts.length; i++) {
+      const d = this.dreadnoughts[i];
+      if (d.planetId !== planetId) continue;
+      outShips.push({
+        kind: 'dreadnought',
+        relX: d.group.position.x - px,
+        relY: d.group.position.y - py,
+        relZ: d.group.position.z - pz,
+        radius: d.group.scale.x * 8.5,
+        yaw: d.angle,
+      });
+    }
+
+    for (let i = 0; i < this.armadas.length; i++) {
+      const a = this.armadas[i];
+      if (a.planetId !== planetId) continue;
+      for (let s = 0; s < a.saucers.length; s++) {
+        const sc = a.saucers[s];
+        outShips.push({
+          kind: 'saucer',
+          relX: sc.position.x - px,
+          relY: sc.position.y - py,
+          relZ: sc.position.z - pz,
+          radius: sc.scale.x * 4.5,
+          yaw: a.baseAngles[s] + a.age * a.speeds[s],
+        });
+      }
+    }
+
+    for (let i = 0; i < this.storms.length; i++) {
+      const st = this.storms[i];
+      if (st.planetId !== planetId) continue;
+      outStorms.push({
+        relX: st.cloudGroup.position.x - px,
+        relY: st.cloudGroup.position.y - py,
+        relZ: st.cloudGroup.position.z - pz,
+        radius: 12,
+        striking: st.boltVisibleTimer > 0,
+      });
+    }
+
+    for (const portal of [this.entryPortal, this.exitPortal]) {
+      if (!portal) continue;
+      const rx = portal.pos.x - px;
+      const ry = portal.pos.y - py;
+      const rz = portal.pos.z - pz;
+      if (rx * rx + ry * ry + rz * rz <= 1850 * 1850) {
+        outPortals.push({
+          isEntry: portal === this.entryPortal,
+          relX: rx,
+          relY: ry,
+          relZ: rz,
+          nx: portal.normal.x,
+          ny: portal.normal.y,
+          nz: portal.normal.z,
+          radius: portal.radius,
+        });
+      }
+    }
+
+    const sh = this.shields.get(planetId);
+    const shieldRatio =
+      sh && sh.state.active ? Math.max(0, sh.state.hp / Math.max(1, sh.state.maxHp)) : 0;
+    const shieldRipple = sh && sh.state.active ? sh.state.ripple : 0;
+    const goo = this.greyGoos.get(planetId);
+    const greyGooRatio = goo ? Math.min(1, goo.radiusRad / Math.PI) : 0;
+
+    return { shieldRatio, shieldRipple, greyGooRatio };
   }
 
   public clearPlanet(planetId: string): void {

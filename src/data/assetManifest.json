@@ -157,6 +157,26 @@
         "source": "kenney-glb:city-kit-suburban/building-type-d",
         "license": "CC0-1.0",
         "bytes": 21900
+      },
+      {
+        "key": "traffic_light",
+        "role": "street-prop",
+        "url": "/models/earth/traffic_light.glb",
+        "targetHeight": 6.2,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:modularstreets/TrafficLight_2",
+        "license": "CC0-1.0",
+        "bytes": 27336
+      },
+      {
+        "key": "street_lamp",
+        "role": "street-prop",
+        "url": "/models/earth/street_lamp.glb",
+        "targetHeight": 6.4,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:city-kit-roads/light-curved",
+        "license": "CC0-1.0",
+        "bytes": 21416
       }
     ],
     "vehicles": [
@@ -387,6 +407,36 @@
         "source": "kenney-glb:space-kit/rocket_baseA",
         "license": "CC0-1.0",
         "bytes": 7276
+      },
+      {
+        "key": "ufo_saucer",
+        "role": "orbital-ufo",
+        "url": "/models/space/ufo_saucer.glb",
+        "targetHeight": 3.4,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:tower-defense-kit/enemy-ufo-a-weapon",
+        "license": "CC0-1.0",
+        "bytes": 64160
+      },
+      {
+        "key": "cruiser_ship",
+        "role": "orbital-cruiser",
+        "url": "/models/space/cruiser_ship.glb",
+        "targetHeight": 4.2,
+        "yawOffsetRad": 0,
+        "source": "quaternius-glb:spaceships/Spaceship",
+        "license": "CC0-1.0",
+        "bytes": 28928
+      },
+      {
+        "key": "orbital_satellite",
+        "role": "orbital-satellite",
+        "url": "/models/space/orbital_satellite.glb",
+        "targetHeight": 4.8,
+        "yawOffsetRad": 0,
+        "source": "kenney-glb:space-kit/satelliteDish_detailed",
+        "license": "CC0-1.0",
+        "bytes": 19788
       }
     ],
     "weapons": [

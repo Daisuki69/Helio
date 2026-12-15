@@ -1,6 +1,18 @@
 import * as THREE from 'three';
+import { sharedGlbAssetManager } from './glbAssetManager';
 import { mulberry32 } from './shared';
 import type { NightGlowHandle } from './surfaceEcosystemMeshes';
+
+export interface EarthStreetPropRig {
+  group: THREE.Group;
+  x: number;
+  z: number;
+  baseY: number;
+  fallen: boolean;
+  fallProgress: number;
+  fallDirX: number;
+  fallDirZ: number;
+}
 
 export const EARTH_CITY_BLOCK_STRIDE = 44;
 export const EARTH_CITY_ROAD_WIDTH = 12;
@@ -292,32 +304,15 @@ export function buildEarthMetropolisStreetscape(
   groundHeightAt: (x: number, z: number) => number,
   disposables: { dispose: () => void }[],
   nightGlows: NightGlowHandle[]
-): THREE.Group {
+): { group: THREE.Group; streetProps: EarthStreetPropRig[] } {
   const group = new THREE.Group();
+  const streetProps: EarthStreetPropRig[] = [];
   const y0 = groundHeightAt(0, 0);
 
-  const asphaltMat = new THREE.MeshStandardMaterial({
-    color: 0x1e242d,
-    roughness: 0.92,
-    metalness: 0.04,
-  });
-  const sidewalkMat = new THREE.MeshStandardMaterial({
-    color: 0x8b95a3,
-    roughness: 0.84,
-    metalness: 0.05,
-  });
-  const stripeMat = new THREE.MeshStandardMaterial({
-    color: 0xeab308,
-    roughness: 0.55,
-  });
-  const crosswalkMat = new THREE.MeshStandardMaterial({
-    color: 0xe2e8f0,
-    roughness: 0.6,
-  });
   const poleMat = new THREE.MeshStandardMaterial({
     color: 0x334155,
-    roughness: 0.45,
-    metalness: 0.72,
+    roughness: 0.42,
+    metalness: 0.74,
   });
   const bulbMat = new THREE.MeshStandardMaterial({
     color: 0xfef3c7,
@@ -325,165 +320,100 @@ export function buildEarthMetropolisStreetscape(
     emissiveIntensity: 0.25,
     roughness: 0.2,
   });
-  const lawnMat = new THREE.MeshStandardMaterial({
-    color: 0x35693c,
-    roughness: 0.9,
+  const benchWoodMat = new THREE.MeshStandardMaterial({
+    color: 0x7c4a26,
+    roughness: 0.82,
+    metalness: 0.06,
   });
   nightGlows.push({ material: bulbMat, dayIntensity: 0.14, nightIntensity: 3.0 });
 
-  const roadLen = 232;
-  const roadGeoNS = new THREE.PlaneGeometry(EARTH_CITY_ROAD_WIDTH, roadLen);
-  roadGeoNS.rotateX(-Math.PI / 2);
-  const roadGeoEW = new THREE.PlaneGeometry(roadLen, EARTH_CITY_ROAD_WIDTH);
-  roadGeoEW.rotateX(-Math.PI / 2);
-
-  const roadInstNS = new THREE.InstancedMesh(roadGeoNS, asphaltMat, EARTH_CITY_ROAD_CENTERS.length);
-  const roadInstEW = new THREE.InstancedMesh(roadGeoEW, asphaltMat, EARTH_CITY_ROAD_CENTERS.length);
-  const dummy = new THREE.Object3D();
-
-  for (let i = 0; i < EARTH_CITY_ROAD_CENTERS.length; i++) {
-    const c = EARTH_CITY_ROAD_CENTERS[i];
-    dummy.position.set(c, y0 + 0.03, 0);
-    dummy.rotation.set(0, 0, 0);
-    dummy.scale.set(1, 1, 1);
-    dummy.updateMatrix();
-    roadInstNS.setMatrixAt(i, dummy.matrix);
-
-    dummy.position.set(0, y0 + 0.035, c);
-    dummy.updateMatrix();
-    roadInstEW.setMatrixAt(i, dummy.matrix);
-  }
-  roadInstNS.instanceMatrix.needsUpdate = true;
-  roadInstEW.instanceMatrix.needsUpdate = true;
-  group.add(roadInstNS, roadInstEW);
-
-  const padGeo = new THREE.BoxGeometry(EARTH_CITY_BLOCK_SPAN, 0.07, EARTH_CITY_BLOCK_SPAN);
-  const padInst = new THREE.InstancedMesh(padGeo, sidewalkMat, 25);
-  let padIdx = 0;
-  for (let bz = -2; bz <= 2; bz++) {
-    for (let bx = -2; bx <= 2; bx++) {
-      dummy.position.set(bx * EARTH_CITY_BLOCK_STRIDE, y0 + 0.035, bz * EARTH_CITY_BLOCK_STRIDE);
-      dummy.rotation.set(0, 0, 0);
-      dummy.scale.set(1, 1, 1);
-      dummy.updateMatrix();
-      padInst.setMatrixAt(padIdx++, dummy.matrix);
-    }
-  }
-  padInst.instanceMatrix.needsUpdate = true;
-  group.add(padInst);
-
-  const parkLawnGeo = new THREE.PlaneGeometry(28.5, 28.5);
-  parkLawnGeo.rotateX(-Math.PI / 2);
-  const parkLawn = new THREE.Mesh(parkLawnGeo, lawnMat);
-  parkLawn.position.set(0, y0 + 0.075, 0);
-  group.add(parkLawn);
-
-  const dashGeo = new THREE.PlaneGeometry(0.28, 3.4);
-  dashGeo.rotateX(-Math.PI / 2);
-  const dashPositions: { x: number; z: number; rotY: number }[] = [];
-  for (let i = 0; i < EARTH_CITY_ROAD_CENTERS.length; i++) {
-    const c = EARTH_CITY_ROAD_CENTERS[i];
-    for (let t = -102; t <= 102; t += 10) {
-      let nearJunction = false;
-      for (let j = 0; j < EARTH_CITY_ROAD_CENTERS.length; j++) {
-        if (Math.abs(t - EARTH_CITY_ROAD_CENTERS[j]) < 8.5) {
-          nearJunction = true;
-          break;
-        }
-      }
-      if (nearJunction) continue;
-      dashPositions.push({ x: c, z: t, rotY: 0 });
-      dashPositions.push({ x: t, z: c, rotY: Math.PI * 0.5 });
-    }
-  }
-  const dashInst = new THREE.InstancedMesh(dashGeo, stripeMat, dashPositions.length);
-  for (let i = 0; i < dashPositions.length; i++) {
-    const dp = dashPositions[i];
-    dummy.position.set(dp.x, y0 + 0.055, dp.z);
-    dummy.rotation.set(0, dp.rotY, 0);
-    dummy.scale.set(1, 1, 1);
-    dummy.updateMatrix();
-    dashInst.setMatrixAt(i, dummy.matrix);
-  }
-  dashInst.instanceMatrix.needsUpdate = true;
-  group.add(dashInst);
-
-  const xwalkGeo = new THREE.PlaneGeometry(8.2, 1.4);
-  xwalkGeo.rotateX(-Math.PI / 2);
-  const xwalkInst = new THREE.InstancedMesh(xwalkGeo, crosswalkMat, 64);
-  let xwIdx = 0;
-  for (let i = 1; i < EARTH_CITY_ROAD_CENTERS.length - 1; i++) {
-    for (let j = 1; j < EARTH_CITY_ROAD_CENTERS.length - 1; j++) {
-      const jx = EARTH_CITY_ROAD_CENTERS[i];
-      const jz = EARTH_CITY_ROAD_CENTERS[j];
-      for (const dir of [-7.2, 7.2]) {
-        dummy.position.set(jx, y0 + 0.056, jz + dir);
-        dummy.rotation.set(0, 0, 0);
-        dummy.updateMatrix();
-        xwalkInst.setMatrixAt(xwIdx++, dummy.matrix);
-
-        dummy.position.set(jx + dir, y0 + 0.056, jz);
-        dummy.rotation.set(0, Math.PI * 0.5, 0);
-        dummy.updateMatrix();
-        xwalkInst.setMatrixAt(xwIdx++, dummy.matrix);
-      }
-    }
-  }
-  xwalkInst.instanceMatrix.needsUpdate = true;
-  group.add(xwalkInst);
-
   const poleGeo = new THREE.CylinderGeometry(0.11, 0.16, 6.2, 8);
   const lampGeo = new THREE.SphereGeometry(0.32, 8, 8);
-  const lampCoords: { x: number; z: number }[] = [];
+  const benchSeatGeo = new THREE.BoxGeometry(2.2, 0.16, 0.7);
+  const benchLegGeo = new THREE.BoxGeometry(0.14, 0.52, 0.62);
+
   for (let bz = -2; bz <= 2; bz++) {
     for (let bx = -2; bx <= 2; bx++) {
       const cx = bx * EARTH_CITY_BLOCK_STRIDE;
       const cz = bz * EARTH_CITY_BLOCK_STRIDE;
-      lampCoords.push({ x: cx - 14.8, z: cz - 14.8 });
-      lampCoords.push({ x: cx + 14.8, z: cz + 14.8 });
+      const corners: [number, number, number][] = [
+        [cx - 14.8, cz - 14.8, Math.PI * 0.25],
+        [cx + 14.8, cz + 14.8, -Math.PI * 0.75],
+      ];
+      for (let c = 0; c < corners.length; c++) {
+        const [lx, lz, rotY] = corners[c];
+        const isIntersectionSignal =
+          Math.abs(bx) <= 1 && Math.abs(bz) <= 1 && c === 0 && ((bx + bz) & 1) === 0;
+        const propGroup = new THREE.Group();
+        const py = groundHeightAt(lx, lz);
+        propGroup.position.set(lx, py, lz);
+        propGroup.rotation.y = rotY;
+
+        const pole = new THREE.Mesh(poleGeo, poleMat);
+        pole.position.y = 3.1;
+        const bulb = new THREE.Mesh(lampGeo, bulbMat);
+        bulb.position.y = 6.25;
+        propGroup.add(pole, bulb);
+
+        if (typeof window !== 'undefined') {
+          const glbUrl = isIntersectionSignal
+            ? '/models/earth/traffic_light.glb'
+            : '/models/earth/street_lamp.glb';
+          const targetH = isIntersectionSignal ? 6.2 : 6.4;
+          void sharedGlbAssetManager.cloneStatic(glbUrl, targetH).then((glb) => {
+            if (!glb) return;
+            pole.visible = false;
+            if (isIntersectionSignal) bulb.visible = false;
+            propGroup.add(glb);
+          });
+        }
+
+        group.add(propGroup);
+        streetProps.push({
+          group: propGroup,
+          x: lx,
+          z: lz,
+          baseY: py,
+          fallen: false,
+          fallProgress: 0,
+          fallDirX: 1,
+          fallDirZ: 0,
+        });
+      }
     }
   }
-  const poleInst = new THREE.InstancedMesh(poleGeo, poleMat, lampCoords.length);
-  const bulbInst = new THREE.InstancedMesh(lampGeo, bulbMat, lampCoords.length);
-  for (let i = 0; i < lampCoords.length; i++) {
-    const lc = lampCoords[i];
-    dummy.position.set(lc.x, y0 + 3.3, lc.z);
-    dummy.rotation.set(0, 0, 0);
-    dummy.scale.set(1, 1, 1);
-    dummy.updateMatrix();
-    poleInst.setMatrixAt(i, dummy.matrix);
 
-    dummy.position.set(lc.x, y0 + 6.45, lc.z);
-    dummy.updateMatrix();
-    bulbInst.setMatrixAt(i, dummy.matrix);
+  for (let b = 0; b < 8; b++) {
+    const ang = (b / 8) * Math.PI * 2 + Math.PI / 8;
+    const bx = Math.cos(ang) * 11.4;
+    const bz = Math.sin(ang) * 11.4;
+    const bench = new THREE.Group();
+    bench.position.set(bx, y0, bz);
+    bench.rotation.y = -ang + Math.PI * 0.5;
+    const seat = new THREE.Mesh(benchSeatGeo, benchWoodMat);
+    seat.position.y = 0.56;
+    const back = new THREE.Mesh(benchSeatGeo, benchWoodMat);
+    back.scale.set(1, 0.85, 0.25);
+    back.position.set(0, 0.92, -0.32);
+    back.rotation.x = -0.18;
+    const legL = new THREE.Mesh(benchLegGeo, poleMat);
+    legL.position.set(-0.85, 0.26, 0);
+    const legR = new THREE.Mesh(benchLegGeo, poleMat);
+    legR.position.set(0.85, 0.26, 0);
+    bench.add(seat, back, legL, legR);
+    group.add(bench);
+    streetProps.push({
+      group: bench,
+      x: bx,
+      z: bz,
+      baseY: y0,
+      fallen: false,
+      fallProgress: 0,
+      fallDirX: Math.cos(ang),
+      fallDirZ: Math.sin(ang),
+    });
   }
-  poleInst.instanceMatrix.needsUpdate = true;
-  bulbInst.instanceMatrix.needsUpdate = true;
-  group.add(poleInst, bulbInst);
 
-  disposables.push(
-    asphaltMat,
-    sidewalkMat,
-    stripeMat,
-    crosswalkMat,
-    poleMat,
-    bulbMat,
-    lawnMat,
-    roadGeoNS,
-    roadGeoEW,
-    padGeo,
-    parkLawnGeo,
-    dashGeo,
-    xwalkGeo,
-    poleGeo,
-    lampGeo,
-    roadInstNS,
-    roadInstEW,
-    padInst,
-    dashInst,
-    xwalkInst,
-    poleInst,
-    bulbInst
-  );
-  return group;
+  disposables.push(poleMat, bulbMat, benchWoodMat, poleGeo, lampGeo, benchSeatGeo, benchLegGeo);
+  return { group, streetProps };
 }

@@ -21,6 +21,13 @@ import {
   type GravitySource,
 } from './orbitalWeaponMechanics';
 import { playWeaponSfx } from './sfx';
+import type {
+  SurfaceSkyLeviathanSnapshot,
+  SurfaceSkyPortalSnapshot,
+  SurfaceSkyProjectileSnapshot,
+  SurfaceSkyShipSnapshot,
+  SurfaceSkyStormSnapshot,
+} from './surfaceOrbitalSync';
 import { isGasGiantStyle } from './spaceDestruction';
 import { computeBlackHolePull, type OrbitalWeaponId } from './weaponsAndRagdoll';
 
@@ -243,6 +250,102 @@ export class OrbitalWeaponSystem {
     return this.blackHoles.length;
   }
 
+  public spawnBlackHoleAt(
+    pos: THREE.Vector3,
+    dps: number,
+    durationSec = 13.5,
+    eventHorizon = 52
+  ): void {
+    if (this.blackHoles.length >= 4) {
+      const oldest = this.blackHoles.shift()!;
+      this.pools.blackHoles.release(oldest);
+    }
+    const bh = this.pools.blackHoles.acquire();
+    bh.isWhiteHole = false;
+    bh.pos.copy(pos);
+    bh.vel.set(0, 0, 0);
+    bh.mesh.position.copy(pos);
+    bh.mesh.scale.setScalar(1.2);
+    bh.duration = durationSec;
+    bh.eventHorizon = eventHorizon;
+    bh.pullRange = 780;
+    bh.pullStrength = 420;
+    bh.dps = dps;
+    this.scene.add(bh.mesh);
+    this.scene.add(bh.tidalPoints);
+    this.blackHoles.push(bh);
+  }
+
+  public collectSurfaceOrbitalFx(
+    planetId: string,
+    px: number,
+    py: number,
+    pz: number,
+    outLeviathans: SurfaceSkyLeviathanSnapshot[],
+    outShips: SurfaceSkyShipSnapshot[],
+    outPortals: SurfaceSkyPortalSnapshot[],
+    outStorms: SurfaceSkyStormSnapshot[],
+    outProjectiles: SurfaceSkyProjectileSnapshot[]
+  ): { shieldRatio: number; shieldRipple: number; greyGooRatio: number } {
+    outProjectiles.length = 0;
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const pr = this.projectiles[i];
+      const rx = pr.pos.x - px;
+      const ry = pr.pos.y - py;
+      const rz = pr.pos.z - pz;
+      if (rx * rx + ry * ry + rz * rz > 1850 * 1850) continue;
+      if (pr.weaponId === 'moon-throw') {
+        outProjectiles.push({
+          kind: 'moon-throw',
+          relX: rx,
+          relY: ry,
+          relZ: rz,
+          radius: 14.5,
+        });
+      } else if (pr.weaponId === 'nova-bomb') {
+        outProjectiles.push({
+          kind: 'nova-bomb',
+          relX: rx,
+          relY: ry,
+          relZ: rz,
+          radius: 6.5,
+        });
+      } else if (pr.weaponId === 'meteor-barrage' || pr.weaponId === 'mirv-carrier') {
+        outProjectiles.push({
+          kind: 'meteor',
+          relX: rx,
+          relY: ry,
+          relZ: rz,
+          radius: 4.5,
+        });
+      }
+    }
+    for (let i = 0; i < this.burrowBeacons.length; i++) {
+      const b = this.burrowBeacons[i];
+      if (b.planetId !== planetId) continue;
+      const rx = b.mesh.position.x - px;
+      const ry = b.mesh.position.y - py;
+      const rz = b.mesh.position.z - pz;
+      outProjectiles.push({
+        kind: 'nova-bomb',
+        relX: rx,
+        relY: ry,
+        relZ: rz,
+        radius: 8.5,
+      });
+    }
+    return this.autonomous.collectSurfacePhenomena(
+      planetId,
+      px,
+      py,
+      pz,
+      outLeviathans,
+      outShips,
+      outPortals,
+      outStorms
+    );
+  }
+
   public forEachActiveBlackHole(
     cb: (pos: THREE.Vector3, worldRadius: number, intensity: number) => void
   ): void {
@@ -341,7 +444,8 @@ export class OrbitalWeaponSystem {
     cursorRayOrigin?: THREE.Vector3,
     cursorRayDir?: THREE.Vector3,
     railgunCharge = 0,
-    spaceHooks?: SpaceEnvironmentHooks
+    spaceHooks?: SpaceEnvironmentHooks,
+    moonSpeedOverride?: number
   ): void {
     _dir.copy(direction).normalize();
     _right.crossVectors(_dir, _up);
@@ -563,17 +667,18 @@ export class OrbitalWeaponSystem {
     if (weaponId === 'moon-throw') {
       const pr = this.pools.projectiles['moon-throw'].acquire();
       pr.pos.copy(origin);
-      pr.vel.copy(_dir).multiplyScalar(540);
+      const moonSpd = moonSpeedOverride ?? 340;
+      pr.vel.copy(_dir).multiplyScalar(moonSpd);
       pr.mesh.position.copy(origin);
       pr.mesh.scale.setScalar(14.5);
       pr.mesh.quaternion.setFromUnitVectors(_up, _dir);
-      pr.maxAge = 5.6;
+      pr.maxAge = moonSpeedOverride !== undefined ? 9.5 : 7.2;
       pr.hitRadius = 18.0;
       pr.damage = damage;
       pr.impulseStrength = 110;
       pr.splashRadius = 0;
       pr.accentHex = accentHex;
-      pr.gravityCurved = true;
+      pr.gravityCurved = moonSpeedOverride === undefined;
       this.scene.add(pr.mesh);
       this.projectiles.push(pr);
       return;

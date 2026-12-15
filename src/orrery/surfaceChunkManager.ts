@@ -395,6 +395,7 @@ export class SurfaceChunkManager {
     geo.setAttribute('normal', new THREE.BufferAttribute(res.normals, 3));
     geo.setAttribute('color', new THREE.BufferAttribute(res.colors, 3));
     geo.setAttribute('uv', new THREE.BufferAttribute(res.uvs, 2));
+    geo.setAttribute('aCrater', new THREE.BufferAttribute(res.cratersMask, 1));
     geo.setIndex(new THREE.BufferAttribute(res.indices, 1));
     geo.computeBoundingSphere();
 

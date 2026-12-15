@@ -33,17 +33,68 @@ export interface SurfaceSkyBlackHoleSnapshot {
   intensity: number;
 }
 
+export interface SurfaceSkyLeviathanSegmentSnapshot {
+  relX: number;
+  relY: number;
+  relZ: number;
+  radius: number;
+}
+
+export interface SurfaceSkyLeviathanSnapshot {
+  segments: SurfaceSkyLeviathanSegmentSnapshot[];
+}
+
+export interface SurfaceSkyShipSnapshot {
+  kind: 'dreadnought' | 'saucer';
+  relX: number;
+  relY: number;
+  relZ: number;
+  radius: number;
+  yaw: number;
+}
+
+export interface SurfaceSkyPortalSnapshot {
+  isEntry: boolean;
+  relX: number;
+  relY: number;
+  relZ: number;
+  nx: number;
+  ny: number;
+  nz: number;
+  radius: number;
+}
+
+export interface SurfaceSkyStormSnapshot {
+  relX: number;
+  relY: number;
+  relZ: number;
+  radius: number;
+  striking: boolean;
+}
+
+export interface SurfaceSkyProjectileSnapshot {
+  kind: 'moon-throw' | 'nova-bomb' | 'meteor';
+  relX: number;
+  relY: number;
+  relZ: number;
+  radius: number;
+}
+
 export interface SurfaceOrbitalLiveSnapshot {
   simDays: number;
   planetX: number;
   planetY: number;
   planetZ: number;
+  planetRadiusVisual: number;
   planetHpRatio: number;
   planetDestroyed: boolean;
   planetDestroyedCause: string;
   isSplitting: boolean;
   scorchLevel: number;
   frostLevel: number;
+  shieldRatio: number;
+  shieldRipple: number;
+  greyGooRatio: number;
   starPhase: 'intact' | 'imploding' | 'supernova' | 'remnant';
   starWaveRadius: number;
   starMaxWaveRadius: number;
@@ -52,6 +103,11 @@ export interface SurfaceOrbitalLiveSnapshot {
   lastImpactStrength: number;
   moons: SurfaceMoonLiveSnapshot[];
   blackHoles: SurfaceSkyBlackHoleSnapshot[];
+  leviathans: SurfaceSkyLeviathanSnapshot[];
+  ships: SurfaceSkyShipSnapshot[];
+  portals: SurfaceSkyPortalSnapshot[];
+  storms: SurfaceSkyStormSnapshot[];
+  projectiles: SurfaceSkyProjectileSnapshot[];
 }
 
 export type SurfaceDayPhaseLabel = 'Day' | 'Sunset' | 'Night' | 'Dawn' | 'Eclipse';
@@ -110,6 +166,28 @@ export interface SurfaceVaginaPure3DTransform {
 
 export const VAGINA_SKY_PLANET_SCALE = 260;
 const VAGINA_TIP_APEX_Y = 1.43;
+
+export function projectOrbitalToSurfaceSky(
+  relX: number,
+  relY: number,
+  relZ: number,
+  orbitalRadius: number,
+  planetRadiusVisual: number,
+  skyPlanetScale = VAGINA_SKY_PLANET_SCALE
+): { x: number; y: number; z: number; scale: number; visible: boolean } {
+  const safeR = Math.max(1, planetRadiusVisual);
+  const nx = relX / safeR;
+  const ny = relY / safeR - 1.0;
+  const nz = relZ / safeR;
+  const scale = Math.max(0.5, (orbitalRadius / safeR) * skyPlanetScale);
+  return {
+    x: nx * skyPlanetScale,
+    y: ny * skyPlanetScale,
+    z: nz * skyPlanetScale,
+    scale,
+    visible: ny > -1.35,
+  };
+}
 
 export interface SurfaceCatastropheStatus {
   planetExplodedNow: boolean;

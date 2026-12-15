@@ -49,6 +49,7 @@ interface WeaponSidebarProps {
   items: readonly WeaponSidebarItem[];
   activeWeaponId: string | null;
   isMobile: boolean;
+  hidden?: boolean;
   onSelectWeapon: (id: string | null) => void;
   categories?: readonly WeaponSidebarCategory[];
   activeCategoryId?: string;
@@ -164,6 +165,7 @@ export function WeaponSidebar({
   items,
   activeWeaponId,
   isMobile,
+  hidden = false,
   onSelectWeapon,
   categories,
   activeCategoryId,
@@ -185,11 +187,11 @@ export function WeaponSidebar({
     return (
       <aside
         aria-label={mode === 'orbital' ? 'Orbital weapons' : 'Surface weapons'}
-        className={`fixed z-40 pointer-events-auto flex items-stretch gap-1 ${
+        className={`fixed z-40 flex items-stretch gap-1 transition-all duration-500 ease-out ${
           isMobile
             ? 'left-2 top-[54px]'
             : 'left-3 sm:left-4 top-1/2 -translate-y-1/2'
-        }`}
+        } ${hidden ? '-translate-x-56 opacity-0 pointer-events-none' : 'translate-x-0 opacity-100 pointer-events-auto'}`}
       >
         <div className="flex flex-col bg-[#090d16]/94 border border-slate-800/90 rounded-lg p-1 gap-0.5 w-[40px]">
           {arsenalToggle && (
@@ -197,11 +199,7 @@ export function WeaponSidebar({
               <button
                 type="button"
                 onClick={arsenalToggle.onToggle}
-                title={
-                  arsenalToggle.mode === 'ground'
-                    ? 'Switch to Cosmic Arsenal — hit Sun, Moons & Planets from Ground (X)'
-                    : 'Switch back to Ground Arsenal (X)'
-                }
+                title={arsenalToggle.mode === 'ground' ? 'Cosmic (X)' : 'Ground (X)'}
                 aria-label={
                   arsenalToggle.mode === 'ground'
                     ? 'Switch to Cosmic weapons'
@@ -330,7 +328,7 @@ export function WeaponSidebar({
                   key={item.id}
                   type="button"
                   onClick={() => onSelectWeapon(isActive ? null : item.id)}
-                  title={isMobile ? `${item.label} — ${item.description}` : `${item.label} (${idx + 1}) — ${item.description}`}
+                  title={isMobile ? item.label : `${item.label} (${idx + 1})`}
                   aria-label={item.label}
                   aria-pressed={isActive}
                   className={`relative min-h-[32px] flex items-center gap-2 rounded-md border transition-colors focus-visible:outline-2 focus-visible:outline-amber-400 ${
@@ -369,11 +367,13 @@ export function WeaponSidebar({
   return (
     <aside
       aria-label={mode === 'orbital' ? 'Orbital weapons' : 'Surface weapons'}
-      className={`fixed z-40 pointer-events-auto flex flex-col bg-[#090d16]/94 border border-slate-800/90 rounded-lg p-1 gap-0.5 ${
+      className={`fixed z-40 flex flex-col bg-[#090d16]/94 border border-slate-800/90 rounded-lg p-1 gap-0.5 transition-all duration-500 ease-out ${
         isMobile
           ? 'left-2 top-[54px]'
           : 'left-3 sm:left-4 top-1/2 -translate-y-1/2'
-      } ${showLabels ? 'w-[114px]' : 'w-[42px]'}`}
+      } ${showLabels ? 'w-[114px]' : 'w-[42px]'} ${
+        hidden ? '-translate-x-56 opacity-0 pointer-events-none' : 'translate-x-0 opacity-100 pointer-events-auto'
+      }`}
     >
       {/* Top Row: Unarmed Cam + Compact/Expand Toggle */}
       <div className={`flex items-center gap-0.5 ${showLabels ? 'justify-between' : 'flex-col'}`}>

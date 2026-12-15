@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObjec
 import {
   Bomb,
   Building2,
+  Car,
   Crosshair,
   FastForward,
   Flame,
@@ -36,9 +37,11 @@ import {
   type SniperScopeHudState,
   type SurfaceColonyStats,
   type SurfaceCosmicFeedback,
+  type SurfaceMinimapSnapshot,
   type SurfacePersonInfo,
   type SurfacePlayerHudState,
   type SurfaceTimeHudState,
+  type SurfaceVehicleHudState,
 } from '../orrery/SurfaceWorldEngine';
 import {
   getOrbitalWeapon,
@@ -53,6 +56,7 @@ import {
   type SurfaceWeaponId,
 } from '../orrery/weaponsAndRagdoll';
 import type { SurfaceOrbitalBridge } from './OrreryViewport';
+import { SurfaceMinimap } from './SurfaceMinimap';
 import { ThumbMovePad } from './ThumbMovePad';
 import { MobileFireButton, WeaponSidebar } from './WeaponSidebar';
 
@@ -108,6 +112,13 @@ export function SurfaceWorldView({
     useState<OrbitalWeaponCategoryId>('energy');
   const [cosmicWeapon, setCosmicWeapon] = useState<OrbitalWeaponId | null>(null);
   const [cosmicFeedback, setCosmicFeedback] = useState<SurfaceCosmicFeedback | null>(null);
+  const [vehicleHud, setVehicleHud] = useState<SurfaceVehicleHudState>({
+    driving: false,
+    vehicleLabel: '',
+    speedKmh: 0,
+    boostFuel: 1,
+    nearbyLabel: null,
+  });
   const [isPointerLocked, setIsPointerLocked] = useState(false);
   const [hitFeedback, setHitFeedback] = useState<'body' | 'headshot' | 'kill' | null>(null);
   const [repulsorCharge, setRepulsorCharge] = useState(0);
@@ -278,6 +289,7 @@ export function SurfaceWorldView({
             cosmicFeedbackTimerRef.current = null;
           }, 2600);
         },
+        onVehicleHudChange: (vState) => setVehicleHud(vState),
         onHitFeedback: (kind) => {
           setHitFeedback(kind);
           if (hitTimerRef.current !== null) {
@@ -375,6 +387,14 @@ export function SurfaceWorldView({
 
   const handleAdjustSniperZoom = useCallback((delta: -1 | 1) => {
     engineRef.current?.adjustSniperZoom(delta);
+  }, []);
+
+  const handleToggleDrive = useCallback(() => {
+    engineRef.current?.toggleDriveVehicle();
+  }, []);
+
+  const handleGetMinimapSnapshot = useCallback((out: SurfaceMinimapSnapshot): boolean => {
+    return Boolean(engineRef.current?.fillMinimapSnapshot(out));
   }, []);
 
   const categoryItems = useMemo(
@@ -818,10 +838,7 @@ export function SurfaceWorldView({
           {activeSpec && (
             <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-[#090d16]/88 border border-slate-700/80 text-[11px] text-slate-200">
               {activeCosmicSpec && (
-                <span className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[9px] font-bold uppercase tracking-wider text-amber-300">
-                  <Orbit className="w-2.5 h-2.5 shrink-0" />
-                  Cosmic
-                </span>
+                <Orbit className="w-3 h-3 text-amber-300 shrink-0" aria-hidden="true" />
               )}
               <span
                 aria-hidden="true"
@@ -829,13 +846,6 @@ export function SurfaceWorldView({
                 style={{ backgroundColor: activeSpec.accentHex }}
               />
               <span className="font-semibold text-white whitespace-nowrap">{activeSpec.name}</span>
-              {!isMobile && (
-                <span className="text-slate-400 truncate max-w-[290px]">
-                  {activeCosmicSpec
-                    ? `${activeSpec.description} · Aim sky to strike Sun/Moons`
-                    : activeSpec.description}
-                </span>
-              )}
             </div>
           )}
           {cosmicFeedback && (
@@ -904,15 +914,15 @@ export function SurfaceWorldView({
             style={{ width: `${hpPct}%` }}
           />
         </div>
-        <span className="font-mono text-[10px] text-slate-200 whitespace-nowrap">
-          {playerSurvival.hp} HP
+        <span className="font-mono text-[10px] text-slate-200 tabular-nums whitespace-nowrap">
+          {playerSurvival.hp}
         </span>
       </div>
 
       {!isMobile && (
         <div
           aria-label="Jetpack fuel"
-          className="fixed bottom-4 left-4 z-30 pointer-events-none flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#090d16]/88 border border-slate-700/80 text-[11px]"
+          className="fixed bottom-4 left-4 z-30 pointer-events-none flex items-center gap-2 px-2.5 py-1.5 rounded-full bg-[#090d16]/88 border border-slate-700/80 text-[11px]"
         >
           <Flame
             className={`w-3.5 h-3.5 shrink-0 transition-colors ${
@@ -935,10 +945,50 @@ export function SurfaceWorldView({
               style={{ width: `${Math.round(jetpackFuel * 100)}%` }}
             />
           </div>
-          <span className="font-mono text-[10px] text-slate-300 whitespace-nowrap">
-            {jetpackActive ? 'THRUST' : 'JET [SPACE]'}
-          </span>
         </div>
+      )}
+
+      {!vehicleHud.driving && vehicleHud.nearbyLabel && playerSurvival.alive && (
+        <button
+          type="button"
+          onClick={handleToggleDrive}
+          aria-label={`Drive ${vehicleHud.nearbyLabel}`}
+          className="fixed bottom-16 left-1/2 -translate-x-1/2 z-40 pointer-events-auto flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#090d16]/94 border border-amber-400/70 text-xs font-medium text-amber-200 hover:bg-slate-800 shadow-lg"
+        >
+          <Car className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+          <span>{vehicleHud.nearbyLabel}</span>
+          {!isMobile && <span className="font-mono text-[10px] text-amber-400">[E]</span>}
+        </button>
+      )}
+
+      {vehicleHud.driving && playerSurvival.alive && (
+        <div
+          aria-label="Vehicle dashboard"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 pointer-events-auto flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-[#090d16]/92 border border-emerald-500/60 text-xs shadow-xl"
+        >
+          <Car className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          <span className="font-mono text-sm font-bold text-amber-300 tabular-nums whitespace-nowrap">
+            {vehicleHud.speedKmh} km/h
+          </span>
+          <div className="w-16 h-1.5 rounded-full bg-slate-800 overflow-hidden">
+            <div
+              className="h-full bg-sky-400 transition-[width] duration-75"
+              style={{ width: `${Math.round(vehicleHud.boostFuel * 100)}%` }}
+            />
+          </div>
+          <button
+            type="button"
+            onClick={handleToggleDrive}
+            aria-label="Exit vehicle"
+            className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-mono text-slate-200 border border-slate-700"
+          >
+            {isMobile ? 'Exit' : 'E'}
+          </button>
+        </div>
+      )}
+
+      {playerSurvival.alive && (
+        <SurfaceMinimap getSnapshot={handleGetMinimapSnapshot} isMobile={isMobile} />
       )}
 
       {!isMobile && colonyStats.plantedC4 > 0 && (
@@ -946,11 +996,11 @@ export function SurfaceWorldView({
           type="button"
           onClick={handleDetonateC4}
           aria-label={`Detonate ${colonyStats.plantedC4} C4 charges`}
-          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 px-3.5 py-2 rounded-full bg-red-600 hover:bg-red-500 active:bg-red-400 border border-red-300/70 text-xs font-semibold text-white shadow-lg animate-pulse focus-visible:outline-2 focus-visible:outline-white"
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-red-600 hover:bg-red-500 active:bg-red-400 border border-red-300/70 text-xs font-semibold text-white shadow-lg animate-pulse focus-visible:outline-2 focus-visible:outline-white"
         >
           <Bomb className="w-3.5 h-3.5 shrink-0" />
-          <span>Detonate C4 ({colonyStats.plantedC4})</span>
-          <span className="text-[10px] font-mono text-red-100/90">[RMB / G]</span>
+          <span>C4 ({colonyStats.plantedC4})</span>
+          <span className="text-[10px] font-mono text-red-100/90">[G]</span>
         </button>
       )}
 

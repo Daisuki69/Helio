@@ -5,6 +5,7 @@ import {
   computeDescentMetrics,
   computeLogZoomDistance,
   computeOrbitFocusPosition,
+  computeSpaceFlightRamp,
   computeStarApproachMetrics,
   computeSunlitOrbitAzimuth,
   getPlanetEntryThreshold,
@@ -119,5 +120,16 @@ describe('orbital camera scale, logarithmic zoom, and telephoto cloud-dive math'
       vel = next.velocity;
     }
     assert.ok(Math.abs(val - target) < 0.01);
+  });
+
+  it('accelerates space WASD flight smoothly with hold duration and caps safely at 10x', () => {
+    assert.equal(computeSpaceFlightRamp(0), 1);
+    assert.equal(computeSpaceFlightRamp(-1), 1);
+    const t1 = computeSpaceFlightRamp(1.0);
+    const t2 = computeSpaceFlightRamp(2.5);
+    const t6 = computeSpaceFlightRamp(6.0);
+    assert.ok(t1 > 1.4 && t1 < 1.8);
+    assert.ok(t2 > 3.2 && t2 < 4.5);
+    assert.equal(t6, 10);
   });
 });

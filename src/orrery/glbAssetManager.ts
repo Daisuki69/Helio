@@ -107,6 +107,59 @@ export function collapseCharacterHeadBone(root: THREE.Object3D): boolean {
   return true;
 }
 
+export function bakeSkinnedOrStaticScene(scene: THREE.Object3D): THREE.Group {
+  scene.updateMatrixWorld(true);
+  const out = new THREE.Group();
+  const v = new THREE.Vector3();
+  scene.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.geometry) return;
+    const isSkinned = Boolean((obj as THREE.SkinnedMesh).isSkinnedMesh);
+    const srcGeo = mesh.geometry;
+    const posAttr = srcGeo.getAttribute('position');
+    if (!posAttr) return;
+    const bakedGeo = new THREE.BufferGeometry();
+    const outPos = new Float32Array(posAttr.count * 3);
+    if (isSkinned) {
+      const skinned = obj as THREE.SkinnedMesh;
+      skinned.skeleton?.update();
+      skinned.updateMatrixWorld(true);
+      for (let i = 0; i < posAttr.count; i++) {
+        v.fromBufferAttribute(posAttr, i);
+        if (typeof skinned.applyBoneTransform === 'function') {
+          skinned.applyBoneTransform(i, v);
+        }
+        v.applyMatrix4(skinned.matrixWorld);
+        outPos[i * 3] = v.x;
+        outPos[i * 3 + 1] = v.y;
+        outPos[i * 3 + 2] = v.z;
+      }
+    } else {
+      mesh.updateMatrixWorld(true);
+      for (let i = 0; i < posAttr.count; i++) {
+        v.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
+        outPos[i * 3] = v.x;
+        outPos[i * 3 + 1] = v.y;
+        outPos[i * 3 + 2] = v.z;
+      }
+    }
+    bakedGeo.setAttribute('position', new THREE.BufferAttribute(outPos, 3));
+    const uvAttr = srcGeo.getAttribute('uv');
+    if (uvAttr) bakedGeo.setAttribute('uv', uvAttr.clone());
+    const colAttr = srcGeo.getAttribute('color');
+    if (colAttr) bakedGeo.setAttribute('color', colAttr.clone());
+    if (srcGeo.index) bakedGeo.setIndex(srcGeo.index.clone());
+    bakedGeo.computeVertexNormals();
+    bakedGeo.computeBoundingBox();
+    bakedGeo.computeBoundingSphere();
+    const srcMat = mesh.material;
+    const mat = Array.isArray(srcMat) ? srcMat.map((m) => m.clone()) : srcMat.clone();
+    const staticMesh = new THREE.Mesh(bakedGeo, mat);
+    out.add(staticMesh);
+  });
+  return out;
+}
+
 export class GlbAssetManager {
   private loader: GLTFLoader | null = null;
   private dracoLoader: DRACOLoader | null = null;
@@ -255,18 +308,35 @@ export class GlbAssetManager {
     if (!tpl) return null;
     const root = new THREE.Group();
     const pivot = new THREE.Group();
-    const cloned = tpl.scene.clone(true);
-    const sx = tpl.boundsSize.x;
-    const sy = tpl.boundsSize.y;
-    const sz = tpl.boundsSize.z;
+    let hasSkinned = false;
+    tpl.scene.traverse((obj) => {
+      if ((obj as THREE.SkinnedMesh).isSkinnedMesh) hasSkinned = true;
+    });
+    const cloned = hasSkinned ? bakeSkinnedOrStaticScene(tpl.scene) : tpl.scene.clone(true);
+    let sx = tpl.boundsSize.x;
+    let sy = tpl.boundsSize.y;
+    let sz = tpl.boundsSize.z;
+    let cx = tpl.boundsCenter.x;
+    let cy = tpl.boundsCenter.y;
+    let cz = tpl.boundsCenter.z;
+    if (hasSkinned) {
+      cloned.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(cloned);
+      const szVec = new THREE.Vector3();
+      const ctVec = new THREE.Vector3();
+      box.getSize(szVec);
+      box.getCenter(ctVec);
+      sx = szVec.x;
+      sy = szVec.y;
+      sz = szVec.z;
+      cx = ctVec.x;
+      cy = ctVec.y;
+      cz = ctVec.z;
+    }
     const maxDim = Math.max(1e-4, sx, sy, sz);
     const scale = Math.max(0.05, targetLength) / maxDim;
     cloned.scale.setScalar(scale);
-    cloned.position.set(
-      -tpl.boundsCenter.x * scale,
-      -tpl.boundsCenter.y * scale,
-      -tpl.boundsCenter.z * scale
-    );
+    cloned.position.set(-cx * scale, -cy * scale, -cz * scale);
     pivot.add(cloned);
     if (sy > sz * 1.45 && sy >= sx) {
       pivot.rotation.x = -Math.PI * 0.5;

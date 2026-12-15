@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { sharedGlbAssetManager } from './glbAssetManager';
 
 export function createCrateredMoonGeometry(): THREE.BufferGeometry {
   const geo = new THREE.IcosahedronGeometry(1, 3);
@@ -567,6 +568,18 @@ export function createSharedOrbitalModelKit() {
       hangar.scale.set(0.85, 1.2, 3.2);
       hangar.position.set(0, -1.02, 0.8);
       group.add(hull, upperDeck, bridge, viewport, wings, hangar);
+      if (typeof window !== 'undefined') {
+        const fallbackParts = [hull, upperDeck, bridge, viewport, wings, hangar];
+        void sharedGlbAssetManager
+          .cloneCentered('/models/space/cruiser_ship.glb', 11.5)
+          .then((glb) => {
+            if (!glb) return;
+            for (let i = 0; i < fallbackParts.length; i++) {
+              fallbackParts[i].visible = false;
+            }
+            group.add(glb);
+          });
+      }
       return group;
     },
 
@@ -577,6 +590,7 @@ export function createSharedOrbitalModelKit() {
       dome.position.y = 0.48;
       const ventralRing = new THREE.Mesh(ufoCoreRingGeo, matEmeraldGlow);
       ventralRing.position.y = -0.68;
+      const fallbackParts: THREE.Object3D[] = [hull, dome];
       for (let i = 0; i < 8; i++) {
         const ang = (i / 8) * Math.PI * 2;
         const node = new THREE.Mesh(
@@ -585,8 +599,20 @@ export function createSharedOrbitalModelKit() {
         );
         node.position.set(Math.cos(ang) * 4.18, 0.08, Math.sin(ang) * 4.18);
         group.add(node);
+        fallbackParts.push(node);
       }
       group.add(hull, dome, ventralRing);
+      if (typeof window !== 'undefined') {
+        void sharedGlbAssetManager
+          .cloneCentered('/models/space/ufo_saucer.glb', 8.8)
+          .then((glb) => {
+            if (!glb) return;
+            for (let i = 0; i < fallbackParts.length; i++) {
+              fallbackParts[i].visible = false;
+            }
+            group.add(glb);
+          });
+      }
       return group;
     },
 

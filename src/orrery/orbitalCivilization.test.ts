@@ -30,6 +30,11 @@ describe('orbitalCivilization live population, defenses, and evacuation logic', 
     const civ = createPlanetCivilization('earth', 'earth');
     assert.equal(civ.status, 'thriving');
     assert.ok(civ.defenseSatsAlive > 0);
+    const marsCiv = createPlanetCivilization('mars', 'mars');
+    assert.equal(marsCiv.defenseSatsMax, 0);
+    assert.equal(marsCiv.defenseSatsAlive, 0);
+    const dickCiv = createPlanetCivilization('dick-planet', 'temperate');
+    assert.equal(dickCiv.defenseSatsMax, 0);
     updatePlanetCivilization(civ, 350, 1000, 0.4, 0, false, false);
     assert.equal(civ.status, 'evacuating');
     updatePlanetCivilization(civ, 0, 1000, 1, 0, true, true);

@@ -39,6 +39,13 @@ export interface SurfaceOrbitalBridge {
     dirY?: number,
     dirZ?: number
   ) => SurfaceCosmicStrikeResult;
+  damagePlanetShield?: (
+    planetId: string,
+    damage: number,
+    dirX: number,
+    dirY: number,
+    dirZ: number
+  ) => { active: boolean; hpRatio: number; broke: boolean };
 }
 
 interface OrreryViewportProps {
@@ -194,6 +201,8 @@ export function OrreryViewport({
             dirY,
             dirZ
           ),
+        damagePlanetShield: (planetId, damage, dirX, dirY, dirZ) =>
+          engine.damagePlanetShieldFromSurface(planetId, damage, dirX, dirY, dirZ),
       };
     }
     return () => {

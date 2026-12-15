@@ -79,14 +79,7 @@ export function createPlanetCivilization(
   surfaceStyle: SurfaceStyle
 ): PlanetCivilizationState {
   const baselinePop = getBaselinePopulation(planetId, surfaceStyle);
-  const defenseSatsMax =
-    baselinePop >= 1_000_000_000
-      ? 6
-      : baselinePop >= 10_000_000
-        ? 4
-        : baselinePop >= 1_000_000
-          ? 3
-          : 2;
+  const defenseSatsMax = planetId.toLowerCase() === 'earth' ? 6 : 0;
   return {
     planetId,
     baselinePop,

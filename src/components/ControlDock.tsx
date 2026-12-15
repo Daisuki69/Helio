@@ -20,6 +20,7 @@ interface ControlDockProps {
   focusedBodyId: string | null;
   options: OrreryOptions;
   isCollapsed: boolean;
+  hidden?: boolean;
   isMobile: boolean;
   isPadCollapsed: boolean;
   planetIntegrity: Record<string, PlanetIntegrityState>;
@@ -34,6 +35,7 @@ export function ControlDock({
   focusedBodyId,
   options,
   isCollapsed,
+  hidden = false,
   isMobile,
   isPadCollapsed,
   planetIntegrity,
@@ -50,11 +52,11 @@ export function ControlDock({
   if (isCollapsed) {
     return (
       <div
-        className={`fixed bottom-3 sm:bottom-4 z-20 flex items-center gap-1.5 pointer-events-auto ${
+        className={`fixed bottom-3 sm:bottom-4 z-20 flex items-center gap-1.5 transition-all duration-500 ease-out ${
           reservePadSpace
             ? 'right-[76px] md:left-1/2 md:-translate-x-1/2 md:right-auto'
             : 'right-3 md:left-1/2 md:-translate-x-1/2 md:right-auto'
-        }`}
+        } ${hidden ? 'translate-y-32 opacity-0 pointer-events-none' : 'translate-y-0 opacity-100 pointer-events-auto'}`}
       >
         <button
           type="button"
@@ -81,11 +83,11 @@ export function ControlDock({
 
   return (
     <div
-      className={`fixed z-20 flex flex-col items-center pointer-events-none ${
+      className={`fixed z-20 flex flex-col items-center pointer-events-none transition-all duration-500 ease-out ${
         reservePadSpace
           ? 'bottom-[124px] left-3 right-3 lg:bottom-4 lg:left-1/2 lg:-translate-x-1/2 lg:right-auto lg:w-[min(840px,calc(100vw-280px))]'
           : 'bottom-3 left-3 right-3 lg:bottom-4 lg:left-1/2 lg:-translate-x-1/2 lg:right-auto lg:w-[min(840px,calc(100vw-260px))]'
-      }`}
+      } ${hidden ? 'translate-y-44 opacity-0' : 'translate-y-0 opacity-100'}`}
     >
       {/* Compact Collapse Chevron */}
       <div className="mb-1 flex items-center shrink-0 pointer-events-auto">
