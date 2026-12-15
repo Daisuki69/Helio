@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { PlanetData, StarData } from '../data/systems';
 import { buildRelativisticQuasarAssembly, buildVaginaMoonAssembly } from './builders';
-import { createSurfaceInnerShieldMaterial } from './shaders';
+import { createBoreHoleShaftMaterial, createSurfaceInnerShieldMaterial } from './shaders';
 import { generatePlanetTextures } from './proceduralTextures';
 import {
   isSurfacePointClear,
@@ -6340,7 +6340,7 @@ export class SurfaceWorldEngine {
       this.carveCraterAt(gx, gz, 22, 4.2, 1.0);
       addSurfaceBoreHole(this.surfaceEffects, gx, gz, 20, 'through-planet');
       addSurfaceEffectZone(this.surfaceEffects, 'heat', gx, gz, 24, 42, 6, 0.02);
-      this.damageStructuresAt(gx, gz, 30, 320);
+      this.damageStructuresAt(gx, gz, 32, 9999);
       this.handleExplosiveBlast(_hitPos, 28, 36, 160, 'space-worm', 'Space Leviathan');
       this.weaponFx.spawnRing(gx, gy + 0.3, gz, 0xf472b6, 1.4, 34, 0.68, 0.95);
       this.callbacks.onCosmicStrikeFeedback?.({
@@ -6393,8 +6393,10 @@ export class SurfaceWorldEngine {
       this.carveCraterAt(gx, gz, craterR, craterR * 0.22, 1.0);
       if (spec.id === 'death-beam') {
         addSurfaceBoreHole(this.surfaceEffects, gx, gz, 18, 'through-planet');
+        this.damageStructuresAt(gx, gz, 24, 9999);
       } else if (spec.id === 'railgun') {
         addSurfaceBoreHole(this.surfaceEffects, gx, gz, 9.5, 'pit');
+        this.damageStructuresAt(gx, gz, 14, 9999);
       }
       if (spec.id === 'solar-flare' || spec.id === 'solar-lance' || spec.id === 'death-beam') {
         const initHeatR = spec.id === 'solar-flare' ? 28 : spec.id === 'death-beam' ? 24 : 16;
@@ -9183,7 +9185,7 @@ export class SurfaceWorldEngine {
         this.carveCraterAt(b.x, b.z, 24, 4.2, 1.0);
         addSurfaceBoreHole(this.surfaceEffects, b.x, b.z, 22, 'through-planet');
         addSurfaceEffectZone(this.surfaceEffects, 'heat', b.x, b.z, 26, 46, 8, 0.018);
-        this.damageStructuresAt(b.x, b.z, 34, 340);
+        this.damageStructuresAt(b.x, b.z, 34, 9999);
         _hitPos.set(b.x, 1.0, b.z);
         this.handleExplosiveBlast(_hitPos, 32, 38, 165, 'space-worm', 'Space Leviathan');
         this.weaponFx.spawnRing(b.x, 0.6, b.z, 0xf472b6, 2.0, 38, 0.78, 0.95);
@@ -10159,37 +10161,31 @@ export class SurfaceWorldEngine {
 
   private buildBoreHoleShaftMesh(hole: SurfaceBoreHole): THREE.Group {
     const grp = new THREE.Group();
-    grp.position.set(hole.x, 0.2, hole.z);
+    grp.position.set(hole.x, 0.12, hole.z);
 
-    const wallGeo = new THREE.CylinderGeometry(hole.radius * 0.96, hole.radius * 0.88, hole.depth, 28, 8, true);
+    const wallGeo = new THREE.CylinderGeometry(hole.radius * 0.94, hole.radius * 0.78, hole.depth, 32, 12, true);
     wallGeo.translate(0, -hole.depth * 0.5, 0);
-    const wallMat = new THREE.MeshStandardMaterial({
-      color: 0x160f0d,
-      emissive: hole.kind === 'through-planet' ? 0xd9380b : 0x7c1d0c,
-      emissiveIntensity: hole.kind === 'through-planet' ? 0.68 : 0.36,
-      roughness: 0.94,
-      metalness: 0.08,
-      side: THREE.BackSide,
-    });
+    const wallMat = createBoreHoleShaftMaterial(hole.kind === 'through-planet');
     const wallMesh = new THREE.Mesh(wallGeo, wallMat);
     grp.add(wallMesh);
 
-    const rimGeo = new THREE.TorusGeometry(hole.radius * 0.95, Math.max(0.7, hole.radius * 0.065), 8, 28);
+    const rimGeo = new THREE.TorusGeometry(hole.radius * 0.93, Math.max(0.55, hole.radius * 0.048), 7, 32);
     rimGeo.rotateX(Math.PI * 0.5);
     const rimMat = new THREE.MeshStandardMaterial({
-      color: 0x261a16,
-      emissive: 0xf97316,
-      emissiveIntensity: 0.72,
-      roughness: 0.88,
+      color: 0x171413,
+      emissive: 0x7c1d0c,
+      emissiveIntensity: 0.35,
+      roughness: 0.96,
+      flatShading: true,
     });
     const rimMesh = new THREE.Mesh(rimGeo, rimMat);
-    rimMesh.position.y = -0.15;
+    rimMesh.position.y = -0.18;
     grp.add(rimMesh);
 
-    const bottomGeo = new THREE.CircleGeometry(hole.radius * 0.9, 24);
+    const bottomGeo = new THREE.CircleGeometry(hole.radius * 0.82, 24);
     bottomGeo.rotateX(-Math.PI * 0.5);
     const bottomMat = new THREE.MeshBasicMaterial({
-      color: hole.kind === 'through-planet' ? 0xff7b29 : 0x090606,
+      color: hole.kind === 'through-planet' ? 0x040712 : 0x040304,
       side: THREE.DoubleSide,
     });
     const bottomMesh = new THREE.Mesh(bottomGeo, bottomMat);
@@ -10197,19 +10193,19 @@ export class SurfaceWorldEngine {
     grp.add(bottomMesh);
 
     if (hole.kind === 'through-planet') {
-      const coreGlowGeo = new THREE.RingGeometry(hole.radius * 0.35, hole.radius * 0.88, 28);
-      coreGlowGeo.rotateX(-Math.PI * 0.5);
-      const coreGlowMat = new THREE.MeshBasicMaterial({
-        color: 0xfde047,
+      const farPortalGeo = new THREE.CircleGeometry(hole.radius * 0.24, 24);
+      farPortalGeo.rotateX(-Math.PI * 0.5);
+      const farPortalMat = new THREE.MeshBasicMaterial({
+        color: 0xfef08a,
         transparent: true,
-        opacity: 0.85,
+        opacity: 0.9,
         blending: THREE.AdditiveBlending,
         side: THREE.DoubleSide,
       });
-      const coreGlow = new THREE.Mesh(coreGlowGeo, coreGlowMat);
-      coreGlow.position.y = -hole.depth * 0.45;
-      grp.add(coreGlow);
-      this.disposables.push(coreGlowGeo, coreGlowMat);
+      const farPortal = new THREE.Mesh(farPortalGeo, farPortalMat);
+      farPortal.position.y = -hole.depth + 6;
+      grp.add(farPortal);
+      this.disposables.push(farPortalGeo, farPortalMat);
     }
 
     this.disposables.push(wallGeo, wallMat, rimGeo, rimMat, bottomGeo, bottomMat);

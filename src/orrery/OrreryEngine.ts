@@ -3009,11 +3009,11 @@ export class OrreryEngine {
     this.cameraTrauma = Math.min(
       1,
       this.cameraTrauma +
-        (spec.damage === 0
-          ? 0.02
-          : spec.cooldownSec < 0.2
-            ? 0.05
-            : 0.16 + railgunCharge * 0.14)
+      (spec.damage === 0
+        ? 0.02
+        : spec.cooldownSec < 0.2
+          ? 0.05
+          : 0.16 + railgunCharge * 0.14)
     );
     this.shotsFiredTotal++;
     this.container.dataset.shotsFired = String(this.shotsFiredTotal);
@@ -3506,7 +3506,7 @@ export class OrreryEngine {
       );
       const closeDistFade = THREE.MathUtils.clamp(
         (built.data.radiusVisual * 16.0 - camDistToPlanet) /
-          Math.max(0.01, built.data.radiusVisual * 13.0),
+        Math.max(0.01, built.data.radiusVisual * 13.0),
         0,
         1
       );
@@ -3519,7 +3519,7 @@ export class OrreryEngine {
         const sunFacing = THREE.MathUtils.clamp(-_worldNormal.dot(_radialDir) * 0.5 + 0.5, 0, 1);
         const proxGlare = THREE.MathUtils.clamp(
           (built.data.radiusVisual * 8.5 - camDistToPlanet) /
-            Math.max(0.01, built.data.radiusVisual * 6.5),
+          Math.max(0.01, built.data.radiusVisual * 6.5),
           0,
           1
         );

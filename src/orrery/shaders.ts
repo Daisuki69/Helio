@@ -1554,3 +1554,52 @@ export function createSurfaceInnerShieldMaterial(): THREE.ShaderMaterial {
     side: THREE.BackSide,
   });
 }
+
+export function createBoreHoleShaftMaterial(isThroughPlanet: boolean): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uThrough: { value: isThroughPlanet ? 1.0 : 0.0 },
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      varying vec3 vLocalPos;
+      void main() {
+        vUv = uv;
+        vLocalPos = position;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform float uThrough;
+      varying vec2 vUv;
+      varying vec3 vLocalPos;
+      ${GLSL_NOISE_3D}
+
+      void main() {
+        float depthT = clamp(1.0 - vUv.y, 0.0, 1.0);
+        float ang = vUv.x * 6.2831853;
+        vec3 rockP = vec3(cos(ang) * 3.8, depthT * 14.0, sin(ang) * 3.8);
+        float strata = oFbm3(rockP * vec3(1.0, 2.4, 1.0));
+        float crack = smoothstep(0.11, 0.0, oVoronoiEdge(rockP * 1.45));
+
+        float rimLight = exp(-depthT * 9.5);
+        float abyssFade = exp(-depthT * 3.4);
+        vec3 upperRock = mix(vec3(0.055, 0.048, 0.045), vec3(0.16, 0.135, 0.12), strata);
+        vec3 wallCol = upperRock * (0.14 + abyssFade * 0.86);
+
+        float magmaZone = smoothstep(0.02, 0.22, depthT) * (0.45 + 0.55 * sin(uTime * 1.6 + depthT * 8.0));
+        vec3 magmaGlow = vec3(1.35, 0.28, 0.04) * crack * magmaZone * (0.35 + uThrough * 0.55);
+        vec3 topScorch = vec3(0.75, 0.22, 0.04) * rimLight * crack * 0.65;
+
+        vec3 deepCore = uThrough > 0.5
+          ? vec3(0.95, 0.34, 0.06) * smoothstep(0.62, 1.0, depthT) * 0.75
+          : vec3(0.0);
+
+        gl_FragColor = vec4(wallCol + magmaGlow + topScorch + deepCore, 1.0);
+      }
+    `,
+    side: THREE.BackSide,
+  });
+}
