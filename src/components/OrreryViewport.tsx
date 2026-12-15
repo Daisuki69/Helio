@@ -7,7 +7,9 @@ import {
   type ProximityApproach,
   type TelemetrySnapshot,
 } from '../orrery/OrreryEngine';
+import type { PlanetPopulationSnapshot } from '../orrery/orbitalCivilization';
 import type { SurfaceArrivalState } from '../orrery/step4Mechanics';
+import type { SurfaceOrbitalLiveSnapshot } from '../orrery/surfaceOrbitalSync';
 import { prewarmPlanetSurface } from '../orrery/surfacePrewarm';
 import type { OrbitalWeaponId, PlanetIntegrityState } from '../orrery/weaponsAndRagdoll';
 
@@ -16,6 +18,15 @@ export interface OrbitalWeaponActions {
   setFireHeld: (held: boolean) => void;
   restorePlanet: (planetId: string) => void;
   restoreAll: () => void;
+}
+
+export interface SurfaceOrbitalBridge {
+  stepForSurface: (
+    deltaSec: number,
+    planetId: string,
+    surfaceSimDaysDelta: number
+  ) => SurfaceOrbitalLiveSnapshot | null;
+  getSimDays: () => number;
 }
 
 interface OrreryViewportProps {
@@ -29,11 +40,13 @@ interface OrreryViewportProps {
   planetIntegrity?: Record<string, PlanetIntegrityState>;
   moveInputHandlerRef?: MutableRefObject<((f: number, r: number, v?: number) => void) | null>;
   weaponActionsRef?: MutableRefObject<OrbitalWeaponActions | null>;
+  surfaceOrbitalBridgeRef?: MutableRefObject<SurfaceOrbitalBridge | null>;
   onSelectBody: (bodyId: string | null) => void;
   onTelemetryTick: (snapshot: TelemetrySnapshot) => void;
   onProximityChange: (approach: ProximityApproach | null) => void;
   onEnterPlanetSurface: (planet: PlanetData, arrival?: SurfaceArrivalState) => void;
   onPlanetIntegrityChange?: (integrity: Record<string, PlanetIntegrityState>) => void;
+  onPopulationChange?: (populations: Record<string, PlanetPopulationSnapshot>) => void;
   onWeaponChargeChange?: (charge: number) => void;
 }
 
@@ -48,11 +61,13 @@ export function OrreryViewport({
   planetIntegrity,
   moveInputHandlerRef,
   weaponActionsRef,
+  surfaceOrbitalBridgeRef,
   onSelectBody,
   onTelemetryTick,
   onProximityChange,
   onEnterPlanetSurface,
   onPlanetIntegrityChange,
+  onPopulationChange,
   onWeaponChargeChange,
 }: OrreryViewportProps) {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
@@ -70,6 +85,7 @@ export function OrreryViewport({
     onProximityChange,
     onEnterPlanetSurface,
     onPlanetIntegrityChange,
+    onPopulationChange,
     onWeaponChargeChange,
   });
   callbacksRef.current = {
@@ -78,6 +94,7 @@ export function OrreryViewport({
     onProximityChange,
     onEnterPlanetSurface,
     onPlanetIntegrityChange,
+    onPopulationChange,
     onWeaponChargeChange,
   };
 
@@ -102,6 +119,8 @@ export function OrreryViewport({
         onPrewarmPlanet: (planet) => prewarmPlanetSurface(planet),
         onPlanetIntegrityChange: (integrity) =>
           callbacksRef.current.onPlanetIntegrityChange?.(integrity),
+        onPopulationChange: (populations) =>
+          callbacksRef.current.onPopulationChange?.(populations),
         onWeaponChargeChange: (charge) =>
           callbacksRef.current.onWeaponChargeChange?.(charge),
         onLabelsProject: (projections: LabelProjection[]) => {
@@ -136,6 +155,13 @@ export function OrreryViewport({
         restoreAll: () => engine.restoreAllPlanets(),
       };
     }
+    if (surfaceOrbitalBridgeRef) {
+      surfaceOrbitalBridgeRef.current = {
+        stepForSurface: (deltaSec, planetId, simDaysDelta) =>
+          engine.stepHeadlessForSurface(deltaSec, planetId, simDaysDelta),
+        getSimDays: () => engine.getCurrentSimDays(),
+      };
+    }
     return () => {
       if (moveInputHandlerRef) {
         moveInputHandlerRef.current = null;
@@ -143,10 +169,13 @@ export function OrreryViewport({
       if (weaponActionsRef) {
         weaponActionsRef.current = null;
       }
+      if (surfaceOrbitalBridgeRef) {
+        surfaceOrbitalBridgeRef.current = null;
+      }
       engine.dispose();
       engineRef.current = null;
     };
-  }, [moveInputHandlerRef, weaponActionsRef]);
+  }, [moveInputHandlerRef, surfaceOrbitalBridgeRef, weaponActionsRef]);
 
   const prevPausedRef = useRef(isPausedForSurface);
   useEffect(() => {

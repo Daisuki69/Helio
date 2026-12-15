@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "storageRoot": "E:\\helio-deps\\models",
+  "publicPrefix": "/models",
+  "dracoPath": "/draco/",
+  "categories": {
+    "earthCity": [],
+    "vehicles": [],
+    "characters": [],
+    "wildlife": [],
+    "alienStructures": [],
+    "weapons": []
+  }
+}

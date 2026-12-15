@@ -5,11 +5,20 @@ export interface VaginaMoonPose {
   quaternion: THREE.Quaternion;
   stretchAmount: number;
   thrustPulse: number;
+  engulfmentFactor: number;
   isClimaxWindow: boolean;
   planetTiltX?: number;
   planetTiltZ?: number;
   planetSpinBoost?: number;
 }
+
+export const VAGINA_MOON_CLEARANCE_PROFILE = {
+  outerShellRadiusRatio: 1.42,
+  openingInnerRadiusRatio: 0.9,
+  cavityDepthRatio: 1.26,
+  outerFoldOffsetRatio: 0.68,
+  innerFoldOffsetRatio: 0.52,
+} as const;
 
 const ORBIT_PERIOD_DAYS = 10.6;
 const ECCENTRICITY = 0.54;
@@ -52,9 +61,9 @@ function evaluateLocalOrbitalPoint(
   const cosE = Math.cos(E);
   const sinE = Math.sin(E);
 
-  const halfDrop = 0.5 * (1 - cosE);
-  const s = 2.75 * sinE * Math.pow(Math.max(0, halfDrop), 0.72);
-  const y = 2.38 - 1.52 * cosE;
+  const y = 2.38 - 1.48 * cosE;
+  const funnelOpen = smoothstep01((y - 2.28) / 0.86);
+  const s = 2.65 * sinE * funnelOpen;
   const omega = 0.34 + safeDays * PRECESSION_RATE;
   const dyDtSign = sinE >= 0 ? 1 : -1;
 
@@ -80,8 +89,10 @@ export class VaginaOrbitSimulator {
     const pz = pt.s * sinO;
     out.position.set(px, py, pz);
 
+    const radial = Math.abs(pt.s);
     const tipDist = Math.hypot(px, py - 1.05, pz);
-    const coaxialBlend = smoothstep01((2.25 - py) / 0.85) * (1 - smoothstep01(Math.abs(pt.s) / 0.85));
+    const coaxialBlend =
+      smoothstep01((2.52 - py) / 0.42) * (1 - smoothstep01(radial / 0.55));
 
     _targetPos.set(0, 1.05, 0).sub(out.position);
     if (_targetPos.lengthSq() < 1e-5) {
@@ -102,12 +113,15 @@ export class VaginaOrbitSimulator {
     out.quaternion.setFromRotationMatrix(_lookMat);
 
     const rimY = py - RIM_LOCAL_OFFSET;
-    const isOverTip = Math.abs(pt.s) < 0.45 && py < 2.25;
+    const isOverTip = radial < 0.32 && py < 2.28;
     const insertionDepth = isOverTip ? clamp((1.44 - rimY) / 0.72, 0, 1) : 0;
     out.stretchAmount = smoothstep01(insertionDepth);
 
-    const depthNorm = isOverTip ? clamp((1.52 - py) / 0.68, 0, 1) : 0;
+    const depthNorm = isOverTip ? clamp((1.58 - py) / 0.68, 0, 1) : 0;
     out.thrustPulse = smoothstep01(depthNorm);
+
+    out.engulfmentFactor =
+      smoothstep01((2.22 - py) / 1.18) * (1 - smoothstep01(radial / 0.35));
 
     out.isClimaxWindow =
       pt.dyDtSign > 0 &&
@@ -115,8 +129,9 @@ export class VaginaOrbitSimulator {
       rimY >= TIP_APEX_Y - 0.22 &&
       rimY <= TIP_APEX_Y + 0.16;
 
-    const tidalStrength = (1 - smoothstep01((tipDist - 0.9) / 2.6)) * (1 - coaxialBlend * 0.78);
-    const leanMag = clamp(pt.s / 2.6, -1, 1) * 0.19 * tidalStrength;
+    const tidalStrength =
+      (1 - smoothstep01((tipDist - 0.9) / 2.6)) * (1 - coaxialBlend * 0.95);
+    const leanMag = clamp(pt.s / 2.6, -1, 1) * 0.16 * tidalStrength;
     out.planetTiltZ = -leanMag * cosO;
     out.planetTiltX = leanMag * sinO;
     out.planetSpinBoost = 1 + out.thrustPulse * 1.4;

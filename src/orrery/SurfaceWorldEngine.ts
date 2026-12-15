@@ -2,6 +2,10 @@ import * as THREE from 'three';
 import type { PlanetData, StarData } from '../data/systems';
 import { buildVaginaMoonAssembly } from './builders';
 import {
+  generatePlanetTextures,
+  generateVaginaMoonTextures,
+} from './proceduralTextures';
+import {
   isSurfacePointClear,
   resolveAgent2DCollisions,
   resolveSurfaceMovement,
@@ -9,7 +13,19 @@ import {
   type SurfaceCylinderCollider,
 } from './collisions';
 import { advanceFootstepCadence } from './audioTheory';
+import {
+  computeSniperScopeCompensation,
+  createBallisticRound,
+  getPlanetBallisticEnv,
+  intersectSegmentSphere,
+  type BallisticRound,
+} from './ballistics';
 import { getSharedNoiseLutTexture } from './noiseLut';
+import {
+  applyPlayerDamage,
+  createPlayerSurvivalState,
+  stepPlayerSurvival,
+} from './playerSurvival';
 import { playWeaponSfx } from './sfx';
 import {
   hashString,
@@ -29,6 +45,56 @@ import {
   stepJetpack,
   type SurfaceArrivalState,
 } from './step4Mechanics';
+import {
+  canStartNpcChat,
+  computeSniperFovDeg,
+  computeSniperSensitivityScale,
+  createAlienCreatureState,
+  createColonyRoverState,
+  getAlienInhabitantMeta,
+  getBiomeEcosystemProfile,
+  getNpcChatterLines,
+  pickColonistShelterTarget,
+  stepAlienCreature,
+  stepColonyRover,
+  stepSniperZoomLevel,
+  type AlienCreatureState,
+  type BiomeEcosystemProfile,
+  type ColonyRoverState,
+  type WildlifeSpeciesSpec,
+} from './surfaceEcosystem';
+import {
+  buildAlienCenterpiece,
+  buildAlienCreatureMesh,
+  buildAlienInhabitantRig,
+  buildAlienSanctuarySite,
+  buildColonyRoverMesh,
+  buildEarthCityBuilding,
+  buildEarthCityCenterpiece,
+  buildEarthCityRoadsAndLights,
+  buildPandoraFloatingIslands,
+  buildSpeechBubbleMaterials,
+  createEarthCitySharedAssets,
+  getSettlementPalette,
+  type AlienMeshRig,
+  type AlienSiteRig,
+  type ColonyRoverMeshRig,
+  type NightGlowHandle,
+} from './surfaceEcosystemMeshes';
+import {
+  applySurfaceMouseDown,
+  applySurfaceMouseUp,
+  computeSurfaceMoonSkyPose,
+  computeSurfaceSimDaysPerSec,
+  computeSurfaceSolarCycle,
+  computeVaginaSkyEngulfment,
+  createSurfaceMouseButtonState,
+  detectSurfaceOrbitalCatastrophe,
+  formatLocalClock,
+  type SurfaceDayPhaseLabel,
+  type SurfaceMouseButtonState,
+  type SurfaceOrbitalLiveSnapshot,
+} from './surfaceOrbitalSync';
 import { getOrBakeTerrainTextures } from './surfacePrewarm';
 import {
   createColonistCombatState,
@@ -86,6 +152,43 @@ export interface SurfaceColonyStats {
   plantedC4: number;
 }
 
+export interface SurfacePlayerHudState {
+  hp: number;
+  maxHp: number;
+  alive: boolean;
+  respawnTimer: number;
+  hitFlash: number;
+  deathCause: string;
+}
+
+export interface SniperScopeHudState {
+  active: boolean;
+  zoomLevel: number;
+  rangeMeters: number;
+  gravityG: number;
+  windSpeed: number;
+  windDeg: number;
+  dropMeters: number;
+  driftMeters: number;
+}
+
+export interface SurfaceTimeHudState {
+  localClock: string;
+  phaseLabel: SurfaceDayPhaseLabel;
+  dayFactor: number;
+  planetDestroyed: boolean;
+  planetDestroyedCause: string;
+}
+
+export interface SurfaceOrbitalLiveBridge {
+  stepForSurface: (
+    deltaSec: number,
+    planetId: string,
+    surfaceSimDaysDelta: number
+  ) => SurfaceOrbitalLiveSnapshot | null;
+  getSimDays: () => number;
+}
+
 export interface SurfaceWorldCallbacks {
   onSelectPerson: (person: SurfacePersonInfo | null) => void;
   onWebGLStatusChange?: (status: 'ready' | 'lost' | 'unsupported') => void;
@@ -97,6 +200,10 @@ export interface SurfaceWorldCallbacks {
   onRepulsorChargeChange?: (charge: number) => void;
   onSurfaceReady?: () => void;
   onJetpackFuelChange?: (fuel: number, active: boolean) => void;
+  onPlayerSurvivalChange?: (state: SurfacePlayerHudState) => void;
+  onSniperScopeChange?: (scope: SniperScopeHudState) => void;
+  onTimeHudChange?: (state: SurfaceTimeHudState) => void;
+  onPlanetDestroyed?: (cause: string) => void;
 }
 
 interface AnimatedPerson {
@@ -120,6 +227,10 @@ interface AnimatedPerson {
   facingYaw: number;
   bumpCooldown: number;
   burnPuffAccum: number;
+  chatTimer: number;
+  chatPartnerIdx: number;
+  chatCooldown: number;
+  chatBubble: THREE.Sprite;
   physics: NpcPhysicsState;
   combat: ColonistCombatState;
 }
@@ -140,6 +251,10 @@ const _rayEnd = new THREE.Vector3();
 const _jetExhaustOrigin = new THREE.Vector3();
 const _jetExhaustDir = new THREE.Vector3(0, -1, 0);
 const _zeroScaleMat = new THREE.Matrix4().makeScale(0, 0, 0);
+const _tmpColorA = new THREE.Color();
+const _tmpColorB = new THREE.Color();
+const _tmpColorC = new THREE.Color();
+const _tmpColorD = new THREE.Color();
 
 const MAX_PITCH = THREE.MathUtils.degToRad(78);
 const EYE_HEIGHT = 1.72;
@@ -725,21 +840,27 @@ const ROLES = [
 function buildColonistQuote(planet: PlanetData, star: StarData, idx: number): string {
   const tempC = Math.round(planet.equilibriumTempK - 273.15);
   const g = planet.surfaceGravityG.toFixed(2);
-  if (planet.shapeVariant === 'phallic') {
-    const jokes = [
-      `Gravity is ${g}g here—the fresh snowcap on the northern summit monument really completes the skyline.`,
-      `Welcome to ${planet.name}! Our geologists are still studying the frosty ridge snowdrifts and twin basal domes.`,
-      `Look up! Our companion Vagina Moon orbits cleanly overhead, making astronomical charts unforgettable.`,
-      `Careful jumping in ${g}g—every step launches you halfway across the snowy plaza!`,
+  if (planet.surfaceStyle === 'earth' || planet.surfaceStyle === 'temperate') {
+    const cityQuotes = [
+      `Wait until sunset—every skyscraper window and streetlamp across downtown lights up the valley!`,
+      `I love walking past Central Spire after work and watching the Moon climb over the alpine ridge.`,
+      `Fast-forward the clock if you want to catch the night skyline and clear stars above the city!`,
+      `Gravity is a crisp ${g}g today, and the cruisers on 5th Avenue are running right on schedule.`,
+      `Have you seen the lakefront beyond the eastern blocks? Deer and falcons still roam the foothills.`,
+      `Keep an eye on the orbital sky—we got a clear forecast from ${star.name.split(' (')[0]} all week.`,
+      `Tower 3's skybridge has the best sunrise view in the whole metropolis.`,
+      `If you ever spot an eclipse or anything crazy in orbit, you can see it right from the street!`,
+      `No drones buzzing overhead anymore—just open skies, clean parks, and city lights.`,
+      `Ambient temperature is ${tempC}°C downtown. Perfect weather to explore the avenues and hills.`,
     ];
-    return jokes[idx % jokes.length];
+    return cityQuotes[idx % cityQuotes.length];
   }
   const templates = [
     `Welcome to ${planet.name}! Surface gravity reads ${g}g under ${star.name.split(' (')[0]}'s light.`,
-    `Ambient sensors read ${tempC}°C outside the domes—our thermal regulators are holding steady.`,
+    `Ambient sensors read ${tempC}°C outside—our thermal regulators are holding steady.`,
     `We're mapping the local ridge strata. Each orbit takes ${planet.orbitalPeriodDays.toFixed(1)} Earth days here.`,
-    `Look up—the sky horizon over ${planet.name} never gets old after a shift in the habitat dome.`,
-    `Our outpost monitors ${planet.atmosphereSummary.toLowerCase()} around the clock.`,
+    `Look up—the sky horizon over ${planet.name} shifts dramatically from sunrise to midnight.`,
+    `Our settlement monitors ${planet.atmosphereSummary.toLowerCase()} around the clock.`,
   ];
   return templates[idx % templates.length];
 }
@@ -794,6 +915,9 @@ export class SurfaceWorldEngine {
   } | null = null;
   private domeInitMatrices = new Map<THREE.InstancedMesh, THREE.Matrix4[]>();
   private domeDishMounts: THREE.Group[] = [];
+  private alienSiteRigs: AlienSiteRig[] = [];
+  private floatingIslands: THREE.Group[] = [];
+  private speechBubbleMats: THREE.SpriteMaterial[] = [];
   private beaconGroup: THREE.Group | null = null;
   private propInstMeshes: THREE.InstancedMesh[] = [];
   private propInitMatrices: THREE.Matrix4[][] = [];
@@ -851,10 +975,70 @@ export class SurfaceWorldEngine {
     dummy: THREE.Object3D;
   } | null = null;
 
-  private skyUniforms: { uTime: { value: number } } | null = null;
+  private skyUniforms: {
+    uZenith: { value: THREE.Color };
+    uHorizon: { value: THREE.Color };
+    uScatterTint: { value: THREE.Color };
+    uSunDir: { value: THREE.Vector3 };
+    uAtmosphereDensity: { value: number };
+    uTime: { value: number };
+  } | null = null;
+  private skyBaseZenith = new THREE.Color('#0c285e');
+  private skyBaseHorizon = new THREE.Color('#70b4eb');
+  private skyBaseFog = new THREE.Color('#5a98d4');
+  private skyBaseScatter = new THREE.Color('#ffe0a8');
+  private baseSunIntensity = 2.2;
+  private keyLight: THREE.DirectionalLight | null = null;
+  private hemiLight: THREE.HemisphereLight | null = null;
+  private sunMesh: THREE.Mesh | null = null;
+  private coronaSprite: THREE.Sprite | null = null;
+  private skyStarUniforms: { uOpacity: { value: number } } | null = null;
+  private skyAuroraUniforms: { uTime: { value: number }; uOpacity: { value: number } } | null = null;
+  private skyMoonEntries: {
+    id: string;
+    moon: NonNullable<PlanetData['moons']>[number];
+    obj: THREE.Object3D;
+    baseScale: number;
+    phaseUniforms?: {
+      uSunDir: { value: THREE.Vector3 };
+      uSkyColor: { value: THREE.Color };
+      uDayFactor: { value: number };
+    };
+  }[] = [];
+  private skyEngulfCanopy: THREE.Mesh | null = null;
+  private skyEngulfUniforms: {
+    uOpacity: { value: number };
+    uDropProgress: { value: number };
+    uTime: { value: number };
+  } | null = null;
+  private skyBlackHoleGroup: THREE.Group | null = null;
+  private skyBlackHoleDisk: THREE.Mesh | null = null;
+  private nightGlowHandles: NightGlowHandle[] = [];
   private fluidUniforms: { uTime: { value: number } } | null = null;
   private skyPulsarGroup: THREE.Group | null = null;
+  private orbitalBridge: SurfaceOrbitalLiveBridge | null = null;
+  private timeOptions = { isPlaying: true, timeScaleDaysPerSec: 12 };
+  private startSimDays = 0;
+  private localSimDays = 0;
+  private lastOrbitalImpactSeq = 0;
+  private planetDestroyed = false;
+  private planetDestroyedCause = '';
+  private lastTimeHudPushMs = 0;
   private arrival: SurfaceArrivalState | null = null;
+  private ecosystemProfile: BiomeEcosystemProfile;
+  private alienEntities: { state: AlienCreatureState; rig: AlienMeshRig }[] = [];
+  private roverEntities: { state: ColonyRoverState; rig: ColonyRoverMeshRig }[] = [];
+  private guardFireCooldowns: number[] = [];
+  private colonyAlertSec = 0;
+  private lastThreatX = 0;
+  private lastThreatZ = 0;
+  private playerSurvival = createPlayerSurvivalState(100);
+  private lastSurvivalPushMs = 0;
+  private sniperScoped = false;
+  private sniperScopeOpenedOnDown = false;
+  private sniperZoomLevel = 4;
+  private currentCameraFov = 60;
+  private lastScopePushMs = 0;
   private frozenOceanLevel = -Infinity;
   private landingDropSec = 0.65;
   private jetpackState = createJetpackState();
@@ -871,6 +1055,7 @@ export class SurfaceWorldEngine {
 
   private pressedKeys = new Set<string>();
   private activePointers = new Map<number, { x: number; y: number }>();
+  private mouseButtons: SurfaceMouseButtonState = createSurfaceMouseButtonState();
   private dragMode: 'none' | 'look' | 'move' = 'none';
   private pointerDownX = 0;
   private pointerDownY = 0;
@@ -890,25 +1075,32 @@ export class SurfaceWorldEngine {
     planet: PlanetData,
     star: StarData,
     callbacks: SurfaceWorldCallbacks,
-    arrival?: SurfaceArrivalState | null
+    arrival?: SurfaceArrivalState | null,
+    initialTimeOptions?: { isPlaying: boolean; timeScaleDaysPerSec: number },
+    orbitalBridge?: SurfaceOrbitalLiveBridge | null
   ) {
     this.container = container;
     this.planet = planet;
     this.star = star;
     this.callbacks = callbacks;
     this.arrival = arrival ?? null;
+    this.orbitalBridge = orbitalBridge ?? null;
+    if (initialTimeOptions) {
+      this.timeOptions = { ...initialTimeOptions };
+    }
+    this.startSimDays = this.orbitalBridge?.getSimDays() ?? 0;
+    this.localSimDays = this.startSimDays;
     this.isSoftwareGl = false;
     this.seedOffset = (hashString(planet.id) % 1000) * 0.13;
-    this.isGasGiant =
-      planet.surfaceStyle === 'jupiter' ||
-      planet.surfaceStyle === 'saturn' ||
-      planet.surfaceStyle === 'uranus' ||
-      planet.surfaceStyle === 'neptune' ||
-      planet.surfaceStyle === 'subneptune';
+    this.ecosystemProfile = getBiomeEcosystemProfile(
+      planet.surfaceStyle,
+      planet.shapeVariant
+    );
+    this.isGasGiant = this.ecosystemProfile.isSkyPlatformWorld;
 
     if (
       this.arrival?.frozenOcean &&
-      (planet.surfaceStyle === 'earth' || planet.surfaceStyle === 'ocean')
+      (planet.surfaceStyle === 'earth' || planet.surfaceStyle === 'ocean' || planet.surfaceStyle === 'uranus')
     ) {
       this.frozenOceanLevel = -1.65;
     }
@@ -918,6 +1110,11 @@ export class SurfaceWorldEngine {
     this.bindEvents();
 
     void this.warmAndStart();
+  }
+
+  public setTimeOptions(isPlaying: boolean, timeScaleDaysPerSec: number): void {
+    this.timeOptions.isPlaying = isPlaying;
+    this.timeOptions.timeScaleDaysPerSec = timeScaleDaysPerSec;
   }
 
   private async warmAndStart(): Promise<void> {
@@ -943,8 +1140,13 @@ export class SurfaceWorldEngine {
 
     this.callbacks.onSurfaceReady?.();
     this.callbacks.onJetpackFuelChange?.(this.jetpackState.fuel, false);
+    this.emitPlayerSurvival(true);
     this.lastFrameMs = performance.now();
     this.tick();
+  }
+
+  private getWalkMaxRadius(): number {
+    return this.isGasGiant ? 108 : 285;
   }
 
   private baseGroundHeightAt(x: number, z: number): number {
@@ -952,16 +1154,74 @@ export class SurfaceWorldEngine {
       return 0;
     }
     const r = Math.hypot(x, z);
-    const plazaBlend = THREE.MathUtils.smoothstep(r, 11, 28);
+    const style = this.ecosystemProfile.terrainStyle;
     const s = this.seedOffset;
 
-    const rolling =
-      Math.sin(x * 0.055 + s) * Math.cos(z * 0.055 - s) * 3.8 +
-      Math.sin(x * 0.12 - z * 0.09 + s * 1.7) * 1.65 +
-      Math.cos(x * 0.24 + z * 0.21) * 0.45;
+    if (style === 'earth-metro') {
+      const cityBlend = THREE.MathUtils.smoothstep(r, 92, 145);
+      const alpineBlend = THREE.MathUtils.smoothstep(r, 128, 225);
+      const hills =
+        Math.sin(x * 0.028 + s) * Math.cos(z * 0.026 - s) * 8.2 +
+        Math.sin(x * 0.068 - z * 0.062) * 3.2;
+      const ridgeA = 1 - Math.abs(Math.sin(x * 0.015 + z * 0.012 + s));
+      const ridgeB = 1 - Math.abs(Math.cos(x * 0.02 - z * 0.017 - s));
+      const alpine = Math.pow(ridgeA * ridgeB, 1.6) * 42.0 * alpineBlend;
+      const bayCut = Math.sin(x * 0.018 + 1.1) > 0.62 && r > 105 && r < 210 ? -4.2 : 0;
+      const rim = Math.max(0, (r - 228) * 0.42);
+      return (hills + alpine + bayCut + rim) * cityBlend;
+    }
 
-    const rimRise = Math.max(0, (r - 52) * 0.28);
-    return (rolling + rimRise) * plazaBlend;
+    const plazaBlend = THREE.MathUtils.smoothstep(r, 12, 32);
+    const mountainBlend = THREE.MathUtils.smoothstep(r, 28, 138);
+
+    if (style === 'dune-desert') {
+      const duneA = 1 - Math.abs(Math.sin(x * 0.044 + z * 0.018 + s));
+      const duneB = 1 - Math.abs(Math.sin(x * 0.022 - z * 0.036 + s * 1.6));
+      const dunes = Math.pow(duneA, 1.55) * 9.5 + Math.pow(duneB, 1.8) * 6.5 - 4.2;
+      const mesaRaw = Math.sin(x * 0.016 + s) * Math.cos(z * 0.016 - s);
+      const mesa = THREE.MathUtils.smoothstep(mesaRaw, 0.35, 0.72) * 28.0 * mountainBlend;
+      const rimRise = Math.max(0, (r - 220) * 0.4);
+      return (dunes + mesa + rimRise) * plazaBlend;
+    }
+
+    if (style === 'glacial-peaks') {
+      const ridgeA = 1 - Math.abs(Math.sin(x * 0.022 + z * 0.017 + s * 2.1));
+      const ridgeB = 1 - Math.abs(Math.cos(x * 0.028 - z * 0.024 - s));
+      const peaks = Math.pow(ridgeA * ridgeB, 1.45) * 44.0 * mountainBlend;
+      const crevasse = Math.abs(Math.sin(x * 0.038 - z * 0.029 + s)) < 0.09 ? -5.2 : 0;
+      const drifts = Math.sin(x * 0.06 + s) * Math.cos(z * 0.055) * 3.8;
+      const rimRise = Math.max(0, (r - 220) * 0.44);
+      return (peaks + crevasse + drifts + rimRise) * plazaBlend;
+    }
+
+    if (style === 'coral-archipelago') {
+      const islands =
+        Math.sin(x * 0.032 + s) * Math.cos(z * 0.032 - s) * 8.5 +
+        Math.cos(x * 0.072 + z * 0.068) * 3.4 -
+        1.2;
+      const ridge = Math.pow(1 - Math.abs(Math.sin(x * 0.019 - z * 0.021 + s)), 2.0) * 28.0 * mountainBlend;
+      const rimRise = Math.max(0, (r - 225) * 0.36);
+      return (islands + ridge + rimRise) * plazaBlend;
+    }
+
+    if (style === 'crater-canyons' || style === 'acid-caldera') {
+      const craterWave = Math.cos(r * 0.052 + Math.sin(x * 0.024) * 1.4);
+      const terrace = Math.round(craterWave * 3) * 2.6;
+      const ridgeA = 1 - Math.abs(Math.sin(x * 0.021 + z * 0.018 + s));
+      const peaks = Math.pow(ridgeA, 1.9) * 36.0 * mountainBlend;
+      const rimRise = Math.max(0, (r - 220) * 0.42);
+      return (terrace + peaks + rimRise) * plazaBlend;
+    }
+
+    const rolling =
+      Math.sin(x * 0.036 + s) * Math.cos(z * 0.036 - s) * 6.2 +
+      Math.sin(x * 0.082 - z * 0.072 + s * 1.7) * 3.1 +
+      Math.cos(x * 0.19 + z * 0.17) * 0.78;
+    const ridgeA = 1 - Math.abs(Math.sin(x * 0.017 + z * 0.013 + s * 2.1));
+    const ridgeB = 1 - Math.abs(Math.cos(x * 0.023 - z * 0.019 - s * 1.4));
+    const peaks = Math.pow(ridgeA * ridgeB, 1.75) * 36.0 * mountainBlend;
+    const rimRise = Math.max(0, (r - 222) * 0.38);
+    return (rolling + peaks + rimRise) * plazaBlend;
   }
 
   private groundHeightAt(x: number, z: number): number {
@@ -1013,12 +1273,12 @@ export class SurfaceWorldEngine {
 
     this.scene = new THREE.Scene();
     this.scene.background = sky.fog.clone();
-    this.scene.fog = new THREE.FogExp2(sky.fog.getHex(), 0.0115 + ashHaze * 0.006);
+    this.scene.fog = new THREE.FogExp2(sky.fog.getHex(), 0.0028 + ashHaze * 0.0034);
 
     this.scene.environment = this.envTexture;
     this.scene.environmentIntensity = isRemnant ? 0.34 : 0.52 * eclipseDim;
 
-    this.camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 450);
+    this.camera = new THREE.PerspectiveCamera(60, width / height, 0.1, 960);
     const startY = this.groundHeightAt(0, 18) + EYE_HEIGHT;
     this.playerPos.set(0, startY, 18);
     this.camera.position.copy(this.playerPos);
@@ -1026,6 +1286,12 @@ export class SurfaceWorldEngine {
     this.targetYaw = 0;
     this.pitch = -0.04;
     this.targetPitch = -0.04;
+
+    this.skyBaseZenith.copy(sky.zenith);
+    this.skyBaseHorizon.copy(sky.horizon);
+    this.skyBaseFog.copy(sky.fog);
+    this.skyBaseScatter.copy(sky.scatterTint);
+    this.baseSunIntensity = sky.sunIntensity;
 
     const keyLight = new THREE.DirectionalLight(
       new THREE.Color(isRemnant ? '#7dd3fc' : this.star.lightColor),
@@ -1036,16 +1302,17 @@ export class SurfaceWorldEngine {
     if (!this.isSoftwareGl) {
       keyLight.shadow.mapSize.width = 1024;
       keyLight.shadow.mapSize.height = 1024;
-      const d = 44;
+      const d = 56;
       keyLight.shadow.camera.left = -d;
       keyLight.shadow.camera.right = d;
       keyLight.shadow.camera.top = d;
       keyLight.shadow.camera.bottom = -d;
       keyLight.shadow.camera.near = 2;
-      keyLight.shadow.camera.far = 140;
+      keyLight.shadow.camera.far = 160;
       keyLight.shadow.bias = -0.0005;
       keyLight.shadow.normalBias = 0.02;
     }
+    this.keyLight = keyLight;
     this.scene.add(keyLight);
 
     const hemiLight = new THREE.HemisphereLight(
@@ -1053,6 +1320,7 @@ export class SurfaceWorldEngine {
       new THREE.Color(this.planet.palette[1]).getHex(),
       0.72
     );
+    this.hemiLight = hemiLight;
     this.scene.add(hemiLight);
 
     this.raycaster.layers.set(1);
@@ -1095,6 +1363,8 @@ export class SurfaceWorldEngine {
     this.applyArrivalPersistence();
 
     this.buildPeople(rand, sky.needsEvaSuit, shadowTex, maxAnisotropy);
+    this.guardFireCooldowns = this.people.map((_, idx) => 0.8 + (idx % 4) * 0.3);
+    this.buildLivingEcosystem(rand);
     this.buildAtmosphereParticles(rand, sky);
 
     this.panicStatesScratch = this.people.map((p) => p.combat);
@@ -1199,15 +1469,40 @@ export class SurfaceWorldEngine {
         dm.masts.instanceMatrix.needsUpdate = true;
         dm.ribs.instanceMatrix.needsUpdate = true;
       }
+    } else if (arr.biodomePreDamage > 0.2 && this.alienSiteRigs.length > 0) {
+      for (let i = 0; i < this.destructibles.length; i++) {
+        const s = this.destructibles[i];
+        if (s.kind !== 'biodome') continue;
+        const rig = this.alienSiteRigs[s.instanceIndex];
+        if (!rig) continue;
+        const thresh = ((i * 0.37) % 1) * 0.85;
+        if (arr.biodomePreDamage < thresh + 0.15) continue;
+        if (arr.biodomePreDamage > thresh + 0.42) {
+          s.hp = 0;
+          s.glassBroken = true;
+          s.destroyed = true;
+          for (let k = 0; k < s.colliderIndices.length; k++) {
+            const col = this.staticColliders[s.colliderIndices[k]];
+            if (col) {
+              col.radius = 0;
+              col.topY = -999;
+            }
+          }
+          rig.group.visible = false;
+        } else {
+          s.hp = s.maxHp * 0.4;
+          s.glassBroken = true;
+          if (rig.canopyMesh) rig.canopyMesh.visible = false;
+        }
+      }
     }
   }
 
   private buildSkyAndCelestials(sky: ReturnType<typeof createSkyPalette>): void {
-    const sunPos = new THREE.Vector3(110, 96, -125);
+    const sunPos = new THREE.Vector3(360, 310, -410);
     const sunDir = sunPos.clone().normalize();
 
-    // Physically inspired Rayleigh + Mie biome sky dome
-    const skyGeo = new THREE.SphereGeometry(260, 32, 24);
+    const skyGeo = new THREE.SphereGeometry(820, 32, 24);
     const skyUniforms = {
       uZenith: { value: sky.zenith },
       uHorizon: { value: sky.horizon },
@@ -1289,84 +1584,123 @@ export class SurfaceWorldEngine {
     this.scene.add(skyMesh);
     this.disposables.push(skyGeo, skyMat);
 
-    // Circular soft-disc stars visible in thin/airless or twilight skies
-    if (sky.needsEvaSuit || this.planet.surfaceStyle === 'temperate') {
-      const starCount = 460;
-      const pos = new Float32Array(starCount * 3);
-      const sizes = new Float32Array(starCount);
-      const tints = new Float32Array(starCount * 3);
-      const r = mulberry32(hashString(this.planet.id + ':skystars'));
-      const palette = [
-        new THREE.Color('#dbeafe'),
-        new THREE.Color('#f8fafc'),
-        new THREE.Color('#fef3c7'),
-        new THREE.Color('#fed7aa'),
-      ];
-      for (let i = 0; i < starCount; i++) {
-        const theta = r() * Math.PI * 2;
-        const phi = Math.acos(0.06 + r() * 0.94);
-        const rad = 225;
-        pos[i * 3] = rad * Math.sin(phi) * Math.cos(theta);
-        pos[i * 3 + 1] = rad * Math.cos(phi);
-        pos[i * 3 + 2] = rad * Math.sin(phi) * Math.sin(theta);
-        sizes[i] = 1.6 + Math.pow(r(), 2.4) * 3.8;
-        const c = palette[Math.floor(r() * palette.length)];
-        tints[i * 3] = c.r;
-        tints[i * 3 + 1] = c.g;
-        tints[i * 3 + 2] = c.b;
-      }
-      const sGeo = new THREE.BufferGeometry();
-      sGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-      sGeo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
-      sGeo.setAttribute('aColor', new THREE.BufferAttribute(tints, 3));
-      const baseOpacity =
-        this.planet.surfaceStyle === 'rocky' ||
-        this.planet.surfaceStyle === 'mercury' ||
-        this.planet.shapeVariant === 'phallic'
-          ? 0.94
-          : 0.42;
-      const sMat = new THREE.ShaderMaterial({
-        uniforms: {
-          uOpacity: { value: baseOpacity },
-          uPixelRatio: { value: this.renderer.getPixelRatio() },
-        },
+    const starCount = 540;
+    const pos = new Float32Array(starCount * 3);
+    const sizes = new Float32Array(starCount);
+    const tints = new Float32Array(starCount * 3);
+    const r = mulberry32(hashString(this.planet.id + ':skystars'));
+    const palette = [
+      new THREE.Color('#dbeafe'),
+      new THREE.Color('#f8fafc'),
+      new THREE.Color('#fef3c7'),
+      new THREE.Color('#fed7aa'),
+    ];
+    for (let i = 0; i < starCount; i++) {
+      const theta = r() * Math.PI * 2;
+      const phi = Math.acos(0.05 + r() * 0.95);
+      const rad = 750;
+      pos[i * 3] = rad * Math.sin(phi) * Math.cos(theta);
+      pos[i * 3 + 1] = rad * Math.cos(phi);
+      pos[i * 3 + 2] = rad * Math.sin(phi) * Math.sin(theta);
+      sizes[i] = 1.6 + Math.pow(r(), 2.3) * 4.0;
+      const c = palette[Math.floor(r() * palette.length)];
+      tints[i * 3] = c.r;
+      tints[i * 3 + 1] = c.g;
+      tints[i * 3 + 2] = c.b;
+    }
+    const sGeo = new THREE.BufferGeometry();
+    sGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    sGeo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+    sGeo.setAttribute('aColor', new THREE.BufferAttribute(tints, 3));
+    const baseOpacity =
+      this.planet.surfaceStyle === 'rocky' ||
+      this.planet.surfaceStyle === 'mercury' ||
+      this.planet.shapeVariant === 'phallic'
+        ? 0.92
+        : 0.16;
+    const sUniforms = {
+      uOpacity: { value: baseOpacity },
+      uPixelRatio: { value: this.renderer.getPixelRatio() },
+    };
+    this.skyStarUniforms = sUniforms;
+    const sMat = new THREE.ShaderMaterial({
+      uniforms: sUniforms,
+      vertexShader: `
+        attribute float aSize;
+        attribute vec3 aColor;
+        uniform float uPixelRatio;
+        varying vec3 vColor;
+        void main() {
+          vColor = aColor;
+          gl_PointSize = clamp(aSize * uPixelRatio, 1.5, 8.0);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uOpacity;
+        varying vec3 vColor;
+        void main() {
+          float d = length(gl_PointCoord - vec2(0.5)) * 2.0;
+          if (d > 1.0) discard;
+          float a = exp(-d * d * 4.5) * uOpacity;
+          gl_FragColor = vec4(vColor, a);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      fog: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.scene.add(new THREE.Points(sGeo, sMat));
+    this.disposables.push(sGeo, sMat);
+
+    if (this.ecosystemProfile.hasAurora) {
+      const auroraGeo = new THREE.CylinderGeometry(420, 460, 140, 48, 1, true);
+      const auroraUniforms = {
+        uTime: { value: 0 },
+        uOpacity: { value: 0.42 },
+      };
+      this.skyAuroraUniforms = auroraUniforms;
+      const auroraMat = new THREE.ShaderMaterial({
+        uniforms: auroraUniforms,
         vertexShader: `
-          attribute float aSize;
-          attribute vec3 aColor;
-          uniform float uPixelRatio;
-          varying vec3 vColor;
+          varying vec2 vUv;
           void main() {
-            vColor = aColor;
-            gl_PointSize = clamp(aSize * uPixelRatio, 1.5, 8.0);
+            vUv = uv;
             gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
           }
         `,
         fragmentShader: `
+          uniform float uTime;
           uniform float uOpacity;
-          varying vec3 vColor;
+          varying vec2 vUv;
           void main() {
-            float d = length(gl_PointCoord - vec2(0.5)) * 2.0;
-            if (d > 1.0) discard;
-            float a = exp(-d * d * 4.5) * uOpacity;
-            gl_FragColor = vec4(vColor, a);
+            float wave = sin(vUv.x * 24.0 + uTime * 0.45) * 0.5 + 0.5;
+            float curtain = sin(vUv.x * 54.0 - uTime * 0.72 + wave * 2.2) * 0.5 + 0.5;
+            float vert = smoothstep(0.0, 0.35, vUv.y) * smoothstep(1.0, 0.25, vUv.y);
+            vec3 col = mix(vec3(0.1, 0.95, 0.62), vec3(0.58, 0.32, 0.98), vUv.y * 0.8 + wave * 0.2);
+            gl_FragColor = vec4(col, vert * (0.35 + curtain * 0.65) * uOpacity);
           }
         `,
         transparent: true,
+        side: THREE.DoubleSide,
         depthWrite: false,
         fog: false,
         blending: THREE.AdditiveBlending,
       });
-      this.scene.add(new THREE.Points(sGeo, sMat));
-      this.disposables.push(sGeo, sMat);
+      const auroraMesh = new THREE.Mesh(auroraGeo, auroraMat);
+      auroraMesh.position.y = 265;
+      this.scene.add(auroraMesh);
+      this.disposables.push(auroraGeo, auroraMat);
     }
 
     const isRemnant = Boolean(this.arrival?.starIsRemnant);
     const sunRadius = isRemnant
-      ? 4.2
+      ? 13.0
       : THREE.MathUtils.clamp(
-          (10.5 * this.star.radiusSolar) / Math.max(0.2, Math.sqrt(this.planet.semiMajorAxisAU)),
-          4.5,
-          24
+          (32.0 * this.star.radiusSolar) / Math.max(0.2, Math.sqrt(this.planet.semiMajorAxisAU)),
+          14.0,
+          72
         );
     const sunGeo = new THREE.SphereGeometry(sunRadius, 24, 24);
     const sunMat = new THREE.MeshBasicMaterial({
@@ -1375,6 +1709,7 @@ export class SurfaceWorldEngine {
     });
     const sunMesh = new THREE.Mesh(sunGeo, sunMat);
     sunMesh.position.copy(sunPos);
+    this.sunMesh = sunMesh;
     this.scene.add(sunMesh);
     this.disposables.push(sunGeo, sunMat);
 
@@ -1392,6 +1727,7 @@ export class SurfaceWorldEngine {
     const coronaSprite = new THREE.Sprite(coronaMat);
     coronaSprite.position.copy(sunPos);
     coronaSprite.scale.setScalar(sunRadius * (isRemnant ? 6.2 : 4.4));
+    this.coronaSprite = coronaSprite;
     this.scene.add(coronaSprite);
     this.disposables.push(coronaTex, coronaMat);
 
@@ -1420,105 +1756,280 @@ export class SurfaceWorldEngine {
       this.disposables.push(jetGeo, jetMat);
     }
 
-    // Giant planetary ring arch across the sky if planet has rings!
     if (this.planet.rings) {
-      const ringGeo = new THREE.RingGeometry(135, 195, 96);
+      const ringGeo = new THREE.RingGeometry(390, 560, 96);
       const ringMat = new THREE.MeshBasicMaterial({
         color: new THREE.Color(this.planet.rings.primaryColor),
         transparent: true,
-        opacity: 0.34,
+        opacity: 0.38,
         side: THREE.DoubleSide,
         depthWrite: false,
         fog: false,
       });
       const ringArch = new THREE.Mesh(ringGeo, ringMat);
-      ringArch.position.set(0, -18, -35);
+      ringArch.position.set(0, -52, -105);
       ringArch.rotation.set(Math.PI * 0.36, 0.22, -0.18);
       this.scene.add(ringArch);
       this.disposables.push(ringGeo, ringMat);
     }
 
-    // Visible Moon(s) hanging in the sky
     if (this.planet.moons && this.planet.moons.length > 0) {
-      const m = this.planet.moons[0];
-      if (m.shapeVariant === 'vagina') {
-        const { group: skyMoonGroup } = buildVaginaMoonAssembly(
-          6.8,
-          4,
-          this.isSoftwareGl,
-          false,
-          this.disposables,
-          256
-        );
-        skyMoonGroup.position.set(-78, 82, -104);
-        skyMoonGroup.lookAt(0, 2, 0);
-        skyMoonGroup.rotateY(0.42);
-        skyMoonGroup.rotateX(0.18);
-        this.scene.add(skyMoonGroup);
-      } else {
-        const mGeo = new THREE.SphereGeometry(8.5, 24, 24);
-        const mMat = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(m.color),
-          roughness: 0.9,
-          metalness: 0.05,
-          fog: false,
-        });
-        const moonMesh = new THREE.Mesh(mGeo, mMat);
-        moonMesh.position.set(-88, 86, -110);
-        this.scene.add(moonMesh);
-        this.disposables.push(mGeo, mMat);
+      const maxAniso = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
+      for (let mi = 0; mi < this.planet.moons.length; mi++) {
+        const m = this.planet.moons[mi];
+        if (m.shapeVariant === 'vagina') {
+          const { group: skyMoonGroup } = buildVaginaMoonAssembly(
+            28.0,
+            maxAniso,
+            this.isSoftwareGl,
+            false,
+            this.disposables,
+            384
+          );
+          skyMoonGroup.position.set(0, 340, -180);
+          skyMoonGroup.lookAt(0, 2, 0);
+          this.scene.add(skyMoonGroup);
+          this.skyMoonEntries.push({ id: m.id, moon: m, obj: skyMoonGroup, baseScale: 1.0 });
+
+          const vTex = generateVaginaMoonTextures(maxAniso, 384);
+          vTex.tunnelAlbedo.wrapS = THREE.RepeatWrapping;
+          vTex.tunnelAlbedo.wrapT = THREE.RepeatWrapping;
+          const canopyGeo = new THREE.SphereGeometry(720, 48, 32, 0, Math.PI * 2, 0, Math.PI * 0.64);
+          const engulfUniforms = {
+            uMap: { value: vTex.tunnelAlbedo },
+            uOpacity: { value: 0 },
+            uDropProgress: { value: 0 },
+            uTime: { value: 0 },
+          };
+          this.skyEngulfUniforms = engulfUniforms;
+          const canopyMat = new THREE.ShaderMaterial({
+            uniforms: engulfUniforms,
+            vertexShader: `
+              varying vec3 vLocalDir;
+              void main() {
+                vLocalDir = normalize(position);
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+              }
+            `,
+            fragmentShader: `
+              uniform sampler2D uMap;
+              uniform float uOpacity;
+              uniform float uDropProgress;
+              uniform float uTime;
+              varying vec3 vLocalDir;
+              void main() {
+                vec3 d = normalize(vLocalDir);
+                vec2 planarUv = d.xz * 2.4 + vec2(uTime * 0.015, -uTime * 0.01);
+                vec3 texCol = texture2D(uMap, planarUv).rgb;
+                float radial = clamp(length(d.xz), 0.0, 1.0);
+                float rib = sin(radial * 22.0 - uTime * 0.9) * 0.5 + 0.5;
+                vec3 baseCol = mix(vec3(0.42, 0.11, 0.2), vec3(0.82, 0.36, 0.46), rib * 0.45 + 0.35);
+                vec3 col = mix(baseCol, texCol * vec3(1.15, 0.72, 0.8), 0.55);
+                float rimFloor = mix(0.42, -0.35, uDropProgress);
+                float rimFeather = smoothstep(rimFloor, rimFloor + 0.34, d.y);
+                float alpha = uOpacity * rimFeather;
+                if (alpha <= 0.005) discard;
+                gl_FragColor = vec4(col, alpha);
+                #include <tonemapping_fragment>
+                #include <colorspace_fragment>
+              }
+            `,
+            side: THREE.BackSide,
+            transparent: true,
+            depthWrite: false,
+            fog: false,
+          });
+          const canopyMesh = new THREE.Mesh(canopyGeo, canopyMat);
+          canopyMesh.visible = false;
+          canopyMesh.renderOrder = 1;
+          this.scene.add(canopyMesh);
+          this.skyEngulfCanopy = canopyMesh;
+          this.disposables.push(
+            canopyGeo,
+            canopyMat,
+            vTex.outerAlbedo,
+            vTex.outerBump,
+            vTex.outerRoughness,
+            vTex.foldAlbedo,
+            vTex.foldBump,
+            vTex.tunnelAlbedo,
+            vTex.tunnelBump,
+            vTex.tunnelRoughness
+          );
+        } else {
+          const mTextures = generatePlanetTextures(
+            m.id,
+            'rocky',
+            [m.color, m.secondaryColor, '#e2e0db'],
+            false,
+            maxAniso,
+            this.isSoftwareGl ? 0.28 : 0.42
+          );
+          const mRadius = THREE.MathUtils.clamp(m.radiusVisual * 2.25, 16, 36);
+          const mGeo = new THREE.SphereGeometry(mRadius, 32, 24);
+          const phaseUniforms = {
+            uMap: { value: mTextures.albedoMap },
+            uNormalMap: { value: mTextures.normalMap },
+            uSunDir: { value: sunDir.clone() },
+            uTint: { value: new THREE.Color(m.color) },
+            uSkyColor: { value: sky.horizon.clone() },
+            uDayFactor: { value: 1.0 },
+          };
+          const mMat = new THREE.ShaderMaterial({
+            uniforms: phaseUniforms,
+            vertexShader: `
+              varying vec2 vUv;
+              varying vec3 vWorldNormal;
+              void main() {
+                vUv = uv;
+                vWorldNormal = normalize(mat3(modelMatrix) * normal);
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+              }
+            `,
+            fragmentShader: `
+              uniform sampler2D uMap;
+              uniform sampler2D uNormalMap;
+              uniform vec3 uSunDir;
+              uniform vec3 uTint;
+              uniform vec3 uSkyColor;
+              uniform float uDayFactor;
+              varying vec2 vUv;
+              varying vec3 vWorldNormal;
+              void main() {
+                vec3 albedo = texture2D(uMap, vUv).rgb * mix(vec3(1.0), uTint, 0.2);
+                vec3 nTex = texture2D(uNormalMap, vUv).xyz * 2.0 - 1.0;
+                vec3 N = normalize(vWorldNormal + vec3(nTex.x * 0.24, nTex.y * 0.24, 0.0));
+                float ndl = dot(N, normalize(uSunDir));
+                float lit = smoothstep(-0.06, 0.22, ndl);
+                float direct = pow(max(0.0, ndl), 0.72) * lit;
+                vec3 litCol = albedo * (0.04 + 1.32 * direct);
+                vec3 darkSide = mix(albedo * 0.045, uSkyColor * 0.85, uDayFactor * 0.88);
+                vec3 finalCol = mix(darkSide, litCol + uSkyColor * uDayFactor * 0.14, lit);
+                gl_FragColor = vec4(finalCol, 1.0);
+                #include <tonemapping_fragment>
+                #include <colorspace_fragment>
+              }
+            `,
+            fog: false,
+          });
+          const moonMesh = new THREE.Mesh(mGeo, mMat);
+          moonMesh.position.set(-265 + mi * 120, 250, -335);
+          this.scene.add(moonMesh);
+          this.disposables.push(
+            mGeo,
+            mMat,
+            mTextures.albedoMap,
+            mTextures.normalMap,
+            mTextures.roughnessMap
+          );
+          this.skyMoonEntries.push({
+            id: m.id,
+            moon: m,
+            obj: moonMesh,
+            baseScale: 1.0,
+            phaseUniforms,
+          });
+        }
       }
     }
+
+    const bhGroup = new THREE.Group();
+    bhGroup.visible = false;
+    const bhCoreGeo = new THREE.SphereGeometry(24, 24, 20);
+    const bhCoreMat = new THREE.MeshBasicMaterial({ color: 0x000000, fog: false });
+    const bhCore = new THREE.Mesh(bhCoreGeo, bhCoreMat);
+    const bhDiskGeo = new THREE.RingGeometry(27, 68, 48);
+    const bhDiskMat = new THREE.MeshBasicMaterial({
+      color: 0xff8c24,
+      transparent: true,
+      opacity: 0.88,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+    });
+    const bhDisk = new THREE.Mesh(bhDiskGeo, bhDiskMat);
+    bhDisk.rotation.x = Math.PI * 0.36;
+    bhGroup.add(bhCore, bhDisk);
+    this.scene.add(bhGroup);
+    this.skyBlackHoleGroup = bhGroup;
+    this.skyBlackHoleDisk = bhDisk;
+    this.disposables.push(bhCoreGeo, bhCoreMat, bhDiskGeo, bhDiskMat);
   }
 
   private buildTerrainAndPlaza(maxAnisotropy: number): void {
     if (this.isGasGiant) {
-      // Cloud sea below
-      const cloudSeaGeo = new THREE.PlaneGeometry(360, 360);
+      const cloudSeaGeo = new THREE.PlaneGeometry(980, 980);
       cloudSeaGeo.rotateX(-Math.PI / 2);
       const cloudSeaMat = new THREE.MeshStandardMaterial({
         color: new THREE.Color(this.planet.palette[0]),
-        roughness: 0.95,
+        roughness: 0.92,
         metalness: 0.0,
       });
       const cloudSea = new THREE.Mesh(cloudSeaGeo, cloudSeaMat);
-      cloudSea.position.y = -6.5;
+      cloudSea.position.y = -8.5;
       this.scene.add(cloudSea);
       this.disposables.push(cloudSeaGeo, cloudSeaMat);
 
-      // Multi-part floating Aerostat Sky-Deck Colony Platform
       const deckMat = new THREE.MeshStandardMaterial({
-        color: 0x2a3444,
-        roughness: 0.55,
-        metalness: 0.5,
+        color: this.ecosystemProfile.inhabitantSkinHex,
+        emissive: this.ecosystemProfile.inhabitantGlowHex,
+        emissiveIntensity: 0.14,
+        roughness: 0.68,
+        metalness: 0.12,
       });
       const trimMat = new THREE.MeshStandardMaterial({
-        color: 0xc89a4d,
-        roughness: 0.26,
-        metalness: 0.85,
+        color: this.ecosystemProfile.inhabitantGlowHex,
+        emissive: this.ecosystemProfile.inhabitantGlowHex,
+        emissiveIntensity: 0.72,
+        roughness: 0.3,
+        metalness: 0.25,
       });
-      const deckGeo = new THREE.CylinderGeometry(34, 31, 1.4, 48);
+      const deckGeo = new THREE.CylinderGeometry(58, 42, 3.2, 48);
       const deckMesh = new THREE.Mesh(deckGeo, deckMat);
-      deckMesh.position.y = -0.7;
+      deckMesh.position.y = -1.6;
       deckMesh.receiveShadow = !this.isSoftwareGl;
       this.scene.add(deckMesh);
 
-      const rimGeo = new THREE.TorusGeometry(34.1, 0.35, 14, 72);
+      const rimGeo = new THREE.TorusGeometry(58.2, 0.52, 14, 72);
       rimGeo.rotateX(Math.PI / 2);
       const rimMesh = new THREE.Mesh(rimGeo, trimMat);
-      rimMesh.position.y = 0.05;
+      rimMesh.position.y = 0.06;
       this.scene.add(rimMesh);
 
-      this.disposables.push(deckMat, trimMat, deckGeo, rimGeo);
+      const bridgeGeo = new THREE.BoxGeometry(8.5, 1.1, 44);
+      const padGeo = new THREE.CylinderGeometry(24, 15, 2.8, 28);
+      for (let s = 0; s < 5; s++) {
+        const ang = (s / 5) * Math.PI * 2 + 0.35;
+        const bridge = new THREE.Mesh(bridgeGeo, deckMat);
+        bridge.position.set(Math.sin(ang) * 72, -0.55, Math.cos(ang) * 72);
+        bridge.rotation.y = ang;
+        this.scene.add(bridge);
+        const pad = new THREE.Mesh(padGeo, deckMat);
+        pad.position.set(Math.sin(ang) * 94, -1.4, Math.cos(ang) * 94);
+        this.scene.add(pad);
+        const padRim = new THREE.Mesh(
+          new THREE.TorusGeometry(24.1, 0.32, 10, 32),
+          trimMat
+        );
+        padRim.rotation.x = Math.PI / 2;
+        padRim.position.set(Math.sin(ang) * 94, 0.05, Math.cos(ang) * 94);
+        this.scene.add(padRim);
+        this.disposables.push(padRim.geometry);
+      }
+
+      this.disposables.push(deckMat, trimMat, deckGeo, rimGeo, bridgeGeo, padGeo);
     } else {
-      const terrainGeo = new THREE.PlaneGeometry(240, 240, 72, 72);
+      const terrainGeo = new THREE.PlaneGeometry(640, 640, 128, 128);
       terrainGeo.rotateX(-Math.PI / 2);
       const pos = terrainGeo.attributes.position;
       const colors = new Float32Array(pos.count * 3);
       const cValley = new THREE.Color(this.planet.palette[1]);
       const cMid = new THREE.Color('#ffffff');
-      const cRidge = new THREE.Color(this.planet.palette[2]).lerp(new THREE.Color('#ffffff'), 0.45);
-      const cPlazaStone = new THREE.Color('#95a3b8');
+      const cRidge = new THREE.Color(this.planet.palette[2]).lerp(new THREE.Color('#ffffff'), 0.48);
+      const cPlazaStone = new THREE.Color(
+        this.ecosystemProfile.hasHumanColony ? '#95a3b8' : '#' + new THREE.Color(this.ecosystemProfile.inhabitantGlowHex).getHexString()
+      );
       const cCryoFrost = new THREE.Color('#cfefff');
       const frostBlend = this.arrival ? Math.min(0.75, this.arrival.frostLevel * 0.85) : 0;
       const tmpC = new THREE.Color();
@@ -1530,16 +2041,16 @@ export class SurfaceWorldEngine {
         pos.setY(i, y);
 
         if (y < 0) {
-          const t = THREE.MathUtils.clamp(-y / 4.2, 0, 1);
-          tmpC.copy(cMid).lerp(cValley, t * 0.55);
+          const t = THREE.MathUtils.clamp(-y / 4.8, 0, 1);
+          tmpC.copy(cMid).lerp(cValley, t * 0.58);
         } else {
-          const t = THREE.MathUtils.clamp(y / 14.0, 0, 1);
-          tmpC.copy(cMid).lerp(cRidge, t * 0.52);
+          const t = THREE.MathUtils.clamp(y / 22.0, 0, 1);
+          tmpC.copy(cMid).lerp(cRidge, t * 0.62);
         }
         const distFromCenter = Math.hypot(x, z);
-        if (distFromCenter < 13.0) {
-          const plazaBlend = 1 - THREE.MathUtils.smoothstep(distFromCenter, 11.2, 12.9);
-          tmpC.lerp(cPlazaStone, plazaBlend * 0.68);
+        if (distFromCenter < 13.5) {
+          const plazaBlend = 1 - THREE.MathUtils.smoothstep(distFromCenter, 11.4, 13.4);
+          tmpC.lerp(cPlazaStone, plazaBlend * (this.ecosystemProfile.hasHumanColony ? 0.68 : 0.42));
         }
         if (frostBlend > 0.02) {
           tmpC.lerp(cCryoFrost, frostBlend);
@@ -1556,8 +2067,8 @@ export class SurfaceWorldEngine {
         this.planet.surfaceStyle === 'ocean' ||
         this.planet.surfaceStyle === 'lava';
       this.terrainGrid = createSurfaceTerrainGrid(
-        72,
-        240,
+        128,
+        640,
         isFluidWorld ? 2.2 : 4.2,
         pos.array,
         colors
@@ -1567,6 +2078,9 @@ export class SurfaceWorldEngine {
         this.planet,
         maxAnisotropy
       );
+      map.repeat.set(36, 36);
+      normalMap.repeat.set(36, 36);
+      roughnessMap.repeat.set(36, 36);
       const cliffColor = new THREE.Color(this.planet.palette[2]).lerp(
         new THREE.Color(this.planet.surfaceStyle === 'ice' ? '#7ea3c4' : '#5e5b56'),
         this.planet.surfaceStyle === 'earth' || this.planet.surfaceStyle === 'temperate' ? 0.58 : 0.35
@@ -1617,19 +2131,26 @@ export class SurfaceWorldEngine {
       this.scene.add(terrainMesh);
       this.disposables.push(terrainGeo, terrainMat);
 
-      if (this.planet.surfaceStyle === 'earth' || this.planet.surfaceStyle === 'ocean') {
-        const waterGeo = new THREE.PlaneGeometry(240, 240);
+      if (
+        this.planet.surfaceStyle === 'earth' ||
+        this.planet.surfaceStyle === 'ocean' ||
+        this.planet.surfaceStyle === 'uranus'
+      ) {
+        const waterGeo = new THREE.PlaneGeometry(640, 640);
         waterGeo.rotateX(-Math.PI / 2);
         const isFrozenOcean = Boolean(this.arrival?.frozenOcean);
+        const isUranusSea = this.planet.surfaceStyle === 'uranus';
         const fluidUniforms = {
           uTime: { value: 0 },
           uNoiseLut: { value: getSharedNoiseLutTexture() },
         };
         this.fluidUniforms = fluidUniforms;
         const waterMat = new THREE.MeshStandardMaterial({
-          color: isFrozenOcean ? 0xbae6fd : 0x1a5f8c,
+          color: isFrozenOcean ? 0xbae6fd : isUranusSea ? 0x0ea5b7 : 0x1a5f8c,
+          emissive: isUranusSea ? 0x0e7490 : 0x000000,
+          emissiveIntensity: isUranusSea ? 0.35 : 0,
           roughness: isFrozenOcean ? 0.12 : 0.18,
-          metalness: isFrozenOcean ? 0.16 : 0.2,
+          metalness: isFrozenOcean ? 0.16 : 0.22,
           transparent: !isFrozenOcean,
           opacity: isFrozenOcean ? 1.0 : 0.86,
         });
@@ -1678,7 +2199,7 @@ export class SurfaceWorldEngine {
         this.scene.add(water);
         this.disposables.push(waterGeo, waterMat);
       } else if (this.planet.surfaceStyle === 'lava') {
-        const lavaGeo = new THREE.PlaneGeometry(240, 240);
+        const lavaGeo = new THREE.PlaneGeometry(640, 640);
         lavaGeo.rotateX(-Math.PI / 2);
         const fluidUniforms = {
           uTime: { value: 0 },
@@ -1750,9 +2271,11 @@ export class SurfaceWorldEngine {
     const plazaRingGeo = new THREE.RingGeometry(12.1, 12.6, 48);
     plazaRingGeo.rotateX(-Math.PI / 2);
     const plazaRingMat = new THREE.MeshStandardMaterial({
-      color: 0xd4a04a,
+      color: this.ecosystemProfile.hasHumanColony ? 0xd4a04a : this.ecosystemProfile.inhabitantGlowHex,
+      emissive: this.ecosystemProfile.hasHumanColony ? 0x000000 : this.ecosystemProfile.inhabitantGlowHex,
+      emissiveIntensity: this.ecosystemProfile.hasHumanColony ? 0 : 0.55,
       roughness: 0.28,
-      metalness: 0.85,
+      metalness: this.ecosystemProfile.hasHumanColony ? 0.85 : 0.2,
     });
     const plazaRing = new THREE.Mesh(plazaRingGeo, plazaRingMat);
     plazaRing.position.y = basePlazaY + 0.02;
@@ -1761,293 +2284,230 @@ export class SurfaceWorldEngine {
     this.disposables.push(plazaRingGeo, plazaRingMat);
   }
 
-  /**
-   * Builds composite 6-part habitat domes, central landing beacon spire, and solar arrays.
-   */
   private buildSettlementStructures(shadowTex: THREE.CanvasTexture): void {
-    const hullMat = new THREE.MeshStandardMaterial({
-      color: 0xdce3ec,
-      roughness: 0.58,
-      metalness: 0.18,
-    });
-    const darkMetalMat = new THREE.MeshStandardMaterial({
-      color: 0x263040,
-      roughness: 0.38,
-      metalness: 0.82,
-    });
-    const brassAccentMat = this.isSoftwareGl
-      ? new THREE.MeshStandardMaterial({
-          color: 0xd69e46,
-          roughness: 0.24,
-          metalness: 0.88,
-        })
-      : new THREE.MeshPhysicalMaterial({
-          color: 0xd69e46,
-          roughness: 0.22,
-          metalness: 0.9,
-          clearcoat: 0.35,
+    const prof = this.ecosystemProfile;
+    if (prof.hasHumanCity) {
+      const cityAssets = createEarthCitySharedAssets(this.disposables, this.nightGlowHandles);
+      const roadsGroup = buildEarthCityRoadsAndLights(
+        (x, z) => this.groundHeightAt(x, z),
+        this.disposables,
+        this.nightGlowHandles
+      );
+      this.scene.add(roadsGroup);
+
+      const cityBlockSpecs = [
+        { x: -24, z: -24, scale: 1.06, rotY: 0 },
+        { x: 24, z: -24, scale: 1.15, rotY: Math.PI * 0.5 },
+        { x: -24, z: 24, scale: 0.96, rotY: Math.PI },
+        { x: 24, z: 24, scale: 1.08, rotY: -Math.PI * 0.5 },
+        { x: -24, z: -72, scale: 1.18, rotY: 0 },
+        { x: 24, z: -72, scale: 1.02, rotY: Math.PI * 0.5 },
+        { x: -72, z: -24, scale: 1.12, rotY: Math.PI },
+        { x: 72, z: -24, scale: 1.22, rotY: 0 },
+        { x: -72, z: 24, scale: 0.95, rotY: -Math.PI * 0.5 },
+        { x: 72, z: 24, scale: 1.05, rotY: Math.PI },
+        { x: -24, z: 72, scale: 1.04, rotY: Math.PI * 0.5 },
+        { x: 24, z: 72, scale: 1.14, rotY: 0 },
+        { x: -68, z: -68, scale: 0.92, rotY: 0.4 },
+        { x: 68, z: -68, scale: 1.0, rotY: -0.4 },
+        { x: -68, z: 68, scale: 0.96, rotY: 2.6 },
+        { x: 68, z: 68, scale: 0.98, rotY: -2.5 },
+        { x: 0, z: -108, scale: 1.18, rotY: 0 },
+        { x: 108, z: 0, scale: 1.12, rotY: -Math.PI * 0.5 },
+      ];
+
+      for (let idx = 0; idx < cityBlockSpecs.length; idx++) {
+        const spec = cityBlockSpecs[idx];
+        const gy = this.groundHeightAt(spec.x, spec.z);
+        const site = buildEarthCityBuilding(
+          idx,
+          spec.scale,
+          cityAssets,
+          shadowTex,
+          this.isSoftwareGl,
+          this.disposables
+        );
+        site.group.position.set(spec.x, gy, spec.z);
+        site.group.rotation.y = spec.rotY;
+        this.scene.add(site.group);
+        this.alienSiteRigs.push(site);
+        const colIdx = this.staticColliders.length;
+        this.staticColliders.push({
+          x: spec.x,
+          z: spec.z,
+          radius: site.colliderRadius,
+          baseY: gy,
+          topY: gy + site.topY,
+          standable: false,
         });
-    const glassMat = this.isSoftwareGl
-      ? new THREE.MeshStandardMaterial({
-          color: 0x9ad8f5,
-          roughness: 0.16,
-          metalness: 0.1,
-          transparent: true,
-          opacity: 0.42,
-          depthWrite: false,
-        })
-      : new THREE.MeshPhysicalMaterial({
-          color: 0x9ad8f5,
-          roughness: 0.12,
-          metalness: 0.08,
-          transparent: true,
-          opacity: 0.42,
-          clearcoat: 1.0,
-          depthWrite: false,
+        this.destructibles.push({
+          id: `skyscraper-${idx}`,
+          kind: 'biodome',
+          x: spec.x,
+          y: gy,
+          z: spec.z,
+          radius: site.colliderRadius + 0.8,
+          hp: 210,
+          maxHp: 210,
+          glassBroken: false,
+          destroyed: false,
+          instanceIndex: idx,
+          colliderIndices: [colIdx],
         });
-    const warmGlowMat = new THREE.MeshStandardMaterial({
-      color: 0xffd58a,
-      emissive: 0xffa838,
-      emissiveIntensity: 1.3,
-      roughness: 0.4,
-    });
-    const shadowMat = new THREE.MeshBasicMaterial({
-      map: shadowTex,
-      transparent: true,
-      depthWrite: false,
-      opacity: 0.46,
-    });
-    this.disposables.push(hullMat, darkMetalMat, brassAccentMat, glassMat, warmGlowMat, shadowMat);
-
-    // Build 4 Composite Habitat Domes around the courtyard
-    const domeSpecs = [
-      { x: -15, z: -10, scale: 1.15, rotY: 0.65 },
-      { x: 16, z: -9, scale: 1.0, rotY: -0.75 },
-      { x: -16, z: 11, scale: 0.88, rotY: 2.1 },
-      { x: 15, z: 12, scale: 0.92, rotY: -2.2 },
-    ];
-
-    const plinthGeo = new THREE.CylinderGeometry(4.4, 4.8, 0.9, 24);
-    const coreGeo = new THREE.CylinderGeometry(3.4, 3.4, 0.35, 20);
-    const domeShellGeo = new THREE.SphereGeometry(4.0, 24, 16, 0, Math.PI * 2, 0, Math.PI * 0.5);
-    const ribGeo = new THREE.TorusGeometry(4.02, 0.1, 8, 28, Math.PI);
-    const airlockGeo = new THREE.BoxGeometry(2.0, 2.2, 2.6);
-    const doorGlowGeo = new THREE.PlaneGeometry(1.1, 1.5);
-    const mastGeo = new THREE.CylinderGeometry(0.06, 0.1, 2.2, 8);
-    const dishGeo = new THREE.ConeGeometry(0.65, 0.32, 14, 1, true);
-    const shadowPlaneGeo = new THREE.PlaneGeometry(11.5, 11.5);
-    shadowPlaneGeo.rotateX(-Math.PI / 2);
-    this.disposables.push(
-      plinthGeo,
-      coreGeo,
-      domeShellGeo,
-      ribGeo,
-      airlockGeo,
-      doorGlowGeo,
-      mastGeo,
-      dishGeo,
-      shadowPlaneGeo
-    );
-
-    const domeCount = domeSpecs.length;
-    const shadowsInst = new THREE.InstancedMesh(shadowPlaneGeo, shadowMat, domeCount);
-    const plinthsInst = new THREE.InstancedMesh(plinthGeo, darkMetalMat, domeCount);
-    plinthsInst.castShadow = !this.isSoftwareGl;
-    plinthsInst.receiveShadow = !this.isSoftwareGl;
-    const coresInst = new THREE.InstancedMesh(coreGeo, warmGlowMat, domeCount);
-    const domesInst = new THREE.InstancedMesh(domeShellGeo, glassMat, domeCount);
-    domesInst.renderOrder = 3;
-    const ribsInst = new THREE.InstancedMesh(ribGeo, hullMat, domeCount * 3);
-    ribsInst.castShadow = !this.isSoftwareGl;
-    const airlocksInst = new THREE.InstancedMesh(airlockGeo, hullMat, domeCount);
-    airlocksInst.castShadow = !this.isSoftwareGl;
-    const doorsInst = new THREE.InstancedMesh(doorGlowGeo, warmGlowMat, domeCount);
-    const mastsInst = new THREE.InstancedMesh(mastGeo, brassAccentMat, domeCount);
-
-    const parentHelper = new THREE.Object3D();
-    const childHelper = new THREE.Object3D();
-    const worldMat = new THREE.Matrix4();
-
-    const setPartMatrix = (
-      inst: THREE.InstancedMesh,
-      index: number,
-      px: number,
-      py: number,
-      pz: number,
-      ry = 0
-    ) => {
-      childHelper.position.set(px, py, pz);
-      childHelper.rotation.set(0, ry, 0);
-      childHelper.scale.setScalar(1);
-      childHelper.updateMatrix();
-      worldMat.multiplyMatrices(parentHelper.matrix, childHelper.matrix);
-      inst.setMatrixAt(index, worldMat);
-    };
-
-    for (let dIdx = 0; dIdx < domeCount; dIdx++) {
-      const spec = domeSpecs[dIdx];
-      const gy = this.groundHeightAt(spec.x, spec.z);
-      parentHelper.position.set(spec.x, gy, spec.z);
-      parentHelper.rotation.set(0, spec.rotY, 0);
-      parentHelper.scale.setScalar(spec.scale);
-      parentHelper.updateMatrix();
-
-      // Contact shadow, foundation plinth, core floor, glass dome canopy, airlock, doorway, mast
-      setPartMatrix(shadowsInst, dIdx, 0, 0.04, 0);
-      setPartMatrix(plinthsInst, dIdx, 0, 0.45, 0);
-      setPartMatrix(coresInst, dIdx, 0, 0.95, 0);
-      setPartMatrix(domesInst, dIdx, 0, 0.9, 0);
-      for (let rIdx = 0; rIdx < 3; rIdx++) {
-        setPartMatrix(ribsInst, dIdx * 3 + rIdx, 0, 0.9, 0, (rIdx * Math.PI) / 3);
       }
-      setPartMatrix(airlocksInst, dIdx, 0, 1.1, 4.1);
-      setPartMatrix(doorsInst, dIdx, 0, 1.05, 5.42);
-      setPartMatrix(mastsInst, dIdx, 0, 5.6, 0);
 
-      // Rotating telemetry dish stays as an individual animated pivot
-      const dishMount = new THREE.Group();
-      dishMount.position.set(spec.x, gy, spec.z);
-      dishMount.rotation.y = spec.rotY;
-      dishMount.scale.setScalar(spec.scale);
-      const dishPivot = new THREE.Group();
-      dishPivot.position.set(0, 6.65, 0);
-      const dish = new THREE.Mesh(dishGeo, hullMat);
-      dish.rotation.x = Math.PI * 0.35;
-      dishPivot.add(dish);
-      dishMount.add(dishPivot);
-      this.radarMeshes.push(dishPivot);
-      this.domeDishMounts.push(dishMount);
-      this.scene.add(dishMount);
-
-      const domeColIdx0 = this.staticColliders.length;
+      const centerY = this.groundHeightAt(0, 0);
+      const spire = buildEarthCityCenterpiece(cityAssets, this.isSoftwareGl, this.disposables);
+      spire.group.position.set(0, centerY, 0);
+      this.scene.add(spire.group);
+      this.beaconGroup = spire.group;
+      for (let s = 0; s < spire.spinParts.length; s++) {
+        this.radarMeshes.push(spire.spinParts[s]);
+      }
+      const cColIdx = this.staticColliders.length;
       this.staticColliders.push({
-        x: spec.x,
-        z: spec.z,
-        radius: 4.65 * spec.scale,
-        baseY: gy,
-        topY: gy + 5.0 * spec.scale,
-        standable: false,
-      });
-      const airlockDist = 4.1 * spec.scale;
-      const domeColIdx1 = this.staticColliders.length;
-      this.staticColliders.push({
-        x: spec.x + Math.sin(spec.rotY) * airlockDist,
-        z: spec.z + Math.cos(spec.rotY) * airlockDist,
-        radius: 1.45 * spec.scale,
-        baseY: gy,
-        topY: gy + 2.35 * spec.scale,
+        x: 0,
+        z: 0,
+        radius: spire.colliderRadius,
+        baseY: centerY,
+        topY: centerY + spire.topY,
         standable: false,
       });
       this.destructibles.push({
-        id: `biodome-${dIdx}`,
+        id: 'beacon-0',
+        kind: 'beacon',
+        x: 0,
+        y: centerY,
+        z: 0,
+        radius: spire.colliderRadius + 0.8,
+        hp: 240,
+        maxHp: 240,
+        glassBroken: false,
+        destroyed: false,
+        instanceIndex: 0,
+        colliderIndices: [cColIdx],
+      });
+      return;
+    }
+
+    const siteSpecs = this.isGasGiant
+      ? [
+          { x: -20, z: -14, scale: 1.18, rotY: 0.65 },
+          { x: 21, z: -13, scale: 1.06, rotY: -0.75 },
+          { x: -21, z: 16, scale: 0.96, rotY: 2.1 },
+          { x: 20, z: 17, scale: 1.0, rotY: -2.2 },
+          { x: Math.sin(0.35) * 94, z: Math.cos(0.35) * 94, scale: 1.16, rotY: 0.4 },
+          { x: Math.sin(0.35 + (Math.PI * 2) / 5) * 94, z: Math.cos(0.35 + (Math.PI * 2) / 5) * 94, scale: 1.08, rotY: 1.4 },
+          { x: Math.sin(0.35 + (Math.PI * 4) / 5) * 94, z: Math.cos(0.35 + (Math.PI * 4) / 5) * 94, scale: 1.12, rotY: 2.5 },
+          { x: Math.sin(0.35 + (Math.PI * 6) / 5) * 94, z: Math.cos(0.35 + (Math.PI * 6) / 5) * 94, scale: 1.04, rotY: -2.1 },
+          { x: Math.sin(0.35 + (Math.PI * 8) / 5) * 94, z: Math.cos(0.35 + (Math.PI * 8) / 5) * 94, scale: 1.1, rotY: -0.9 },
+        ]
+      : [
+          { x: -18, z: -13, scale: 1.15, rotY: 0.65 },
+          { x: 19, z: -12, scale: 1.04, rotY: -0.75 },
+          { x: -19, z: 14, scale: 0.94, rotY: 2.1 },
+          { x: 18, z: 15, scale: 0.98, rotY: -2.2 },
+          { x: -66, z: -56, scale: 1.16, rotY: 0.85 },
+          { x: 74, z: 54, scale: 1.06, rotY: -2.4 },
+          { x: -108, z: 82, scale: 1.18, rotY: 1.75 },
+          { x: 114, z: -88, scale: 1.1, rotY: -0.95 },
+          { x: 22, z: -136, scale: 1.24, rotY: 0.15 },
+          { x: -30, z: 142, scale: 1.16, rotY: 3.0 },
+          { x: -152, z: -24, scale: 1.18, rotY: 1.2 },
+          { x: 148, z: 26, scale: 1.14, rotY: -1.4 },
+        ];
+
+    if (prof.hasFloatingIslands) {
+      const fRand = mulberry32(hashString(this.planet.id + ':islands'));
+      this.floatingIslands = buildPandoraFloatingIslands(
+        prof,
+        fRand,
+        this.getWalkMaxRadius(),
+        this.disposables
+      );
+      for (let i = 0; i < this.floatingIslands.length; i++) {
+        this.scene.add(this.floatingIslands[i]);
+      }
+    }
+
+    for (let idx = 0; idx < siteSpecs.length; idx++) {
+      const spec = siteSpecs[idx];
+      const gy = this.groundHeightAt(spec.x, spec.z);
+      const site = buildAlienSanctuarySite(
+        prof.civilizationKind,
+        spec.scale,
+        shadowTex,
+        this.isSoftwareGl,
+        this.disposables,
+        this.nightGlowHandles
+      );
+      site.group.position.set(spec.x, gy, spec.z);
+      site.group.rotation.y = spec.rotY;
+      this.scene.add(site.group);
+      this.alienSiteRigs.push(site);
+      for (let s = 0; s < site.spinParts.length; s++) {
+        this.radarMeshes.push(site.spinParts[s]);
+      }
+      const colIdx = this.staticColliders.length;
+      this.staticColliders.push({
+        x: spec.x,
+        z: spec.z,
+        radius: site.colliderRadius,
+        baseY: gy,
+        topY: gy + site.topY,
+        standable: false,
+      });
+      this.destructibles.push({
+        id: `sanctuary-${idx}`,
         kind: 'biodome',
         x: spec.x,
         y: gy,
         z: spec.z,
-        radius: 4.8 * spec.scale,
-        hp: 140,
-        maxHp: 140,
+        radius: site.colliderRadius + 0.6,
+        hp: 165,
+        maxHp: 165,
         glassBroken: false,
         destroyed: false,
-        instanceIndex: dIdx,
-        colliderIndices: [domeColIdx0, domeColIdx1],
+        instanceIndex: idx,
+        colliderIndices: [colIdx],
       });
     }
 
-    const domeInstancedMeshes = [
-      shadowsInst,
-      plinthsInst,
-      coresInst,
-      domesInst,
-      ribsInst,
-      airlocksInst,
-      doorsInst,
-      mastsInst,
-    ];
-    this.domeInstMeshes = {
-      shadows: shadowsInst,
-      plinths: plinthsInst,
-      cores: coresInst,
-      domes: domesInst,
-      ribs: ribsInst,
-      airlocks: airlocksInst,
-      doors: doorsInst,
-      masts: mastsInst,
-    };
-    for (const inst of domeInstancedMeshes) {
-      const mats: THREE.Matrix4[] = [];
-      for (let k = 0; k < inst.count; k++) {
-        const m = new THREE.Matrix4();
-        inst.getMatrixAt(k, m);
-        mats.push(m);
-      }
-      this.domeInitMatrices.set(inst, mats);
-      inst.instanceMatrix.needsUpdate = true;
-      inst.computeBoundingSphere();
-      this.scene.add(inst);
-      this.disposables.push(inst);
-    }
-
-    const beaconGroup = new THREE.Group();
-    const beaconGroundY = this.groundHeightAt(0, 0);
-    beaconGroup.position.set(0, beaconGroundY, 0);
-
-    const baseGeo = new THREE.CylinderGeometry(1.7, 2.2, 0.7, 16);
-    const colGeo = new THREE.CylinderGeometry(0.32, 0.52, 5.8, 12);
-    const ringGeo = new THREE.TorusGeometry(1.25, 0.08, 12, 32);
-    const orbGeo = new THREE.OctahedronGeometry(0.58, 1);
-    this.disposables.push(baseGeo, colGeo, ringGeo, orbGeo);
-
-    const bBase = new THREE.Mesh(baseGeo, darkMetalMat);
-    bBase.position.y = 0.35;
-    bBase.castShadow = !this.isSoftwareGl;
-    const bCol = new THREE.Mesh(colGeo, hullMat);
-    bCol.position.y = 3.2;
-    bCol.castShadow = !this.isSoftwareGl;
-    const bRing = new THREE.Mesh(ringGeo, brassAccentMat);
-    bRing.position.y = 6.35;
-    bRing.rotation.x = Math.PI * 0.25;
-    const bOrb = new THREE.Mesh(orbGeo, warmGlowMat);
-    bOrb.position.y = 6.35;
-
-    beaconGroup.add(bBase, bCol, bRing, bOrb);
-    this.radarMeshes.push(bRing);
-    this.beaconGroup = beaconGroup;
-    this.scene.add(beaconGroup);
-
-    const beaconCol0 = this.staticColliders.length;
-    const beaconCol1 = beaconCol0 + 1;
-    this.staticColliders.push(
-      {
-        x: 0,
-        z: 0,
-        radius: 2.15,
-        baseY: beaconGroundY,
-        topY: beaconGroundY + 0.7,
-        standable: true,
-      },
-      {
-        x: 0,
-        z: 0,
-        radius: 0.56,
-        baseY: beaconGroundY,
-        topY: beaconGroundY + 7.2,
-        standable: false,
-      }
+    const centerGroundY = this.groundHeightAt(0, 0);
+    const center = buildAlienCenterpiece(
+      prof.civilizationKind,
+      this.isSoftwareGl,
+      this.disposables,
+      this.nightGlowHandles
     );
+    center.group.position.set(0, centerGroundY, 0);
+    this.scene.add(center.group);
+    this.beaconGroup = center.group;
+    for (let s = 0; s < center.spinParts.length; s++) {
+      this.radarMeshes.push(center.spinParts[s]);
+    }
+    const cColIdx = this.staticColliders.length;
+    this.staticColliders.push({
+      x: 0,
+      z: 0,
+      radius: center.colliderRadius,
+      baseY: centerGroundY,
+      topY: centerGroundY + center.topY,
+      standable: false,
+    });
     this.destructibles.push({
       id: 'beacon-0',
       kind: 'beacon',
       x: 0,
-      y: beaconGroundY,
+      y: centerGroundY,
       z: 0,
-      radius: 2.2,
-      hp: 120,
-      maxHp: 120,
+      radius: center.colliderRadius + 0.6,
+      hp: 175,
+      maxHp: 175,
       glassBroken: false,
       destroyed: false,
       instanceIndex: 0,
-      colliderIndices: [beaconCol0, beaconCol1],
+      colliderIndices: [cColIdx],
     });
   }
 
@@ -2156,38 +2616,156 @@ export class SurfaceWorldEngine {
       };
     }
 
-    if (this.isGasGiant) return;
-
-    // Instanced rocks / trees / ice crystals around the settlement perimeter
-    const count = 64;
+    const flora = this.ecosystemProfile.floraStyle;
+    const isTreeLike =
+      flora === 'terran-trees' ||
+      flora === 'pandora-trees' ||
+      flora === 'abyssal-coral' ||
+      flora === 'sulfur-fungi';
+    const isCrystal =
+      flora === 'crystal-spires' ||
+      flora === 'glacial-spires' ||
+      flora === 'forerunner-pylons' ||
+      flora === 'bespin-spires' ||
+      isIce;
+    const count = this.isGasGiant ? 96 : 360;
     const dummy = new THREE.Object3D();
-    const cA = new THREE.Color(isLush ? '#2f6e3e' : isIce ? '#9ad0f5' : this.planet.palette[0]);
-    const cB = new THREE.Color(isLush ? '#588c46' : isIce ? '#d9f0ff' : this.planet.palette[1]);
+    const cA = new THREE.Color(
+      flora === 'terran-trees'
+        ? '#2f6e3e'
+        : flora === 'pandora-trees'
+          ? '#d946ef'
+          : flora === 'abyssal-coral'
+            ? '#06b6d4'
+            : flora === 'sulfur-fungi'
+              ? '#eab308'
+              : flora === 'crystal-spires'
+                ? '#a855f7'
+                : flora === 'glacial-spires'
+                  ? '#bae6fd'
+                  : flora === 'forerunner-pylons'
+                    ? '#475569'
+                    : flora === 'bespin-spires'
+                      ? '#f8fafc'
+                      : flora === 'magma-vents'
+                        ? '#ea580c'
+                        : isIce
+                          ? '#9ad0f5'
+                          : this.planet.palette[0]
+    );
+    const cB = new THREE.Color(
+      flora === 'terran-trees'
+        ? '#588c46'
+        : flora === 'pandora-trees'
+          ? '#38bdf8'
+          : flora === 'abyssal-coral'
+            ? '#c084fc'
+            : flora === 'sulfur-fungi'
+              ? '#f97316'
+              : flora === 'crystal-spires'
+                ? '#fde047'
+                : flora === 'glacial-spires'
+                  ? '#38bdf8'
+                  : flora === 'forerunner-pylons'
+                    ? '#eab308'
+                    : flora === 'bespin-spires'
+                      ? '#f59e0b'
+                      : flora === 'magma-vents'
+                        ? '#292524'
+                        : isIce
+                          ? '#d9f0ff'
+                          : this.planet.palette[1]
+    );
     const tmpCol = new THREE.Color();
 
-    if (isLush) {
-      // Composite instanced trees (trunks + layered canopies)
-      const trunkGeo = new THREE.CylinderGeometry(0.16, 0.26, 2.2, 8);
-      trunkGeo.translate(0, 1.1, 0);
-      const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5c4028, roughness: 0.92 });
-      const canopyGeo = new THREE.ConeGeometry(1.45, 3.2, 9);
-      canopyGeo.translate(0, 3.2, 0);
-      const canopyMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82 });
+    const pickPropXY = (): { x: number; z: number } => {
+      if (this.isGasGiant) {
+        if (rand() < 0.65) {
+          const ang = rand() * Math.PI * 2;
+          const d = 22 + Math.sqrt(rand()) * 32;
+          return { x: Math.cos(ang) * d, z: Math.sin(ang) * d };
+        }
+        const padIdx = Math.floor(rand() * 5);
+        const padAng = (padIdx / 5) * Math.PI * 2 + 0.35;
+        const localAng = rand() * Math.PI * 2;
+        const localD = 7 + rand() * 14;
+        return {
+          x: Math.sin(padAng) * 94 + Math.cos(localAng) * localD,
+          z: Math.cos(padAng) * 94 + Math.sin(localAng) * localD,
+        };
+      }
+      if (this.ecosystemProfile.hasHumanCity) {
+        if (rand() < 0.16) {
+          const corner = Math.floor(rand() * 4);
+          const cx = corner % 2 === 0 ? -48 : 48;
+          const cz = corner < 2 ? -48 : 48;
+          return {
+            x: cx + (rand() - 0.5) * 16 + (cx < 0 ? -12 : 12),
+            z: cz + (rand() - 0.5) * 16 + (cz < 0 ? -12 : 12),
+          };
+        }
+        const angle = rand() * Math.PI * 2;
+        const dist = 96 + Math.sqrt(rand()) * 176;
+        return { x: Math.cos(angle) * dist, z: Math.sin(angle) * dist };
+      }
+      const angle = rand() * Math.PI * 2;
+      const dist = 21 + Math.sqrt(rand()) * 252;
+      return { x: Math.cos(angle) * dist, z: Math.sin(angle) * dist };
+    };
+
+    if (isTreeLike) {
+      const isAlienFlora = flora !== 'terran-trees';
+      const trunkGeo = new THREE.CylinderGeometry(
+        isAlienFlora ? 0.22 : 0.16,
+        isAlienFlora ? 0.42 : 0.26,
+        isAlienFlora ? 3.8 : 2.4,
+        8
+      );
+      trunkGeo.translate(0, isAlienFlora ? 1.9 : 1.2, 0);
+      const trunkMat = new THREE.MeshStandardMaterial({
+        color:
+          flora === 'terran-trees'
+            ? 0x5c4028
+            : flora === 'sulfur-fungi'
+              ? 0x451a03
+              : this.ecosystemProfile.inhabitantSkinHex,
+        emissive: isAlienFlora ? this.ecosystemProfile.inhabitantGlowHex : 0x000000,
+        emissiveIntensity: isAlienFlora ? 0.18 : 0,
+        roughness: 0.86,
+      });
+      const canopyGeo =
+        flora === 'terran-trees'
+          ? new THREE.ConeGeometry(1.55, 3.6, 9)
+          : flora === 'abyssal-coral'
+            ? new THREE.ConeGeometry(2.4, 3.2, 7)
+            : new THREE.SphereGeometry(2.35, 10, 7, 0, Math.PI * 2, 0, Math.PI * 0.56);
+      if (flora === 'terran-trees') {
+        canopyGeo.translate(0, 3.5, 0);
+      } else if (flora === 'abyssal-coral') {
+        canopyGeo.rotateX(Math.PI);
+        canopyGeo.translate(0, 4.4, 0);
+      } else {
+        canopyGeo.scale(1, 0.58, 1);
+        canopyGeo.translate(0, 3.7, 0);
+      }
+      const canopyMat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        emissive: isAlienFlora ? this.ecosystemProfile.inhabitantGlowHex : 0x000000,
+        emissiveIntensity: isAlienFlora ? 0.52 : 0,
+        roughness: isAlienFlora ? 0.45 : 0.82,
+      });
 
       const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, count);
       const canopies = new THREE.InstancedMesh(canopyGeo, canopyMat, count);
 
       for (let i = 0; i < count; i++) {
-        const angle = rand() * Math.PI * 2;
-        const dist = 21 + rand() * 58;
-        const x = Math.cos(angle) * dist;
-        const z = Math.sin(angle) * dist;
+        const { x, z } = pickPropXY();
         const y = this.groundHeightAt(x, z);
-        const s = 0.82 + rand() * 0.55;
+        const s = (isAlienFlora ? 0.95 : 0.85) + rand() * 0.95;
 
         dummy.position.set(x, y, z);
         dummy.rotation.set(0, rand() * Math.PI * 2, 0);
-        const sy = s * (0.9 + rand() * 0.25);
+        const sy = s * (0.9 + rand() * 0.45);
         dummy.scale.set(s, sy, s);
         dummy.updateMatrix();
         trunks.setMatrixAt(i, dummy.matrix);
@@ -2199,9 +2777,9 @@ export class SurfaceWorldEngine {
         this.staticColliders.push({
           x,
           z,
-          radius: 0.34 * s,
+          radius: 0.42 * s,
           baseY: y,
-          topY: y + 4.8 * sy,
+          topY: y + 5.8 * sy,
           standable: false,
         });
         this.destructibles.push({
@@ -2210,7 +2788,7 @@ export class SurfaceWorldEngine {
           x,
           y,
           z,
-          radius: 1.35 * s,
+          radius: 1.55 * s,
           hp: 45,
           maxHp: 45,
           glassBroken: false,
@@ -2241,31 +2819,33 @@ export class SurfaceWorldEngine {
       this.scene.add(trunks, canopies);
       this.disposables.push(trunks, canopies, trunkGeo, trunkMat, canopyGeo, canopyMat);
     } else {
-      const propGeo = isIce
-        ? new THREE.ConeGeometry(0.75, 3.4, 6)
-        : new THREE.DodecahedronGeometry(1.0, 0);
-      if (isIce) propGeo.translate(0, 1.7, 0);
-      else propGeo.translate(0, 0.45, 0);
+      const propGeo = isCrystal
+        ? new THREE.ConeGeometry(0.92, 5.2, 6)
+        : flora === 'magma-vents'
+          ? new THREE.CylinderGeometry(0.45, 1.35, 3.6, 7)
+          : new THREE.DodecahedronGeometry(1.25, 0);
+      if (isCrystal) propGeo.translate(0, 2.6, 0);
+      else if (flora === 'magma-vents') propGeo.translate(0, 1.8, 0);
+      else propGeo.translate(0, 0.55, 0);
 
       const propMat = new THREE.MeshStandardMaterial({
         color: 0xffffff,
-        roughness: isIce ? 0.28 : 0.9,
-        metalness: isIce ? 0.15 : 0.08,
+        emissive: isCrystal || flora === 'magma-vents' ? this.ecosystemProfile.inhabitantGlowHex : 0x000000,
+        emissiveIntensity: isCrystal ? 0.45 : flora === 'magma-vents' ? 0.38 : 0,
+        roughness: isCrystal ? 0.24 : 0.88,
+        metalness: isCrystal ? 0.22 : 0.08,
         flatShading: true,
       });
       const mesh = new THREE.InstancedMesh(propGeo, propMat, count);
 
       for (let i = 0; i < count; i++) {
-        const angle = rand() * Math.PI * 2;
-        const dist = 20 + rand() * 62;
-        const x = Math.cos(angle) * dist;
-        const z = Math.sin(angle) * dist;
+        const { x, z } = pickPropXY();
         const y = this.groundHeightAt(x, z);
-        const s = 0.65 + rand() * 1.45;
-        const sy = s * (0.7 + rand() * 0.8);
+        const s = 0.72 + rand() * 1.85;
+        const sy = s * (0.75 + rand() * 0.95);
 
         dummy.position.set(x, y, z);
-        dummy.rotation.set((rand() - 0.5) * 0.3, rand() * Math.PI * 2, (rand() - 0.5) * 0.3);
+        dummy.rotation.set((rand() - 0.5) * 0.32, rand() * Math.PI * 2, (rand() - 0.5) * 0.32);
         dummy.scale.set(s, sy, s);
         dummy.updateMatrix();
         mesh.setMatrixAt(i, dummy.matrix);
@@ -2276,20 +2856,20 @@ export class SurfaceWorldEngine {
         this.staticColliders.push({
           x,
           z,
-          radius: (isIce ? 0.72 : 0.85) * s,
+          radius: (isCrystal ? 0.86 : 1.0) * s,
           baseY: y,
-          topY: y + (isIce ? 3.2 : 1.15) * sy,
-          standable: !isIce,
+          topY: y + (isCrystal ? 4.8 : 1.8) * sy,
+          standable: !isCrystal,
         });
         this.destructibles.push({
-          id: `${isIce ? 'crystal' : 'boulder'}-${i}`,
-          kind: isIce ? 'crystal' : 'boulder',
+          id: `${isCrystal ? 'crystal' : 'boulder'}-${i}`,
+          kind: isCrystal ? 'crystal' : 'boulder',
           x,
           y,
           z,
-          radius: (isIce ? 0.9 : 1.05) * s,
-          hp: 45,
-          maxHp: 45,
+          radius: (isCrystal ? 1.05 : 1.25) * s,
+          hp: 50,
+          maxHp: 50,
           glassBroken: false,
           destroyed: false,
           instanceIndex: i,
@@ -2312,24 +2892,184 @@ export class SurfaceWorldEngine {
       this.scene.add(mesh);
       this.disposables.push(mesh, propGeo, propMat);
     }
+
+    const subCount = this.isGasGiant ? 48 : 220;
+    const subGeo =
+      flora === 'terran-trees' || flora === 'pandora-trees'
+        ? new THREE.DodecahedronGeometry(0.72, 1)
+        : flora === 'abyssal-coral' || flora === 'sulfur-fungi'
+          ? new THREE.CylinderGeometry(0.32, 0.68, 1.15, 7)
+          : new THREE.OctahedronGeometry(0.85, 0);
+    subGeo.translate(0, 0.42, 0);
+    const subGlowing =
+      flora === 'pandora-trees' ||
+      flora === 'abyssal-coral' ||
+      flora === 'crystal-spires' ||
+      flora === 'sulfur-fungi' ||
+      flora === 'magma-vents';
+    const subMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      emissive: subGlowing ? this.ecosystemProfile.inhabitantGlowHex : 0x000000,
+      emissiveIntensity: subGlowing ? 0.38 : 0,
+      roughness: 0.78,
+      flatShading: true,
+    });
+    if (subGlowing) {
+      this.nightGlowHandles.push({
+        material: subMat,
+        dayIntensity: 0.25,
+        nightIntensity: 1.55,
+      });
+    }
+    const subMesh = new THREE.InstancedMesh(subGeo, subMat, subCount);
+    for (let i = 0; i < subCount; i++) {
+      const { x, z } = pickPropXY();
+      const y = this.groundHeightAt(x, z);
+      const s = 0.55 + rand() * 1.4;
+      dummy.position.set(x, y, z);
+      dummy.rotation.set((rand() - 0.5) * 0.28, rand() * Math.PI * 2, (rand() - 0.5) * 0.28);
+      dummy.scale.set(s, s * (0.65 + rand() * 0.9), s);
+      dummy.updateMatrix();
+      subMesh.setMatrixAt(i, dummy.matrix);
+      tmpCol.copy(cB).lerp(cA, rand());
+      subMesh.setColorAt(i, tmpCol);
+    }
+    subMesh.instanceMatrix.needsUpdate = true;
+    if (subMesh.instanceColor) subMesh.instanceColor.needsUpdate = true;
+    subMesh.computeBoundingSphere();
+    this.scene.add(subMesh);
+    this.disposables.push(subMesh, subGeo, subMat);
   }
 
-  /**
-   * Builds 18 composite animated people with procedural fabric/EVA suit, face, visor, and pack textures.
-   */
   private buildPeople(
     rand: () => number,
     needsEvaSuit: boolean,
     shadowTex: THREE.CanvasTexture,
     maxAnisotropy: number
   ): void {
+    const prof = this.ecosystemProfile;
+    this.speechBubbleMats = buildSpeechBubbleMaterials(
+      getNpcChatterLines(prof.inhabitantKind),
+      prof.inhabitantGlowHex,
+      this.disposables
+    );
+
+    const proxyGeo = new THREE.CylinderGeometry(0.45, 0.45, 1.9, 8);
+    const proxyMat = new THREE.MeshBasicMaterial({ visible: false });
+    const iceBlockGeo = new THREE.BoxGeometry(0.76, 1.82, 0.68);
+    const iceBlockMat = new THREE.MeshStandardMaterial({
+      color: 0x67e8f9,
+      emissive: 0x06b6d4,
+      emissiveIntensity: 0.45,
+      roughness: 0.14,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
+    });
+    this.disposables.push(proxyGeo, proxyMat, iceBlockGeo, iceBlockMat);
+
+    const count = 24;
+    const placeInhabitant = (idx: number): { px: number; pz: number; py: number; spawnPos: THREE.Vector2 } => {
+      let px = 0;
+      let pz = 6;
+      const inOuter = idx >= 12;
+      for (let attempt = 0; attempt < 18; attempt++) {
+        const angle = (idx / count) * Math.PI * 2 + rand() * 0.7;
+        const radius = inOuter
+          ? (this.isGasGiant ? 22 + rand() * 34 : 30 + rand() * 98)
+          : 5.5 + rand() * 20.0;
+        const cx = Math.cos(angle) * radius;
+        const cz = Math.sin(angle) * radius;
+        if (isSurfacePointClear(cx, cz, COLONIST_RADIUS + 0.25, this.staticColliders)) {
+          px = cx;
+          pz = cz;
+          break;
+        }
+      }
+      const spawnPos = new THREE.Vector2(px, pz);
+      resolveAgent2DCollisions(spawnPos, COLONIST_RADIUS, this.staticColliders);
+      px = spawnPos.x;
+      pz = spawnPos.y;
+      const py = this.groundHeightAt(px, pz);
+      return { px, pz, py, spawnPos };
+    };
+
+    if (!prof.hasHumanColony && prof.inhabitantKind !== 'human') {
+      for (let i = 0; i < count; i++) {
+        const rig = buildAlienInhabitantRig(
+          prof,
+          i,
+          shadowTex,
+          iceBlockGeo,
+          iceBlockMat,
+          proxyGeo,
+          proxyMat,
+          this.isSoftwareGl,
+          this.disposables
+        );
+        const { px, pz, py, spawnPos } = placeInhabitant(i);
+        rig.root.position.set(px, py, pz);
+        this.personProxies.push(rig.proxy);
+
+        const chatBubble = new THREE.Sprite(this.speechBubbleMats[i % this.speechBubbleMats.length]);
+        chatBubble.position.set(0, 2.38, 0);
+        chatBubble.scale.set(2.15, 0.54, 1);
+        chatBubble.visible = false;
+        rig.root.add(chatBubble);
+
+        this.scene.add(rig.root);
+
+        const meta = getAlienInhabitantMeta(prof.inhabitantKind, i, this.planet.name);
+        const initYaw = rand() * Math.PI * 2;
+        const target = this.pickClearStrollTarget(rand);
+        this.people.push({
+          info: { id: `alien-kin-${i}`, name: meta.name, role: meta.role, quote: meta.quote },
+          root: rig.root,
+          bodyPivot: rig.bodyPivot,
+          shadow: rig.shadow,
+          iceBlock: rig.iceBlock,
+          torsoMat: rig.torsoMat,
+          leftLegPivot: rig.leftLegPivot,
+          rightLegPivot: rig.rightLegPivot,
+          leftArmPivot: rig.leftArmPivot,
+          rightArmPivot: rig.rightArmPivot,
+          headGroup: rig.headGroup,
+          pos: spawnPos,
+          target,
+          speed: 1.25 + rand() * 0.72,
+          pauseTimer: rand() * 2.6,
+          walkPhase: rand() * Math.PI * 2,
+          waveTimer: 0,
+          facingYaw: initYaw,
+          bumpCooldown: 0,
+          burnPuffAccum: 0,
+          chatTimer: 0,
+          chatPartnerIdx: -1,
+          chatCooldown: 0,
+          chatBubble,
+          physics: createNpcPhysicsState(px, py, pz, initYaw),
+          combat: createColonistCombatState(100),
+        });
+
+        this.personColliders.push({
+          x: px,
+          z: pz,
+          radius: COLONIST_RADIUS,
+          baseY: py,
+          topY: py + 1.85,
+          standable: false,
+        });
+      }
+      return;
+    }
+
     const suitColors = needsEvaSuit
       ? ['#eef2f7', '#e8edf5', '#f59e0b', '#38bdf8', '#d97706']
       : ['#2563eb', '#0d9488', '#d97706', '#e11d48', '#4f46e5', '#15803d', '#b45309'];
     const skinTones = ['#f2c9a8', '#d9a47e', '#b57b52', '#7a4b31', '#e8b994'];
     const pantsColor = needsEvaSuit ? '#cbd5e1' : '#1e293b';
 
-    // Shared geometries across all colonists (thetaStart = PI and phiStart = -PI/2 align UV u=0.5 on +Z front)
     const torsoGeo = new THREE.CylinderGeometry(0.21, 0.18, 0.58, 16, 1, false, Math.PI, Math.PI * 2);
     const packGeo = new THREE.BoxGeometry(0.28, 0.38, 0.16);
     const headGeo = new THREE.SphereGeometry(0.16, 20, 16, -Math.PI * 0.5, Math.PI * 2);
@@ -2348,7 +3088,6 @@ export class SurfaceWorldEngine {
     const bootGeo = new THREE.BoxGeometry(0.12, 0.1, 0.22);
     const shadowGeo = new THREE.PlaneGeometry(0.95, 0.95);
     shadowGeo.rotateX(-Math.PI / 2);
-    const proxyGeo = new THREE.CylinderGeometry(0.45, 0.45, 1.9, 8);
     this.disposables.push(
       torsoGeo,
       packGeo,
@@ -2358,8 +3097,7 @@ export class SurfaceWorldEngine {
       limbGeo,
       gloveGeo,
       bootGeo,
-      shadowGeo,
-      proxyGeo
+      shadowGeo
     );
 
     const pantsTex = createPantsTexture(pantsColor, needsEvaSuit, maxAnisotropy);
@@ -2399,10 +3137,8 @@ export class SurfaceWorldEngine {
       depthWrite: false,
       opacity: 0.48,
     });
-    const proxyMat = new THREE.MeshBasicMaterial({ visible: false });
-    this.disposables.push(pantsMat, bootMat, visorMat, packMat, shadowMat, proxyMat);
+    this.disposables.push(pantsMat, bootMat, visorMat, packMat, shadowMat);
 
-    // Pre-generate textured suit & face material sets (5 suits + 5 faces)
     const suitMaterials = suitColors.map((hex) => {
       const { map, bumpMap } = createSuitTextures(hex, needsEvaSuit, maxAnisotropy);
       const sleeveMat = new THREE.MeshStandardMaterial({
@@ -2440,38 +3176,23 @@ export class SurfaceWorldEngine {
     const hairMaterials = [0x2b1f18, 0x593a24, 0x1a1c24].map(
       (color) => new THREE.MeshStandardMaterial({ color, roughness: 0.85 })
     );
-    const iceBlockGeo = new THREE.BoxGeometry(0.76, 1.82, 0.68);
-    const iceBlockMat = new THREE.MeshStandardMaterial({
-      color: 0x67e8f9,
-      emissive: 0x06b6d4,
-      emissiveIntensity: 0.45,
-      roughness: 0.14,
-      metalness: 0.1,
-      transparent: true,
-      opacity: 0.48,
-      depthWrite: false,
-    });
-    this.disposables.push(hairGeo, ...hairMaterials, iceBlockGeo, iceBlockMat);
+    this.disposables.push(hairGeo, ...hairMaterials);
 
-    const count = 12;
     for (let i = 0; i < count; i++) {
       const root = new THREE.Group();
       const suitSet = suitMaterials[i % suitMaterials.length];
       const skinSet = skinMaterials[i % skinMaterials.length];
 
-      // Contact shadow stays flat on ground beneath standing or airborne ragdoll
       const shadow = new THREE.Mesh(shadowGeo, shadowMat.clone());
       shadow.position.y = 0.03;
       this.disposables.push(shadow.material as THREE.Material);
       root.add(shadow);
 
-      // Center-of-mass body pivot (y = 0.85) so bump leans & ragdoll tumbles rotate cleanly around hips
       const BODY_CENTER_Y = 0.85;
       const bodyPivot = new THREE.Group();
       bodyPivot.position.y = BODY_CENTER_Y;
       root.add(bodyPivot);
 
-      // Translucent Cryo ice casing (visible when frozen by Cryo Ray)
       const iceBlock = new THREE.Mesh(iceBlockGeo, iceBlockMat);
       iceBlock.position.y = 0.08;
       iceBlock.visible = false;
@@ -2484,12 +3205,12 @@ export class SurfaceWorldEngine {
       torso.castShadow = !this.isSoftwareGl;
       bodyPivot.add(torso);
 
-      // Life-support pack / field pack
-      const pack = new THREE.Mesh(packGeo, packMat);
-      pack.position.set(0, 0.98 - BODY_CENTER_Y, -0.19);
-      bodyPivot.add(pack);
+      if (needsEvaSuit) {
+        const pack = new THREE.Mesh(packGeo, packMat);
+        pack.position.set(0, 0.98 - BODY_CENTER_Y, -0.19);
+        bodyPivot.add(pack);
+      }
 
-      // Head + Helmet/Visor or Hair cap
       const headGroup = new THREE.Group();
       headGroup.position.set(0, 1.44 - BODY_CENTER_Y, 0);
       if (needsEvaSuit) {
@@ -2508,7 +3229,6 @@ export class SurfaceWorldEngine {
       }
       bodyPivot.add(headGroup);
 
-      // Left & Right Arms + Gloves/Hands pivoted at shoulders
       const leftArmPivot = new THREE.Group();
       leftArmPivot.position.set(-0.27, 1.18 - BODY_CENTER_Y, 0);
       const lArm = new THREE.Mesh(limbGeo, suitSet.sleeveMat);
@@ -2527,7 +3247,6 @@ export class SurfaceWorldEngine {
       rightArmPivot.add(rArm, rHand);
       bodyPivot.add(rightArmPivot);
 
-      // Left & Right Legs + Boots pivoted at hips
       const leftLegPivot = new THREE.Group();
       leftLegPivot.position.set(-0.1, 0.64 - BODY_CENTER_Y, 0);
       const lLeg = new THREE.Mesh(limbGeo, pantsMat);
@@ -2546,25 +3265,7 @@ export class SurfaceWorldEngine {
       rightLegPivot.add(rLeg, rBoot);
       bodyPivot.add(rightLegPivot);
 
-      // Place person inside settlement zone, guaranteed clear of structures
-      let px = 0;
-      let pz = 6;
-      for (let attempt = 0; attempt < 16; attempt++) {
-        const angle = (i / count) * Math.PI * 2 + rand() * 0.7;
-        const radius = 3.8 + rand() * 13.5;
-        const cx = Math.cos(angle) * radius;
-        const cz = Math.sin(angle) * radius;
-        if (isSurfacePointClear(cx, cz, COLONIST_RADIUS + 0.25, this.staticColliders)) {
-          px = cx;
-          pz = cz;
-          break;
-        }
-      }
-      const spawnPos = new THREE.Vector2(px, pz);
-      resolveAgent2DCollisions(spawnPos, COLONIST_RADIUS, this.staticColliders);
-      px = spawnPos.x;
-      pz = spawnPos.y;
-      const py = this.groundHeightAt(px, pz);
+      const { px, pz, py, spawnPos } = placeInhabitant(i);
       root.position.set(px, py, pz);
 
       const info: SurfacePersonInfo = {
@@ -2574,13 +3275,18 @@ export class SurfaceWorldEngine {
         quote: buildColonistQuote(this.planet, this.star, i),
       };
 
-      // Tap proxy on Layer 1
       const proxy = new THREE.Mesh(proxyGeo, proxyMat);
       proxy.position.y = 0.95 - BODY_CENTER_Y;
       proxy.layers.set(1);
       proxy.userData = { personIndex: i };
       bodyPivot.add(proxy);
       this.personProxies.push(proxy);
+
+      const chatBubble = new THREE.Sprite(this.speechBubbleMats[i % this.speechBubbleMats.length]);
+      chatBubble.position.set(0, 2.18, 0);
+      chatBubble.scale.set(2.05, 0.52, 1);
+      chatBubble.visible = false;
+      root.add(chatBubble);
 
       this.scene.add(root);
 
@@ -2607,6 +3313,10 @@ export class SurfaceWorldEngine {
         facingYaw: initYaw,
         bumpCooldown: 0,
         burnPuffAccum: 0,
+        chatTimer: 0,
+        chatPartnerIdx: -1,
+        chatCooldown: 0,
+        chatBubble,
         physics: createNpcPhysicsState(px, py, pz, initYaw),
         combat: createColonistCombatState(100),
       });
@@ -2623,9 +3333,10 @@ export class SurfaceWorldEngine {
   }
 
   private pickClearStrollTarget(rng: () => number = Math.random): THREE.Vector2 {
+    const span = this.isGasGiant ? 46 : 72;
     for (let attempt = 0; attempt < 12; attempt++) {
       const a = rng() * Math.PI * 2;
-      const r = 3.4 + rng() * 16.5;
+      const r = 4.0 + Math.sqrt(rng()) * span;
       const tx = Math.cos(a) * r;
       const tz = Math.sin(a) * r;
       if (isSurfacePointClear(tx, tz, COLONIST_RADIUS + 0.35, this.staticColliders)) {
@@ -2635,11 +3346,318 @@ export class SurfaceWorldEngine {
     return new THREE.Vector2(0, 8.5);
   }
 
+  private buildLivingEcosystem(rand: () => number): void {
+    const prof = this.ecosystemProfile;
+    const maxR = this.getWalkMaxRadius();
+
+    const speciesList: WildlifeSpeciesSpec[] = [
+      {
+        speciesId: prof.speciesId,
+        speciesName: prof.speciesName,
+        ichorColorHex: prof.ichorColorHex,
+        bodyColorHex: prof.bodyColorHex,
+        accentColorHex: prof.accentColorHex,
+        flying: prof.flying,
+        hostile: prof.hostile,
+        creatureCount: prof.creatureCount,
+        maxHp: prof.maxHp,
+        speed: prof.speed,
+        scale: prof.scale,
+      },
+      prof.secondarySpecies,
+    ];
+
+    let creatureId = 0;
+    for (let sIdx = 0; sIdx < speciesList.length; sIdx++) {
+      const sp = speciesList[sIdx];
+      for (let i = 0; i < sp.creatureCount; i++) {
+        const ang = (i / Math.max(1, sp.creatureCount)) * Math.PI * 2 + rand() * 0.65;
+        const minD =
+          sp.speciesId === 'dune-sandworm'
+            ? 84
+            : prof.hasHumanCity && !sp.flying
+              ? 92
+              : this.isGasGiant
+                ? 28
+                : 34;
+        const dist = minD + rand() * Math.max(24, maxR * 0.72 - minD);
+        const cx = Math.cos(ang) * dist;
+        const cz = Math.sin(ang) * dist;
+        const st = createAlienCreatureState(
+          creatureId++,
+          cx,
+          cz,
+          sp.speciesId,
+          sp.hostile,
+          sp.flying,
+          sp.maxHp,
+          sp.speed,
+          sp.ichorColorHex
+        );
+        const rig = buildAlienCreatureMesh(sp, this.disposables);
+        const gy = sp.flying ? st.hoverAlt : this.groundHeightAt(cx, cz);
+        st.y = gy;
+        rig.root.position.set(cx, gy, cz);
+        this.scene.add(rig.root);
+        this.alienEntities.push({ state: st, rig });
+      }
+    }
+
+    const pal = getSettlementPalette(prof.settlementTheme);
+    for (let i = 0; i < prof.roverCount; i++) {
+      const orbitR = prof.hasHumanCity ? 86 - (i % 2) * 38 : 44 + i * 24;
+      const st = createColonyRoverState(
+        i,
+        orbitR,
+        (i / Math.max(1, prof.roverCount)) * Math.PI * 2 + 0.3,
+        180
+      );
+      const rig = buildColonyRoverMesh(pal.accentHex, this.disposables);
+      const gy = this.groundHeightAt(st.x, st.z);
+      st.y = gy;
+      rig.root.position.set(st.x, gy, st.z);
+      this.scene.add(rig.root);
+      this.roverEntities.push({ state: st, rig });
+    }
+  }
+
+  private damagePlayer(amount: number, sourceId: string, causeLabel: string): void {
+    const res = applyPlayerDamage(this.playerSurvival, amount, sourceId, causeLabel);
+    if (!res.applied) return;
+    this.cameraTrauma = Math.min(1, this.cameraTrauma + Math.min(0.85, 0.24 + amount / 90));
+    if (res.diedNow) {
+      this.setSniperScoped(false);
+      this.isMouseFiring = false;
+      this.isButtonFiring = false;
+      this.isKeyFiring = false;
+      playWeaponSfx('player-death');
+    } else {
+      playWeaponSfx('player-hurt');
+    }
+    this.emitPlayerSurvival(true);
+  }
+
+  private emitPlayerSurvival(force = false): void {
+    const now = performance.now();
+    if (!force && now - this.lastSurvivalPushMs < 110) return;
+    this.lastSurvivalPushMs = now;
+    this.callbacks.onPlayerSurvivalChange?.({
+      hp: this.playerSurvival.hp,
+      maxHp: this.playerSurvival.maxHp,
+      alive: this.playerSurvival.alive,
+      respawnTimer: this.playerSurvival.respawnTimer,
+      hitFlash: this.playerSurvival.hitFlash,
+      deathCause: this.playerSurvival.deathCause,
+    });
+  }
+
+  public setSniperScoped(scoped: boolean): void {
+    const next = scoped && this.activeWeapon === 'sniper-rifle' && this.playerSurvival.alive;
+    if (next === this.sniperScoped) return;
+    this.sniperScoped = next;
+    if (next) {
+      this.sniperZoomLevel = Math.max(2, Math.min(24, this.sniperZoomLevel || 4));
+    }
+    this.weaponViewmodel?.setAdsHidden(next);
+    this.emitSniperScopeHud(true);
+  }
+
+  public toggleSniperScope(): void {
+    this.setSniperScoped(!this.sniperScoped);
+  }
+
+  public adjustSniperZoom(deltaSteps: number): void {
+    if (this.activeWeapon !== 'sniper-rifle' || !this.playerSurvival.alive) return;
+    if (!this.sniperScoped) {
+      if (deltaSteps > 0) {
+        this.sniperZoomLevel = 4;
+        this.setSniperScoped(true);
+      }
+      return;
+    }
+    const nextZoom = stepSniperZoomLevel(this.sniperZoomLevel, deltaSteps);
+    if (nextZoom !== this.sniperZoomLevel) {
+      this.sniperZoomLevel = nextZoom;
+      playWeaponSfx('ui-click');
+      this.emitSniperScopeHud(true);
+    }
+  }
+
+  private emitSniperScopeHud(force = false): void {
+    const now = performance.now();
+    if (!force && now - this.lastScopePushMs < 110) return;
+    this.lastScopePushMs = now;
+    if (!this.sniperScoped) {
+      this.callbacks.onSniperScopeChange?.({
+        active: false,
+        zoomLevel: this.sniperZoomLevel,
+        rangeMeters: 0,
+        gravityG: this.planet.surfaceGravityG,
+        windSpeed: 0,
+        windDeg: 0,
+        dropMeters: 0,
+        driftMeters: 0,
+      });
+      return;
+    }
+    this.camera.getWorldDirection(_camForward).normalize();
+    const ray = this.castSurfaceShotRay(this.camera.position, _camForward, 420);
+    const rangeMeters = Math.round(ray.dist);
+    const env = getPlanetBallisticEnv(
+      this.planet.id,
+      this.planet.surfaceStyle,
+      this.planet.surfaceGravityG,
+      this.elapsedTime
+    );
+    const comp = computeSniperScopeCompensation(rangeMeters, 250, env);
+    this.callbacks.onSniperScopeChange?.({
+      active: true,
+      zoomLevel: this.sniperZoomLevel,
+      rangeMeters,
+      gravityG: this.planet.surfaceGravityG,
+      windSpeed: Number(env.windSpeed.toFixed(1)),
+      windDeg: Math.round(env.windDeg),
+      dropMeters: Number(comp.dropMeters.toFixed(2)),
+      driftMeters: Number(comp.driftMeters.toFixed(2)),
+    });
+  }
+
+  private updateLivingEcosystem(deltaSec: number): void {
+    const dt = Math.min(deltaSec, 0.05);
+    const maxR = this.getWalkMaxRadius();
+    if (this.colonyAlertSec > 0) {
+      this.colonyAlertSec = Math.max(0, this.colonyAlertSec - dt);
+    }
+
+    for (let i = 0; i < this.floatingIslands.length; i++) {
+      const isl = this.floatingIslands[i];
+      isl.position.y += Math.sin(this.elapsedTime * 0.65 + i * 1.3) * 0.012;
+      isl.rotation.y += dt * 0.025 * (i % 2 === 0 ? 1 : -1);
+    }
+
+    const prof = this.ecosystemProfile;
+    for (let i = 0; i < this.alienEntities.length; i++) {
+      const a = this.alienEntities[i];
+      const st = a.state;
+      if (!st.alive) continue;
+      const res = stepAlienCreature(
+        st,
+        dt,
+        this.playerPos.x,
+        this.playerPos.z,
+        this.playerSurvival.alive,
+        this.lastThreatX,
+        this.lastThreatZ,
+        this.colonyAlertSec > 0,
+        maxR
+      );
+      if (!st.flying) {
+        const hop =
+          st.speciesId === 'spore-hopper'
+            ? Math.abs(Math.sin(st.animPhase * 1.1)) * 1.45
+            : st.speciesId === 'dune-sandworm'
+              ? Math.sin(st.animPhase * 0.7) * 0.85
+              : 0;
+        st.y = this.groundHeightAt(st.x, st.z) + hop;
+      }
+      a.rig.root.position.set(st.x, st.y, st.z);
+      a.rig.root.rotation.y = st.heading;
+      const swing = Math.sin(st.animPhase) * (st.flying ? 0.55 : 0.45);
+      for (let k = 0; k < a.rig.leftLimbs.length; k++) {
+        if (st.speciesId === 'solar-wisp') {
+          a.rig.leftLimbs[k].rotation.y += dt * 3.5;
+          if (a.rig.rightLimbs[k]) a.rig.rightLimbs[k].rotation.z += dt * 4.2;
+        } else if (st.speciesId === 'sky-jelly') {
+          a.rig.leftLimbs[k].rotation.x = swing * 0.45;
+          if (a.rig.rightLimbs[k]) a.rig.rightLimbs[k].rotation.x = -swing * 0.45;
+        } else if (st.flying) {
+          a.rig.leftLimbs[k].rotation.z = swing;
+          if (a.rig.rightLimbs[k]) a.rig.rightLimbs[k].rotation.z = -swing;
+        } else {
+          const sign = k % 2 === 0 ? 1 : -1;
+          a.rig.leftLimbs[k].rotation.x = swing * sign;
+          if (a.rig.rightLimbs[k]) a.rig.rightLimbs[k].rotation.x = -swing * sign;
+        }
+      }
+      if (a.rig.tailSegments && a.rig.tailSegments.length > 0) {
+        for (let s = 0; s < a.rig.tailSegments.length; s++) {
+          const seg = a.rig.tailSegments[s];
+          const wave = Math.sin(st.animPhase * 1.3 - s * 0.65);
+          seg.position.x = wave * (st.speciesId === 'dune-sandworm' ? 0.48 : 0.36);
+          if (st.speciesId === 'dune-sandworm') {
+            seg.position.y = Math.max(0.25, 0.92 * (1 - s * 0.085) + Math.cos(st.animPhase - s * 0.7) * 0.32);
+          }
+        }
+      }
+      if (res.attackedPlayer) {
+        playWeaponSfx('alien-screech');
+        const label =
+          st.speciesId === prof.secondarySpecies.speciesId
+            ? prof.secondarySpecies.speciesName
+            : prof.speciesName;
+        this.damagePlayer(st.speciesId === 'dune-sandworm' ? 38 : 18, 'alien-bite', `Mauled by ${label}`);
+      }
+    }
+
+    for (let i = 0; i < this.roverEntities.length; i++) {
+      const rv = this.roverEntities[i];
+      const st = rv.state;
+      if (st.destroyed) continue;
+      stepColonyRover(st, dt, maxR);
+      st.y = this.groundHeightAt(st.x, st.z);
+      rv.rig.root.position.set(st.x, st.y, st.z);
+      rv.rig.root.rotation.y = st.yaw;
+      rv.rig.root.rotation.z = st.flippedTimer > 0 ? 0.55 : 0;
+      for (let w = 0; w < rv.rig.wheels.length; w++) {
+        rv.rig.wheels[w].rotation.x = st.wheelSpin;
+      }
+    }
+  }
+
+  private damageAlien(idx: number, damage: number, hitPos: THREE.Vector3): void {
+    const a = this.alienEntities[idx];
+    if (!a || !a.state.alive) return;
+    a.state.hp -= damage;
+    a.state.provoked = true;
+    this.weaponFx.spawnBloodBurst(hitPos, _worldUp, 14);
+    this.weaponFx.spawnDebrisBurst(hitPos, a.state.ichorColorHex, 8, 7.5, true);
+    if (a.state.hp <= 0) {
+      a.state.alive = false;
+      a.rig.root.visible = false;
+      this.weaponFx.spawnDebrisBurst(hitPos, a.state.ichorColorHex, 14, 10.5, true);
+      this.weaponFx.spawnRing(hitPos.x, hitPos.y, hitPos.z, a.state.ichorColorHex, 0.3, 3.6, 0.35, 0.85);
+      playWeaponSfx('alien-screech');
+      this.callbacks.onHitFeedback?.('kill');
+    } else {
+      playWeaponSfx('flesh-hit');
+      this.callbacks.onHitFeedback?.('body');
+    }
+  }
+
+  private damageRover(idx: number, damage: number, hitPos: THREE.Vector3): void {
+    const rv = this.roverEntities[idx];
+    if (!rv || rv.state.destroyed) return;
+    rv.state.hp -= damage;
+    this.colonyAlertSec = Math.max(this.colonyAlertSec, 14);
+    this.weaponFx.spawnRing(hitPos.x, hitPos.y, hitPos.z, 0xf59e0b, 0.3, 2.8, 0.26, 0.85);
+    if (rv.state.hp <= 0) {
+      rv.state.destroyed = true;
+      rv.rig.root.visible = false;
+      this.carveCraterAt(rv.state.x, rv.state.z, 7.5, 1.5, 0.85);
+      this.weaponFx.spawnDebrisBurst(hitPos, 0x334155, 22, 13.5, false);
+      this.handleExplosiveBlast(hitPos, 13, 24, 135, 'rover-blast', 'Exploding Colony Rover');
+      playWeaponSfx('structure-collapse');
+      this.callbacks.onHitFeedback?.('kill');
+    } else {
+      this.callbacks.onHitFeedback?.('body');
+    }
+  }
+
   private updatePeople(deltaSec: number): void {
     const dt = Math.min(deltaSec, 0.06);
     const gFactor = THREE.MathUtils.clamp(this.planet.surfaceGravityG, 0.32, 2.2);
     const gravity = 15.5 * (0.45 + gFactor * 0.55);
-    const maxR = this.isGasGiant ? 31.0 : 52.0;
+    const maxR = this.getWalkMaxRadius();
 
     for (const dish of this.radarMeshes) {
       dish.rotation.y += dt * 0.45;
@@ -2742,6 +3760,9 @@ export class SurfaceWorldEngine {
       }
 
       if (ph.mode !== 'walk') {
+        p.chatTimer = 0;
+        p.chatPartnerIdx = -1;
+        p.chatBubble.visible = false;
         const { bouncedGround, bouncedWall } = stepNpcPhysics(
           ph,
           dt,
@@ -2880,9 +3901,62 @@ export class SurfaceWorldEngine {
       p.headGroup.rotation.z *= 0.85;
 
       const isPanicking = p.combat.panicTimer > 0 || p.combat.burnTimer > 0;
+      if (p.chatCooldown > 0) {
+        p.chatCooldown = Math.max(0, p.chatCooldown - dt);
+      }
       if (isPanicking) {
         p.waveTimer = 0;
         p.pauseTimer = 0;
+        p.chatTimer = 0;
+        p.chatPartnerIdx = -1;
+        p.chatBubble.visible = false;
+      }
+
+      if (p.chatTimer > 0) {
+        const partner = p.chatPartnerIdx >= 0 ? this.people[p.chatPartnerIdx] : null;
+        if (
+          !partner ||
+          !partner.combat.alive ||
+          partner.combat.gibbed ||
+          partner.physics.mode !== 'walk' ||
+          partner.combat.panicTimer > 0
+        ) {
+          p.chatTimer = 0;
+          p.chatPartnerIdx = -1;
+          p.chatBubble.visible = false;
+        } else {
+          p.chatTimer = Math.max(0, p.chatTimer - dt);
+          const toPartnerYaw = Math.atan2(
+            partner.pos.x - p.pos.x,
+            partner.pos.y - p.pos.y
+          );
+          p.facingYaw += wrapAngleDelta(toPartnerYaw - p.facingYaw) * Math.min(1, dt * 8);
+          p.root.rotation.y = p.facingYaw;
+          p.leftLegPivot.rotation.x *= 0.85;
+          p.rightLegPivot.rotation.x *= 0.85;
+          const isSpeakingTurn = Math.floor(p.chatTimer * 1.15) % 2 === (i < p.chatPartnerIdx ? 0 : 1);
+          if (isSpeakingTurn) {
+            p.rightArmPivot.rotation.x = -0.85 + Math.sin(this.elapsedTime * 7.5 + i) * 0.35;
+            p.leftArmPivot.rotation.x = -0.35 + Math.cos(this.elapsedTime * 6.2 + i) * 0.2;
+            p.headGroup.rotation.y = Math.sin(this.elapsedTime * 4.2 + i) * 0.14;
+            p.chatBubble.visible = true;
+            p.chatBubble.position.y = (this.ecosystemProfile.hasHumanColony ? 2.18 : 2.38) + Math.sin(this.elapsedTime * 5 + i) * 0.05;
+          } else {
+            p.rightArmPivot.rotation.x *= 0.88;
+            p.leftArmPivot.rotation.x *= 0.88;
+            p.headGroup.rotation.x = Math.sin(this.elapsedTime * 5.2 + i) * 0.16;
+            p.chatBubble.visible = false;
+          }
+          if (p.chatTimer <= 0) {
+            p.chatPartnerIdx = -1;
+            p.chatBubble.visible = false;
+            p.chatCooldown = 12 + (i % 5) * 2;
+            p.target.copy(this.pickClearStrollTarget());
+          }
+          continue;
+        }
+      } else if (p.chatBubble.visible) {
+        p.chatBubble.visible = false;
       }
 
       if (p.waveTimer > 0) {
@@ -2919,6 +3993,54 @@ export class SurfaceWorldEngine {
       let moveSpeed = p.speed;
       if (isPanicking) {
         moveSpeed = p.speed * 2.6;
+        const isGuard = i < 3;
+        if (isGuard && this.playerSurvival.alive) {
+          const gDist = Math.hypot(this.playerPos.x - p.pos.x, this.playerPos.z - p.pos.y);
+          if (this.guardFireCooldowns[i] !== undefined) {
+            this.guardFireCooldowns[i] -= dt;
+            if (this.guardFireCooldowns[i] <= 0 && gDist < 48 && gDist > 3) {
+              this.guardFireCooldowns[i] = 1.65 + (i % 3) * 0.3;
+              _hitDir
+                .set(
+                  this.playerPos.x - p.pos.x + (Math.random() - 0.5) * 1.6,
+                  this.playerPos.y - 0.3 - (p.root.position.y + 1.3),
+                  this.playerPos.z - p.pos.y + (Math.random() - 0.5) * 1.6
+                )
+                .normalize();
+              const boltHex = this.ecosystemProfile.hasHumanColony
+                ? 0xf43f5e
+                : this.ecosystemProfile.inhabitantGlowHex;
+              this.weaponFx.spawnBallisticRound(
+                createBallisticRound(
+                  p.pos.x,
+                  p.root.position.y + 1.3,
+                  p.pos.y,
+                  _hitDir.x,
+                  _hitDir.y,
+                  _hitDir.z,
+                  76,
+                  10,
+                  5,
+                  true,
+                  false,
+                  { colorHex: boltHex, radius: 0.18, sourceWeapon: 'enemy-fire' }
+                )
+              );
+              playWeaponSfx('drone-fire');
+            }
+          }
+        } else {
+          const shelter = pickColonistShelterTarget(p.pos.x, p.pos.y, this.destructibles);
+          if (shelter) {
+            const sx = shelter.x - p.pos.x;
+            const sz = shelter.z - p.pos.y;
+            const sDist = Math.hypot(sx, sz);
+            if (sDist > 4.6) {
+              p.combat.panicDirX = sx / sDist;
+              p.combat.panicDirZ = sz / sDist;
+            }
+          }
+        }
         const rNow = Math.hypot(p.pos.x, p.pos.y);
         if (rNow > maxR - 5) {
           p.combat.panicDirX = -p.pos.x / Math.max(1, rNow);
@@ -2983,43 +4105,44 @@ export class SurfaceWorldEngine {
         if (other.combat.gibbed || !other.combat.alive || other.physics.mode === 'ragdoll') continue;
         const ox = p.pos.x - other.pos.x;
         const oz = p.pos.y - other.pos.y;
-        const minPair = COLONIST_RADIUS * 2.12;
+        const minPair = COLONIST_RADIUS * 2.15;
+        const chatReach = minPair * 1.45;
         const oDistSq = ox * ox + oz * oz;
-        if (oDistSq > 1e-6 && oDistSq < minPair * minPair) {
+        if (oDistSq > 1e-6 && oDistSq < chatReach * chatReach) {
           const oDist = Math.sqrt(oDistSq);
-          const halfPush = (minPair - oDist) * 0.5;
-          const nx = ox / oDist;
-          const nz = oz / oDist;
-          p.pos.x += nx * halfPush;
-          p.pos.y += nz * halfPush;
-          other.pos.x -= nx * halfPush;
-          other.pos.y -= nz * halfPush;
-
-          if (p.bumpCooldown <= 0 && other.bumpCooldown <= 0) {
-            p.bumpCooldown = 1.4;
-            other.bumpCooldown = 1.4;
-            p.physics.x = p.pos.x;
-            p.physics.z = p.pos.y;
-            p.physics.y = this.groundHeightAt(p.pos.x, p.pos.y);
-            p.physics.bodyYaw = p.facingYaw;
-            applyNpcBump(p.physics, nx * 2.1, nz * 2.1, 0.25);
-
-            other.physics.x = other.pos.x;
-            other.physics.z = other.pos.y;
-            other.physics.y = this.groundHeightAt(other.pos.x, other.pos.y);
-            other.physics.bodyYaw = other.facingYaw;
-            applyNpcBump(other.physics, -nx * 2.1, -nz * 2.1, 0.25);
-            this.bumpsTotal++;
-            this.weaponFx.spawnRing(
-              (p.pos.x + other.pos.x) * 0.5,
-              p.physics.y + 0.9,
-              (p.pos.y + other.pos.y) * 0.5,
-              0xe2e8f0,
-              0.15,
-              0.85,
-              0.22,
-              0.42
-            );
+          if (oDist < minPair) {
+            const halfPush = (minPair - oDist) * 0.52;
+            const nx = ox / oDist;
+            const nz = oz / oDist;
+            p.pos.x += nx * halfPush;
+            p.pos.y += nz * halfPush;
+            other.pos.x -= nx * halfPush;
+            other.pos.y -= nz * halfPush;
+          }
+          const otherPanicking = other.combat.panicTimer > 0 || other.combat.burnTimer > 0;
+          if (
+            canStartNpcChat(
+              p.combat.alive,
+              isPanicking,
+              p.chatTimer,
+              p.chatCooldown,
+              other.combat.alive,
+              otherPanicking,
+              other.chatTimer,
+              other.chatCooldown
+            )
+          ) {
+            const duration = 3.4 + ((i + j) % 4) * 0.45;
+            p.chatTimer = duration;
+            p.chatPartnerIdx = j;
+            other.chatTimer = duration;
+            other.chatPartnerIdx = i;
+            if (this.speechBubbleMats.length > 0) {
+              const matIdxA = (i + Math.floor(this.elapsedTime)) % this.speechBubbleMats.length;
+              const matIdxB = (matIdxA + 1) % this.speechBubbleMats.length;
+              p.chatBubble.material = this.speechBubbleMats[matIdxA];
+              other.chatBubble.material = this.speechBubbleMats[matIdxB];
+            }
           }
         }
       }
@@ -3190,11 +4313,18 @@ export class SurfaceWorldEngine {
       const s = ev.structure;
       _hitPos.set(s.x, s.y + 1.6, s.z);
 
-      if (ev.brokeGlass && this.domeInstMeshes) {
-        this.domeInstMeshes.domes.setMatrixAt(s.instanceIndex, _zeroScaleMat);
-        this.domeInstMeshes.domes.instanceMatrix.needsUpdate = true;
-        this.weaponFx.spawnDebrisBurst(_hitPos, 0x7dd3fc, 14, 10.5, false);
-        playWeaponSfx('glass-shatter');
+      if (ev.brokeGlass) {
+        if (this.domeInstMeshes) {
+          this.domeInstMeshes.domes.setMatrixAt(s.instanceIndex, _zeroScaleMat);
+          this.domeInstMeshes.domes.instanceMatrix.needsUpdate = true;
+          this.weaponFx.spawnDebrisBurst(_hitPos, 0x7dd3fc, 14, 10.5, false);
+          playWeaponSfx('glass-shatter');
+        } else if (this.alienSiteRigs[s.instanceIndex]) {
+          const rig = this.alienSiteRigs[s.instanceIndex];
+          if (rig.canopyMesh) rig.canopyMesh.visible = false;
+          this.weaponFx.spawnDebrisBurst(_hitPos, rig.glowColorHex, 14, 10.5, false);
+          playWeaponSfx('glass-shatter');
+        }
       }
 
       if (ev.destroyedNow) {
@@ -3232,6 +4362,13 @@ export class SurfaceWorldEngine {
           }
           this.weaponFx.spawnDebrisBurst(_hitPos, 0xdce3ec, 14, 11.5, false);
           this.weaponFx.spawnDebrisBurst(_hitPos, 0x334155, 10, 9.5, false);
+          playWeaponSfx('structure-collapse');
+        } else if (s.kind === 'biodome' && this.alienSiteRigs[s.instanceIndex]) {
+          anyMajorChanged = true;
+          const rig = this.alienSiteRigs[s.instanceIndex];
+          rig.group.visible = false;
+          this.weaponFx.spawnDebrisBurst(_hitPos, rig.debrisColorHex, 16, 12.0, false);
+          this.weaponFx.spawnDebrisBurst(_hitPos, rig.glowColorHex, 12, 10.0, false);
           playWeaponSfx('structure-collapse');
         } else if (s.kind === 'beacon' && this.beaconGroup) {
           anyMajorChanged = true;
@@ -3295,25 +4432,32 @@ export class SurfaceWorldEngine {
       outcome.isHeadshot ? 'headshot' : outcome.killed ? 'kill' : 'body'
     );
 
+    const ichorHex = this.ecosystemProfile.hasHumanColony
+      ? 0x991b1b
+      : this.ecosystemProfile.ichorColorHex;
+    p.chatTimer = 0;
+    p.chatPartnerIdx = -1;
+    p.chatBubble.visible = false;
+
     if (spawnBlood || outcome.killed || outcome.cryoShattered) {
       this.weaponFx.spawnBloodBurst(
         hitPos,
         dir,
         outcome.isHeadshot || outcome.killed ? 18 : 10,
-        outcome.cryoShattered ? 0x67e8f9 : 0x991b1b
+        outcome.cryoShattered ? 0x67e8f9 : ichorHex
       );
     }
 
     if (outcome.dismemberedPart === 'head') {
       p.headGroup.visible = false;
-      this.weaponFx.spawnDebrisBurst(hitPos, 0x991b1b, 3, 7.8, true);
+      this.weaponFx.spawnDebrisBurst(hitPos, ichorHex, 3, 7.8, true);
       playWeaponSfx('headshot-pop');
     } else if (outcome.dismemberedPart === 'leftArm') {
       p.leftArmPivot.visible = false;
-      this.weaponFx.spawnDebrisBurst(hitPos, 0x991b1b, 2, 6.8, true);
+      this.weaponFx.spawnDebrisBurst(hitPos, ichorHex, 2, 6.8, true);
     } else if (outcome.dismemberedPart === 'rightArm') {
       p.rightArmPivot.visible = false;
-      this.weaponFx.spawnDebrisBurst(hitPos, 0x991b1b, 2, 6.8, true);
+      this.weaponFx.spawnDebrisBurst(hitPos, ichorHex, 2, 6.8, true);
     }
 
     if (outcome.gibbed) {
@@ -3327,13 +4471,13 @@ export class SurfaceWorldEngine {
       }
       this.weaponFx.spawnDebrisBurst(
         hitPos,
-        outcome.cryoShattered ? 0x67e8f9 : 0x991b1b,
+        outcome.cryoShattered ? 0x67e8f9 : ichorHex,
         8,
         9.6,
         true
       );
       if (outcome.cryoShattered) {
-        this.weaponFx.spawnDebrisBurst(hitPos, 0x991b1b, 5, 8.2, true);
+        this.weaponFx.spawnDebrisBurst(hitPos, ichorHex, 5, 8.2, true);
         playWeaponSfx('cryo-shatter');
       }
       const gy = this.groundHeightAt(p.pos.x, p.pos.y);
@@ -3534,7 +4678,7 @@ export class SurfaceWorldEngine {
     const count = this.weaponFx.detonateAllC4(this.getNpcAttachPos, (pt) => {
       this.carveCraterAt(pt.x, pt.z, 10, 2.1, 0.92);
       this.damageStructuresAt(pt.x, pt.z, 14, 165);
-      this.handleExplosiveBlast(pt, 14, 26, 145);
+      this.handleExplosiveBlast(pt, 14, 26, 145, 'sticky-c4', 'Own Sticky C4');
     });
     if (count > 0) {
       this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.68);
@@ -3591,6 +4735,25 @@ export class SurfaceWorldEngine {
       this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.48);
       playWeaponSfx('seismic-slam');
       this.damageStructuresAt(this.playerPos.x, this.playerPos.z, 18, 85);
+      for (let i = 0; i < this.alienEntities.length; i++) {
+        const st = this.alienEntities[i].state;
+        if (!st.alive) continue;
+        const d = Math.hypot(st.x - this.playerPos.x, st.z - this.playerPos.z);
+        if (d <= slamRadius) {
+          _hitPos.set(st.x, st.y + 0.8, st.z);
+          this.damageAlien(i, Math.round(62 * (1 - (d / slamRadius) * 0.42)), _hitPos);
+        }
+      }
+      for (let i = 0; i < this.roverEntities.length; i++) {
+        const st = this.roverEntities[i].state;
+        if (st.destroyed) continue;
+        const d = Math.hypot(st.x - this.playerPos.x, st.z - this.playerPos.z);
+        if (d <= slamRadius) {
+          st.flippedTimer = 2.6;
+          _hitPos.set(st.x, st.y + 1, st.z);
+          this.damageRover(i, Math.round(54 * (1 - (d / slamRadius) * 0.42)), _hitPos);
+        }
+      }
 
       for (let i = 0; i < this.people.length; i++) {
         const p = this.people[i];
@@ -3701,6 +4864,9 @@ export class SurfaceWorldEngine {
 
   public setSurfaceWeapon(weaponId: SurfaceWeaponId): void {
     this.activeWeapon = weaponId;
+    if (weaponId !== 'sniper-rifle') {
+      this.setSniperScoped(false);
+    }
     if (this.repulsorCharging) {
       this.repulsorCharging = false;
       this.repulsorChargeSec = 0;
@@ -3775,6 +4941,11 @@ export class SurfaceWorldEngine {
     for (let i = 0; i < this.domeDishMounts.length; i++) {
       this.domeDishMounts[i].visible = true;
     }
+    for (let i = 0; i < this.alienSiteRigs.length; i++) {
+      const rig = this.alienSiteRigs[i];
+      rig.group.visible = true;
+      if (rig.canopyMesh) rig.canopyMesh.visible = true;
+    }
     if (this.beaconGroup) {
       this.beaconGroup.visible = true;
     }
@@ -3819,12 +4990,21 @@ export class SurfaceWorldEngine {
       p.combat = createColonistCombatState(100);
       this.panicStatesScratch[i] = p.combat;
       p.burnPuffAccum = 0;
+      p.chatTimer = 0;
+      p.chatPartnerIdx = -1;
+      p.chatCooldown = 0;
+      p.chatBubble.visible = false;
       p.root.visible = true;
       p.headGroup.visible = true;
       p.leftArmPivot.visible = true;
       p.rightArmPivot.visible = true;
-      p.torsoMat.color.setHex(0xffffff);
-      p.torsoMat.emissiveIntensity = 0;
+      if (this.ecosystemProfile.hasHumanColony) {
+        p.torsoMat.color.setHex(0xffffff);
+        p.torsoMat.emissiveIntensity = 0;
+      } else {
+        p.torsoMat.color.setHex(this.ecosystemProfile.inhabitantSkinHex);
+        p.torsoMat.emissiveIntensity = 0.22;
+      }
       p.physics.frozenTimer = 0;
       p.iceBlock.visible = false;
       resolveAgent2DCollisions(p.pos, COLONIST_RADIUS, this.staticColliders);
@@ -3847,12 +5027,31 @@ export class SurfaceWorldEngine {
         pc.topY = gy + 1.75;
       }
     }
+    for (let i = 0; i < this.alienEntities.length; i++) {
+      const a = this.alienEntities[i];
+      a.state.hp = a.state.maxHp;
+      a.state.alive = true;
+      a.state.provoked = false;
+      a.state.attackCooldown = 0;
+      a.rig.root.visible = true;
+    }
+    for (let i = 0; i < this.roverEntities.length; i++) {
+      const rv = this.roverEntities[i];
+      rv.state.hp = rv.state.maxHp;
+      rv.state.destroyed = false;
+      rv.state.flippedTimer = 0;
+      rv.rig.root.visible = true;
+    }
+    this.colonyAlertSec = 0;
+    this.setSniperScoped(false);
+    this.playerSurvival = createPlayerSurvivalState(100);
+    this.emitPlayerSurvival(true);
     this.emitColonyStats();
     this.syncDataset();
   }
 
   public fireActiveWeapon(useCursorNdc = false): boolean {
-    if (this.activeWeapon === 'none') return false;
+    if (this.activeWeapon === 'none' || !this.playerSurvival.alive) return false;
     const spec = getSurfaceWeapon(this.activeWeapon);
     if (!spec) return false;
 
@@ -3860,7 +5059,7 @@ export class SurfaceWorldEngine {
     if (now - this.lastFireMs < spec.cooldownSec * 1000) return false;
     this.lastFireMs = now;
 
-    if (useCursorNdc) {
+    if (useCursorNdc && !this.sniperScoped) {
       this.raycaster.setFromCamera(this.aimPointerNdc, this.camera);
     } else {
       _pointerNdc.set(0, 0);
@@ -3870,27 +5069,37 @@ export class SurfaceWorldEngine {
     _camRight.crossVectors(_boltDir, _worldUp);
     if (_camRight.lengthSq() < 0.0001) _camRight.set(1, 0, 0);
     _camRight.normalize();
+    _orthoUp.crossVectors(_camRight, _boltDir).normalize();
 
     this.shotsFiredTotal++;
+    this.colonyAlertSec = Math.max(this.colonyAlertSec, 14);
+    this.lastThreatX = this.playerPos.x;
+    this.lastThreatZ = this.playerPos.z;
     this.weaponViewmodel?.triggerFire();
 
     if (this.activeWeapon === 'pulse-blaster') {
       this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.05, _boltOrigin);
-      const hit = this.castSurfaceShotRay(this.camera.position, _boltDir, spec.radius);
-      _rayEnd.set(hit.hitX, hit.hitY, hit.hitZ);
+      const aimRay = this.castSurfaceShotRay(this.camera.position, _boltDir, 120);
+      const convDist = Math.max(4, Math.min(aimRay.dist, 120));
+      _rayEnd.copy(this.camera.position).addScaledVector(_boltDir, convDist);
       _pelletDir.subVectors(_rayEnd, _boltOrigin).normalize();
-      this.weaponFx.spawnPulseBolt(_boltOrigin, _pelletDir, 0, 0.55, 0x38bdf8, 92);
-
-      if ((hit.kind === 'head' || hit.kind === 'body') && hit.npcIdx >= 0) {
-        _hitPos.set(hit.hitX, hit.hitY, hit.hitZ);
-        this.damageColonist(hit.npcIdx, 42, _hitPos, _boltDir, false, true, spec.impulse, 4.2);
-      } else if (hit.kind === 'structure') {
-        this.damageStructuresAt(hit.hitX, hit.hitZ, 2.2, 28);
-        this.weaponFx.spawnRing(hit.hitX, hit.hitY, hit.hitZ, 0x38bdf8, 0.2, 1.3, 0.25, 0.85);
-      } else if (hit.kind === 'ground') {
-        this.weaponFx.spawnRing(hit.hitX, hit.hitY, hit.hitZ, 0x38bdf8, 0.2, 1.2, 0.24, 0.72);
-      }
-      this.triggerPanicAround(hit.hitX, hit.hitZ, 18);
+      this.weaponFx.spawnBallisticRound(
+        createBallisticRound(
+          _boltOrigin.x,
+          _boltOrigin.y,
+          _boltOrigin.z,
+          _pelletDir.x,
+          _pelletDir.y,
+          _pelletDir.z,
+          175,
+          44,
+          spec.impulse,
+          false,
+          false,
+          { colorHex: 0x38bdf8, radius: 0.16, headshotMult: 2.6, sourceWeapon: 'pulse-blaster' }
+        )
+      );
+      this.triggerPanicAround(this.playerPos.x, this.playerPos.z, 22);
       this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.12);
       playWeaponSfx('pulse-blaster');
       this.syncDataset();
@@ -3899,58 +5108,169 @@ export class SurfaceWorldEngine {
 
     if (this.activeWeapon === 'scatter-shot') {
       this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.05, _boltOrigin);
-      _orthoUp.crossVectors(_camRight, _boltDir).normalize();
-      const dmgByNpc = new Float32Array(this.people.length);
-      const hitXByNpc = new Float32Array(this.people.length);
-      const hitYByNpc = new Float32Array(this.people.length);
-      const hitZByNpc = new Float32Array(this.people.length);
+      const aimRay = this.castSurfaceShotRay(this.camera.position, _boltDir, 60);
+      const convDist = Math.max(3.5, Math.min(aimRay.dist, 42));
+      _rayEnd.copy(this.camera.position).addScaledVector(_boltDir, convDist);
+      _hitDir.subVectors(_rayEnd, _boltOrigin).normalize();
 
       for (let k = 0; k < 8; k++) {
         const angle = (k / 8) * Math.PI * 2 + Math.random() * 0.35;
-        const spread = k === 0 ? 0.012 : 0.055 + Math.random() * 0.06;
+        const spread = k === 0 ? 0.01 : 0.048 + Math.random() * 0.052;
         _pelletDir
-          .copy(_boltDir)
+          .copy(_hitDir)
           .addScaledVector(_camRight, Math.cos(angle) * spread)
           .addScaledVector(_orthoUp, Math.sin(angle) * spread * 0.72)
           .normalize();
-        const hit = this.castSurfaceShotRay(this.camera.position, _pelletDir, spec.radius);
-        _rayEnd.set(hit.hitX, hit.hitY, hit.hitZ);
-        _hitDir.subVectors(_rayEnd, _boltOrigin).normalize();
-        this.weaponFx.spawnPulseBolt(
-          _boltOrigin,
-          _hitDir,
-          0,
-          0.45,
-          0xfbbf24,
-          86 + Math.random() * 14
+        this.weaponFx.spawnBallisticRound(
+          createBallisticRound(
+            _boltOrigin.x,
+            _boltOrigin.y,
+            _boltOrigin.z,
+            _pelletDir.x,
+            _pelletDir.y,
+            _pelletDir.z,
+            132 + Math.random() * 14,
+            28,
+            spec.impulse * 0.45,
+            false,
+            false,
+            { colorHex: 0xfbbf24, radius: 0.14, maxAge: 1.4, headshotMult: 2.3, sourceWeapon: 'scatter-shot' }
+          )
         );
-        if ((hit.kind === 'head' || hit.kind === 'body') && hit.npcIdx >= 0) {
-          const idx = hit.npcIdx;
-          const distFalloff = Math.max(0.35, 1 - hit.dist / (spec.radius * 1.15));
-          const pelletDmg = Math.round(28 * distFalloff);
-          dmgByNpc[idx] += pelletDmg;
-          hitXByNpc[idx] = hit.hitX;
-          if (hit.kind === 'head' || hitYByNpc[idx] === 0) {
-            hitYByNpc[idx] = hit.hitY;
-          }
-          hitZByNpc[idx] = hit.hitZ;
-        } else if (hit.kind === 'structure') {
-          this.damageStructuresAt(hit.hitX, hit.hitZ, 2.6, 26);
-          this.weaponFx.spawnRing(hit.hitX, hit.hitY, hit.hitZ, 0xfbbf24, 0.2, 1.4, 0.24, 0.8);
-        } else if (hit.kind === 'ground') {
-          this.weaponFx.spawnRing(hit.hitX, hit.hitY, hit.hitZ, 0xfbbf24, 0.18, 1.1, 0.22, 0.68);
-        }
-      }
-
-      for (let i = 0; i < this.people.length; i++) {
-        if (dmgByNpc[i] > 0) {
-          _hitPos.set(hitXByNpc[i], hitYByNpc[i], hitZByNpc[i]);
-          this.damageColonist(i, dmgByNpc[i], _hitPos, _boltDir, false, true, spec.impulse, 5.4);
-        }
       }
       this.triggerPanicAround(this.playerPos.x, this.playerPos.z, 26);
       this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.34);
       playWeaponSfx('scatter-shot');
+      this.syncDataset();
+      return true;
+    }
+
+    if (this.activeWeapon === 'sniper-rifle') {
+      if (this.sniperScoped) {
+        _boltOrigin
+          .copy(this.camera.position)
+          .addScaledVector(_boltDir, 0.75)
+          .addScaledVector(_worldUp, -0.06);
+        _pelletDir.copy(_boltDir);
+      } else {
+        this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.25, _boltOrigin);
+        const aimRay = this.castSurfaceShotRay(this.camera.position, _boltDir, 380);
+        const convDist = Math.max(5, Math.min(aimRay.dist, 340));
+        _rayEnd.copy(this.camera.position).addScaledVector(_boltDir, convDist);
+        _pelletDir.subVectors(_rayEnd, _boltOrigin).normalize();
+      }
+      this.weaponFx.spawnBallisticRound(
+        createBallisticRound(
+          _boltOrigin.x,
+          _boltOrigin.y,
+          _boltOrigin.z,
+          _pelletDir.x,
+          _pelletDir.y,
+          _pelletDir.z,
+          250,
+          98,
+          spec.impulse,
+          false,
+          false,
+          {
+            penetrationLeft: 2,
+            maxAge: 3.5,
+            radius: 0.18,
+            colorHex: 0x67e8f9,
+            headshotMult: 3.2,
+            sourceWeapon: 'sniper-rifle',
+          }
+        )
+      );
+      this.triggerPanicAround(this.playerPos.x, this.playerPos.z, 34);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.3);
+      this.targetPitch = Math.min(MAX_PITCH, this.targetPitch + (this.sniperScoped ? 0.018 : 0.03));
+      playWeaponSfx('sniper-shot');
+      this.syncDataset();
+      return true;
+    }
+
+    if (this.activeWeapon === 'rotary-minigun') {
+      this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.2, _boltOrigin);
+      const aimRay = this.castSurfaceShotRay(this.camera.position, _boltDir, 100);
+      const convDist = Math.max(4, Math.min(aimRay.dist, 90));
+      _rayEnd.copy(this.camera.position).addScaledVector(_boltDir, convDist);
+      _pelletDir
+        .subVectors(_rayEnd, _boltOrigin)
+        .normalize()
+        .addScaledVector(_camRight, (Math.random() - 0.5) * 0.036)
+        .addScaledVector(_orthoUp, (Math.random() - 0.5) * 0.036)
+        .normalize();
+      this.weaponFx.spawnBallisticRound(
+        createBallisticRound(
+          _boltOrigin.x,
+          _boltOrigin.y,
+          _boltOrigin.z,
+          _pelletDir.x,
+          _pelletDir.y,
+          _pelletDir.z,
+          152,
+          24,
+          spec.impulse,
+          false,
+          false,
+          { colorHex: 0xf59e0b, radius: 0.14, maxAge: 2.2, headshotMult: 2.2, sourceWeapon: 'rotary-minigun' }
+        )
+      );
+      this.triggerPanicAround(this.playerPos.x, this.playerPos.z, 26);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.07);
+      playWeaponSfx('minigun-shot');
+      this.syncDataset();
+      return true;
+    }
+
+    if (this.activeWeapon === 'grenade-launcher') {
+      this.weaponViewmodel.getMuzzleWorldOrigin(this.camera, 1.15, _boltOrigin);
+      _pelletDir.copy(_boltDir);
+      _pelletDir.y += 0.12;
+      _pelletDir.normalize();
+      this.weaponFx.spawnBallisticRound(
+        createBallisticRound(
+          _boltOrigin.x,
+          _boltOrigin.y,
+          _boltOrigin.z,
+          _pelletDir.x,
+          _pelletDir.y,
+          _pelletDir.z,
+          34,
+          135,
+          spec.impulse,
+          false,
+          true,
+          { bouncesLeft: 2, colorHex: 0x10b981, radius: 0.24, maxAge: 2.6, sourceWeapon: 'grenade-launcher' }
+        )
+      );
+      this.triggerPanicAround(this.playerPos.x, this.playerPos.z, 24);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.22);
+      playWeaponSfx('grenade-launch');
+      this.syncDataset();
+      return true;
+    }
+
+    if (this.activeWeapon === 'orbital-strike') {
+      const hit = this.castSurfaceShotRay(this.camera.position, _boltDir, 220);
+      let sx = hit.hitX;
+      let sz = hit.hitZ;
+      if (hit.kind === 'none') {
+        sx = this.playerPos.x + _boltDir.x * 48;
+        sz = this.playerPos.z + _boltDir.z * 48;
+      }
+      const maxR = this.getWalkMaxRadius() - 2;
+      const rDist = Math.hypot(sx, sz);
+      if (rDist > maxR) {
+        sx = (sx / rDist) * maxR;
+        sz = (sz / rDist) * maxR;
+      }
+      const sy = this.groundHeightAt(sx, sz) + 0.05;
+      this.weaponFx.spawnOrbitalStrikeBeacon(sx, sy, sz);
+      this.triggerPanicAround(sx, sz, 32);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.16);
+      playWeaponSfx('orbital-designate');
       this.syncDataset();
       return true;
     }
@@ -3984,6 +5304,15 @@ export class SurfaceWorldEngine {
       }
       const flameFrontX = this.playerPos.x + _boltDir.x * 7.5;
       const flameFrontZ = this.playerPos.z + _boltDir.z * 7.5;
+      for (let i = 0; i < this.alienEntities.length; i++) {
+        const st = this.alienEntities[i].state;
+        if (!st.alive) continue;
+        const d = Math.hypot(st.x - flameFrontX, st.z - flameFrontZ);
+        if (d < 7.5) {
+          _hitPos.set(st.x, st.y + 0.8, st.z);
+          this.damageAlien(i, 12, _hitPos);
+        }
+      }
       this.damageStructuresAt(flameFrontX, flameFrontZ, 5.2, 16);
       this.triggerPanicAround(flameFrontX, flameFrontZ, 20);
       this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.05);
@@ -4134,7 +5463,7 @@ export class SurfaceWorldEngine {
         az = this.camera.position.z + _boltDir.z * tGround;
         ay = this.groundHeightAt(ax, az) + 0.4;
       }
-      const maxR = this.isGasGiant ? 30 : 51;
+      const maxR = this.getWalkMaxRadius() - 2;
       const rDist = Math.hypot(ax, az);
       if (rDist > maxR) {
         ax = (ax / rDist) * maxR;
@@ -4386,12 +5715,198 @@ export class SurfaceWorldEngine {
     }
   };
 
+  private checkBallisticRoundHit = (round: BallisticRound): boolean => {
+    const spd = Math.max(1e-4, Math.hypot(round.vx, round.vy, round.vz));
+    _hitDir.set(round.vx / spd, round.vy / spd, round.vz / spd);
+
+    if (round.isEnemy) {
+      if (
+        this.playerSurvival.alive &&
+        intersectSegmentSphere(
+          round.prevX,
+          round.prevY,
+          round.prevZ,
+          round.x,
+          round.y,
+          round.z,
+          this.playerPos.x,
+          this.playerPos.y - 0.55,
+          this.playerPos.z,
+          0.72 + round.radius
+        )
+      ) {
+        this.damagePlayer(
+          round.damage,
+          round.sourceWeapon,
+          round.sourceWeapon === 'drone-fire'
+            ? 'Colony Security Drone'
+            : this.ecosystemProfile.hasHumanColony
+              ? 'Colony Security Guard'
+              : `${this.ecosystemProfile.inhabitantSpeciesName} Guardian`
+        );
+        return true;
+      }
+    } else {
+      for (let i = 0; i < this.people.length; i++) {
+        const p = this.people[i];
+        if (p.combat.gibbed || !p.combat.alive) continue;
+        const py = p.root.position.y;
+        if (
+          intersectSegmentSphere(
+            round.prevX,
+            round.prevY,
+            round.prevZ,
+            round.x,
+            round.y,
+            round.z,
+            p.pos.x,
+            py + 1.5,
+            p.pos.y,
+            0.34 + round.radius
+          )
+        ) {
+          _hitPos.set(p.pos.x, py + 1.5, p.pos.y);
+          this.damageColonist(
+            i,
+            Math.round(round.damage * (round.headshotMult / 2.5)),
+            _hitPos,
+            _hitDir,
+            false,
+            round.allowDismember,
+            round.impulse,
+            4.8
+          );
+          return true;
+        }
+        if (
+          intersectSegmentSphere(
+            round.prevX,
+            round.prevY,
+            round.prevZ,
+            round.x,
+            round.y,
+            round.z,
+            p.pos.x,
+            py + 0.88,
+            p.pos.y,
+            0.56 + round.radius
+          )
+        ) {
+          _hitPos.set(round.x, py + 0.88, round.z);
+          this.damageColonist(
+            i,
+            round.damage,
+            _hitPos,
+            _hitDir,
+            false,
+            round.allowDismember,
+            round.impulse,
+            4.2
+          );
+          return true;
+        }
+      }
+
+      for (let i = 0; i < this.alienEntities.length; i++) {
+        const st = this.alienEntities[i].state;
+        if (!st.alive) continue;
+        if (
+          intersectSegmentSphere(
+            round.prevX,
+            round.prevY,
+            round.prevZ,
+            round.x,
+            round.y,
+            round.z,
+            st.x,
+            st.y + 0.85,
+            st.z,
+            1.15 + round.radius
+          )
+        ) {
+          _hitPos.set(round.x, round.y, round.z);
+          this.damageAlien(i, round.damage, _hitPos);
+          return true;
+        }
+      }
+
+      for (let i = 0; i < this.roverEntities.length; i++) {
+        const st = this.roverEntities[i].state;
+        if (st.destroyed) continue;
+        if (
+          intersectSegmentSphere(
+            round.prevX,
+            round.prevY,
+            round.prevZ,
+            round.x,
+            round.y,
+            round.z,
+            st.x,
+            st.y + 1.1,
+            st.z,
+            2.05 + round.radius
+          )
+        ) {
+          _hitPos.set(round.x, round.y, round.z);
+          this.damageRover(i, round.damage, _hitPos);
+          return true;
+        }
+      }
+    }
+
+    for (let i = 0; i < this.staticColliders.length; i++) {
+      const c = this.staticColliders[i];
+      if (c.radius <= 0.01) continue;
+      if (round.y < c.baseY - 0.1 || round.y > c.topY + 0.1) continue;
+      const dx = round.x - c.x;
+      const dz = round.z - c.z;
+      const pad = c.radius + round.radius;
+      if (dx * dx + dz * dz <= pad * pad) {
+        if (!round.isEnemy) {
+          this.damageStructuresAt(round.x, round.z, 2.4, Math.round(round.damage * 0.72));
+        }
+        this.weaponFx.spawnRing(round.x, round.y, round.z, round.colorHex, 0.2, 1.35, 0.24, 0.82);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  private handleGrenadeDetonate = (x: number, y: number, z: number): void => {
+    _hitPos.set(x, y, z);
+    this.weaponFx.spawnRing(x, y + 0.12, z, 0x10b981, 0.4, 9.2, 0.52, 0.94);
+    this.weaponFx.spawnRing(x, y + 0.65, z, 0xfef08a, 0.35, 6.8, 0.42, 0.88);
+    this.weaponFx.spawnDebrisBurst(_hitPos, 0x475569, 14, 11.5, false);
+    this.carveCraterAt(x, z, 6.8, 1.45, 0.82);
+    this.damageStructuresAt(x, z, 9.5, 130);
+    this.handleExplosiveBlast(_hitPos, 10.5, 22, 135, 'grenade-launcher', 'Own 40mm Frag Grenade');
+    this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.52);
+    playWeaponSfx('c4-detonate');
+  };
+
+  private handleOrbitalStrikeImpact = (x: number, y: number, z: number): void => {
+    _hitPos.set(x, y, z);
+    this.weaponFx.spawnSurfaceMushroom(_hitPos, 6.4);
+    this.weaponFx.spawnRing(x, y + 0.2, z, 0xec4899, 1.0, 26, 0.9, 0.98);
+    this.weaponFx.spawnRing(x, y + 1.2, z, 0xfef08a, 0.8, 20, 0.72, 0.92);
+    this.carveCraterAt(x, z, 19, 3.8, 1.0);
+    this.damageStructuresAt(x, z, 26, 280);
+    this.handleExplosiveBlast(_hitPos, 24, 38, 220, 'orbital-strike', 'Own Orbital Beam Strike');
+    this.cameraTrauma = 1.0;
+    playWeaponSfx('orbital-impact');
+  };
+
   private handleExplosiveBlast(
     center: THREE.Vector3,
     radius: number,
     impulse: number,
-    baseDamage: number
+    baseDamage: number,
+    sourceId = 'explosion',
+    causeLabel = 'Explosion'
   ): void {
+    this.colonyAlertSec = Math.max(this.colonyAlertSec, 16);
+    this.lastThreatX = center.x;
+    this.lastThreatZ = center.z;
     let hitAny = false;
     for (let i = 0; i < this.people.length; i++) {
       const p = this.people[i];
@@ -4431,6 +5946,47 @@ export class SurfaceWorldEngine {
         hitAny = true;
       }
     }
+
+    for (let i = 0; i < this.alienEntities.length; i++) {
+      const st = this.alienEntities[i].state;
+      if (!st.alive) continue;
+      const d = Math.hypot(st.x - center.x, st.z - center.z);
+      if (d <= radius) {
+        const falloff = 1 - (d / radius) * 0.45;
+        _hitPos.set(st.x, st.y + 0.8, st.z);
+        this.damageAlien(i, Math.round(baseDamage * falloff), _hitPos);
+      }
+    }
+    for (let i = 0; i < this.roverEntities.length; i++) {
+      const st = this.roverEntities[i].state;
+      if (st.destroyed) continue;
+      const d = Math.hypot(st.x - center.x, st.z - center.z);
+      if (d <= radius + 1.8) {
+        const falloff = 1 - (d / (radius + 1.8)) * 0.45;
+        _hitPos.set(st.x, st.y + 1.0, st.z);
+        this.damageRover(i, Math.round(baseDamage * falloff), _hitPos);
+      }
+    }
+
+    if (this.playerSurvival.alive) {
+      const pDx = this.playerPos.x - center.x;
+      const pDy = this.playerPos.y - EYE_HEIGHT * 0.5 - center.y;
+      const pDz = this.playerPos.z - center.z;
+      const pDist = Math.hypot(pDx, pDy, pDz);
+      const selfReach = radius * 0.96;
+      if (pDist < selfReach) {
+        const pFalloff = Math.max(0.18, 1 - (pDist / selfReach) * 0.78);
+        const selfDmg = Math.round(baseDamage * 0.82 * pFalloff);
+        this.damagePlayer(selfDmg, sourceId, causeLabel);
+        const hDist = Math.hypot(pDx, pDz) || 1;
+        const knock = Math.min(20, impulse * 0.55 * pFalloff);
+        this.playerVel.x += (pDx / hDist) * knock;
+        this.playerVel.z += (pDz / hDist) * knock;
+        this.verticalVel = Math.max(this.verticalVel, 4.5 + pFalloff * 6.5);
+        this.isGrounded = false;
+      }
+    }
+
     this.triggerPanicAround(center.x, center.z, radius + 18);
     if (hitAny) {
       this.syncDataset();
@@ -4444,7 +6000,7 @@ export class SurfaceWorldEngine {
   ): void => {
     this.carveCraterAt(center.x, center.z, 7.5, 1.35, 0.72);
     this.damageStructuresAt(center.x, center.z, radius * 0.85, 95);
-    this.handleExplosiveBlast(center, radius, impulse, 130);
+    this.handleExplosiveBlast(center, radius, impulse, 130, 'vortex-gun', 'Own Vortex Collapse');
     this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.58);
     playWeaponSfx('vortex-detonate');
   };
@@ -4454,7 +6010,7 @@ export class SurfaceWorldEngine {
     radius: number,
     impulse: number
   ): void => {
-    this.handleExplosiveBlast(center, radius, impulse, 120);
+    this.handleExplosiveBlast(center, radius, impulse, 120, 'meteor', 'Own Sky Meteor');
     this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.55);
     playWeaponSfx('meteor-impact');
   };
@@ -4577,7 +6133,7 @@ export class SurfaceWorldEngine {
   ): void => {
     this.carveCraterAt(center.x, center.z, 17, 3.4, 1.0);
     this.damageStructuresAt(center.x, center.z, radius, 240);
-    this.handleExplosiveBlast(center, radius, impulse, 190);
+    this.handleExplosiveBlast(center, radius, impulse, 190, 'mini-nuke', 'Own Pocket Nuke');
     this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.85);
     playWeaponSfx('mini-nuke-detonate');
   };
@@ -4588,6 +6144,16 @@ export class SurfaceWorldEngine {
     impulse: number,
     splashRadius: number
   ): boolean => {
+    if (this.playerSurvival.alive) {
+      const pDx = this.playerPos.x - pos.x;
+      const pDy = this.playerPos.y - 0.6 - pos.y;
+      const pDz = this.playerPos.z - pos.z;
+      const pDistSq = pDx * pDx + pDy * pDy + pDz * pDz;
+      if (pDistSq < 1.15 * 1.15 && pDx * vel.x + pDz * vel.z > 0.25) {
+        this.damagePlayer(36, 'bounce-cannon', 'Rebounding Ricochet Saw');
+        return true;
+      }
+    }
     let hitAny = false;
     const vLen = Math.max(0.01, Math.hypot(vel.x, vel.z));
     const vxDir = vel.x / vLen;
@@ -4673,13 +6239,52 @@ export class SurfaceWorldEngine {
   private updatePlayer(deltaSec: number): void {
     const dt = Math.min(deltaSec, 0.05);
     this.elapsedTime += dt;
+
+    if (!this.planetDestroyed) {
+      const survStep = stepPlayerSurvival(this.playerSurvival, dt);
+      if (survStep.justRespawned) {
+        const startY = this.groundHeightAt(0, 18) + EYE_HEIGHT;
+        this.playerPos.set(0, startY, 18);
+        this.playerVel.set(0, 0, 0);
+        this.verticalVel = 0;
+        this.isGrounded = true;
+        this.pitch = -0.04;
+        this.targetPitch = -0.04;
+        this.emitPlayerSurvival(true);
+      } else if (!this.playerSurvival.alive || this.playerSurvival.hitFlash > 0.001) {
+        this.emitPlayerSurvival(false);
+      }
+    } else {
+      this.playerSurvival.hitFlash = Math.max(0.22, this.playerSurvival.hitFlash - dt * 0.35);
+      this.emitPlayerSurvival(false);
+    }
+
+    const targetFov = this.sniperScoped ? computeSniperFovDeg(this.sniperZoomLevel) : 60;
+    if (Math.abs(this.currentCameraFov - targetFov) > 0.03) {
+      this.currentCameraFov += (targetFov - this.currentCameraFov) * Math.min(1, dt * 16);
+      this.camera.fov = this.currentCameraFov;
+      this.camera.updateProjectionMatrix();
+    }
+    if (this.sniperScoped) {
+      this.emitSniperScopeHud(false);
+    }
+
+    if (!this.playerSurvival.alive) {
+      const gY = this.groundHeightAt(this.playerPos.x, this.playerPos.z);
+      this.playerPos.y += (gY + 0.36 - this.playerPos.y) * Math.min(1, dt * 8);
+      this.playerVel.set(0, 0, 0);
+      this.camera.position.copy(this.playerPos);
+      _euler.set(0.28, this.yaw, 0.42, 'YXZ');
+      this.camera.quaternion.setFromEuler(_euler);
+      return;
+    }
+
     const lookAlpha = this.isSoftwareGl ? 1 : 1 - Math.exp(-16 * dt);
 
-    // Optional Q/E keyboard view yaw rotation for desktop convenience
     const keyTurn =
       (this.pressedKeys.has('KeyQ') ? 1 : 0) - (this.pressedKeys.has('KeyE') ? 1 : 0);
     if (keyTurn !== 0) {
-      this.targetYaw += keyTurn * 2.1 * dt;
+      this.targetYaw += keyTurn * (this.sniperScoped ? 0.65 : 2.1) * dt;
     }
 
     this.yaw += wrapAngleDelta(this.targetYaw - this.yaw) * lookAlpha;
@@ -4962,7 +6567,7 @@ export class SurfaceWorldEngine {
   }
 
   private clampPlayerBounds(): void {
-    const maxR = this.isGasGiant ? 31.5 : 54;
+    const maxR = this.getWalkMaxRadius();
     const dist = Math.hypot(this.playerPos.x, this.playerPos.z);
     if (dist > maxR) {
       const k = maxR / dist;
@@ -5100,6 +6705,306 @@ export class SurfaceWorldEngine {
     attr.needsUpdate = true;
   }
 
+  private updateOrbitalAndDayNightSync(deltaSec: number): void {
+    const dt = Math.min(deltaSec, 0.05);
+    const simDaysDelta = this.timeOptions.isPlaying
+      ? computeSurfaceSimDaysPerSec(
+          this.timeOptions.timeScaleDaysPerSec,
+          this.planet.rotationPeriodHours,
+          this.planet.shapeVariant === 'phallic'
+        ) * dt
+      : 0;
+
+    let snap: SurfaceOrbitalLiveSnapshot | null = null;
+    if (this.orbitalBridge) {
+      snap = this.orbitalBridge.stepForSurface(dt, this.planet.id, simDaysDelta);
+      if (snap) {
+        this.localSimDays = snap.simDays;
+      }
+    } else {
+      this.localSimDays += simDaysDelta;
+    }
+
+    const starPhase =
+      snap?.starPhase ?? (this.arrival?.starIsRemnant ? 'remnant' : 'intact');
+
+    const preSolar = computeSurfaceSolarCycle(
+      this.localSimDays,
+      this.startSimDays,
+      this.planet,
+      this.baseSunIntensity,
+      starPhase,
+      0
+    );
+
+    let maxEclipse = 0;
+    let vaginaEngulfGlow = 0;
+    let vaginaCanopyOpacity = 0;
+    let sunVisibilityMul = 1;
+    for (let i = 0; i < this.skyMoonEntries.length; i++) {
+      const entry = this.skyMoonEntries[i];
+      const liveM = snap?.moons.find((m) => m.id === entry.id) ?? null;
+      const pose = computeSurfaceMoonSkyPose(
+        entry.moon,
+        this.localSimDays,
+        preSolar.planetRotationRad,
+        preSolar.sunDirX,
+        preSolar.sunDirY,
+        preSolar.sunDirZ,
+        liveM
+      );
+      if (entry.moon.shapeVariant === 'vagina') {
+        const engulfState = computeVaginaSkyEngulfment(
+          liveM?.relX ?? 0,
+          liveM?.relY ?? 145,
+          liveM?.relZ ?? 0,
+          liveM?.engulfmentFactor ?? 0
+        );
+        vaginaEngulfGlow = Math.max(vaginaEngulfGlow, engulfState.ambientGlowFactor);
+        vaginaCanopyOpacity = Math.max(vaginaCanopyOpacity, engulfState.canopyOpacity);
+        sunVisibilityMul = Math.min(sunVisibilityMul, engulfState.sunVisibilityFactor);
+        if (this.skyEngulfCanopy && this.skyEngulfUniforms) {
+          this.skyEngulfCanopy.visible = engulfState.canopyOpacity > 0.01 && !liveM?.destroyed;
+          this.skyEngulfUniforms.uOpacity.value = engulfState.canopyOpacity;
+          this.skyEngulfUniforms.uDropProgress.value = engulfState.canopyDropProgress;
+          this.skyEngulfUniforms.uTime.value = this.elapsedTime;
+          this.skyEngulfCanopy.position.set(this.playerPos.x, 0, this.playerPos.z);
+        }
+        entry.obj.visible =
+          pose.aboveHorizon &&
+          pose.apparentScale > 0.05 &&
+          engulfState.canopyOpacity < 0.78;
+        if (entry.obj.visible) {
+          entry.obj.position.set(
+            pose.dirX * pose.skyRadius,
+            pose.dirY * pose.skyRadius,
+            pose.dirZ * pose.skyRadius
+          );
+          entry.obj.scale.setScalar(entry.baseScale * pose.apparentScale);
+          entry.obj.lookAt(0, 0, 0);
+        }
+        if (engulfState.ambientGlowFactor > 0.15) {
+          this.cameraTrauma = Math.max(this.cameraTrauma, engulfState.ambientGlowFactor * 0.12);
+        }
+      } else {
+        entry.obj.visible = pose.aboveHorizon && pose.apparentScale > 0.05;
+        if (entry.obj.visible) {
+          entry.obj.position.set(
+            pose.dirX * pose.skyRadius,
+            pose.dirY * pose.skyRadius,
+            pose.dirZ * pose.skyRadius
+          );
+          entry.obj.scale.setScalar(entry.baseScale * pose.apparentScale);
+          entry.obj.rotation.y = this.localSimDays * 0.18;
+          if (entry.phaseUniforms) {
+            entry.phaseUniforms.uSunDir.value.set(
+              preSolar.sunDirX,
+              preSolar.sunDirY,
+              preSolar.sunDirZ
+            );
+            entry.phaseUniforms.uDayFactor.value = preSolar.dayFactor;
+            if (this.skyUniforms) {
+              entry.phaseUniforms.uSkyColor.value.copy(this.skyUniforms.uHorizon.value);
+            }
+          }
+        }
+      }
+      if (pose.eclipseFactor > maxEclipse) maxEclipse = pose.eclipseFactor;
+    }
+
+    const solar = computeSurfaceSolarCycle(
+      this.localSimDays,
+      this.startSimDays,
+      this.planet,
+      this.baseSunIntensity,
+      starPhase,
+      maxEclipse
+    );
+
+    const sunDist = 560;
+    const sx = solar.sunDirX * sunDist;
+    const sy = solar.sunDirY * sunDist;
+    const sz = solar.sunDirZ * sunDist;
+
+    if (this.sunMesh) {
+      this.sunMesh.position.set(sx, sy, sz);
+      this.sunMesh.visible = solar.sunDirY > -0.14 && sunVisibilityMul > 0.18;
+    }
+    if (this.coronaSprite) {
+      this.coronaSprite.position.set(sx, sy, sz);
+      this.coronaSprite.visible = solar.sunDirY > -0.18 && sunVisibilityMul > 0.06;
+      const baseCoronaOp = this.arrival?.starIsRemnant ? 0.88 : 0.72;
+      (this.coronaSprite.material as THREE.SpriteMaterial).opacity =
+        baseCoronaOp * sunVisibilityMul;
+    }
+    if (this.skyPulsarGroup) {
+      this.skyPulsarGroup.position.set(sx, sy, sz);
+      this.skyPulsarGroup.visible = solar.sunDirY > -0.18 && sunVisibilityMul > 0.18;
+    }
+
+    let supernovaGlow = 0;
+    if (snap) {
+      const cat = detectSurfaceOrbitalCatastrophe(
+        this.planetDestroyed,
+        this.lastOrbitalImpactSeq,
+        snap
+      );
+      supernovaGlow = cat.supernovaSkyGlow;
+
+      if (cat.incomingOrbitalImpact) {
+        this.lastOrbitalImpactSeq = snap.recentImpactSeq;
+        const maxR = this.getWalkMaxRadius();
+        const impAng = this.elapsedTime * 3.7 + snap.recentImpactSeq * 1.9;
+        const impDist = 26 + (snap.recentImpactSeq % 5) * Math.min(28, maxR * 0.2);
+        const ix = Math.cos(impAng) * impDist;
+        const iz = Math.sin(impAng) * impDist;
+        const iy = this.groundHeightAt(ix, iz);
+        _hitPos.set(ix, iy, iz);
+        this.weaponFx.spawnRing(ix, iy + 0.25, iz, cat.impactColorHex, 1.2, 22, 0.82, 0.96);
+        this.weaponFx.spawnSurfaceMushroom(_hitPos, 3.8 + cat.impactStrength * 3.5);
+        this.carveCraterAt(ix, iz, 10 + cat.impactStrength * 8, 2.2, 0.95);
+        this.damageStructuresAt(ix, iz, 18, Math.round(95 * cat.impactStrength));
+        this.handleExplosiveBlast(_hitPos, 18, 28, Math.round(95 * cat.impactStrength), 'orbital-rain', 'Orbital Bombardment');
+        this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.55 + cat.impactStrength * 0.35);
+        playWeaponSfx('orbital-impact');
+      }
+
+      if (this.skyBlackHoleGroup) {
+        if (cat.hasNearbyBlackHole && snap.blackHoles.length > 0) {
+          const bh = snap.blackHoles[0];
+          const bLen = Math.max(1, Math.hypot(bh.relX, bh.relY, bh.relZ));
+          const bx = bh.relX / bLen;
+          const by = Math.max(0.24, Math.abs(bh.relY) / bLen + 0.32);
+          const bz = bh.relZ / bLen;
+          const invB = 1 / Math.max(1e-5, Math.hypot(bx, by, bz));
+          this.skyBlackHoleGroup.visible = true;
+          this.skyBlackHoleGroup.position.set(bx * invB * 460, by * invB * 460, bz * invB * 460);
+          const bhScale = THREE.MathUtils.clamp((bh.worldRadius * 28) / Math.max(120, bLen), 0.7, 3.6);
+          this.skyBlackHoleGroup.scale.setScalar(bhScale);
+          this.skyBlackHoleGroup.lookAt(0, 0, 0);
+          if (this.skyBlackHoleDisk) {
+            this.skyBlackHoleDisk.rotation.z += dt * 2.8;
+          }
+          this.cameraTrauma = Math.max(this.cameraTrauma, Math.min(0.32, 0.08 * bhScale));
+        } else {
+          this.skyBlackHoleGroup.visible = false;
+        }
+      }
+
+      if (cat.planetExplodedNow) {
+        this.planetDestroyed = true;
+        this.planetDestroyedCause = cat.deathCause;
+        this.cameraTrauma = 1.0;
+        playWeaponSfx('planet-shatter');
+        for (let b = 0; b < 5; b++) {
+          const ba = (b / 5) * Math.PI * 2;
+          const bx = this.playerPos.x + Math.cos(ba) * (10 + b * 7);
+          const bz = this.playerPos.z + Math.sin(ba) * (10 + b * 7);
+          const by = this.groundHeightAt(bx, bz);
+          _hitPos.set(bx, by, bz);
+          this.weaponFx.spawnSurfaceMushroom(_hitPos, 8.5);
+          this.weaponFx.spawnRing(bx, by + 0.4, bz, 0xff5a1f, 2.0, 36, 1.2, 1.0);
+          this.carveCraterAt(bx, bz, 22, 4.2, 1.0);
+        }
+        this.damagePlayer(9999, 'planet-exploded', cat.deathCause);
+        this.callbacks.onPlanetDestroyed?.(cat.deathCause);
+      }
+    }
+
+    if (this.skyUniforms) {
+      this.skyUniforms.uSunDir.value.set(solar.sunDirX, solar.sunDirY, solar.sunDirZ);
+      const nightZ = _tmpColorA.setHex(0x030714);
+      const nightH = _tmpColorB.setHex(0x0b1630);
+      const sunsetH = _tmpColorC.setHex(0xe86b2c);
+      const fireCol = _tmpColorD.setHex(0xffb86c);
+
+      this.skyUniforms.uZenith.value
+        .copy(nightZ)
+        .lerp(this.skyBaseZenith, solar.dayFactor);
+      this.skyUniforms.uHorizon.value
+        .copy(nightH)
+        .lerp(this.skyBaseHorizon, solar.dayFactor)
+        .lerp(sunsetH, solar.twilightFactor * 0.68);
+      this.skyUniforms.uScatterTint.value
+        .copy(this.skyBaseScatter)
+        .lerp(sunsetH, solar.twilightFactor * 0.65);
+
+      const catFlare = this.planetDestroyed ? 0.92 : supernovaGlow;
+      if (catFlare > 0.02) {
+        this.skyUniforms.uZenith.value.lerp(fireCol, catFlare * 0.78);
+        this.skyUniforms.uHorizon.value.lerp(fireCol, catFlare * 0.9);
+      }
+
+      if (vaginaEngulfGlow > 0.02) {
+        const engulfCol = _tmpColorD.setHex(0x8e2e49);
+        this.skyUniforms.uZenith.value.lerp(engulfCol, vaginaEngulfGlow * 0.85);
+        this.skyUniforms.uHorizon.value.lerp(engulfCol, vaginaEngulfGlow * 0.88);
+      }
+
+      if (this.scene.fog instanceof THREE.FogExp2) {
+        this.scene.fog.color
+          .copy(nightH)
+          .lerp(this.skyBaseFog, solar.dayFactor)
+          .lerp(sunsetH, solar.twilightFactor * 0.55);
+        if (vaginaEngulfGlow > 0.02) {
+          this.scene.fog.color.lerp(_tmpColorD.setHex(0x8e2e49), vaginaEngulfGlow * 0.78);
+        }
+        if (catFlare > 0.02) {
+          this.scene.fog.color.lerp(fireCol, catFlare * 0.72);
+        }
+        if (this.scene.background instanceof THREE.Color) {
+          this.scene.background.copy(this.scene.fog.color);
+        }
+      }
+    }
+
+    if (this.keyLight) {
+      this.keyLight.position.set(
+        solar.sunDirX * 78,
+        Math.max(8, solar.sunDirY * 78),
+        solar.sunDirZ * 78
+      );
+      this.keyLight.intensity = solar.keyLightIntensity + (this.planetDestroyed ? 3.5 : 0);
+      this.keyLight.color
+        .set(starPhase === 'remnant' ? '#7dd3fc' : this.star.lightColor)
+        .lerp(_tmpColorC.setHex(0xff8c42), solar.twilightFactor * 0.65);
+    }
+    if (this.hemiLight) {
+      this.hemiLight.intensity = solar.hemiLightIntensity + vaginaEngulfGlow * 0.45;
+      this.hemiLight.color
+        .setHex(0x1b2c4e)
+        .lerp(this.skyBaseHorizon, solar.dayFactor)
+        .lerp(_tmpColorD.setHex(0xe87996), vaginaEngulfGlow * 0.75);
+    }
+    this.scene.environmentIntensity = 0.16 + solar.dayFactor * 0.42;
+
+    if (this.skyStarUniforms) {
+      this.skyStarUniforms.uOpacity.value =
+        solar.starVisibility * Math.max(0, 1 - vaginaCanopyOpacity);
+    }
+    if (this.skyAuroraUniforms) {
+      this.skyAuroraUniforms.uTime.value = this.elapsedTime;
+      this.skyAuroraUniforms.uOpacity.value = 0.18 + solar.nightGlowFactor * 0.65;
+    }
+    for (let i = 0; i < this.nightGlowHandles.length; i++) {
+      const h = this.nightGlowHandles[i];
+      h.material.emissiveIntensity =
+        h.dayIntensity + (h.nightIntensity - h.dayIntensity) * solar.nightGlowFactor;
+    }
+
+    const nowMs = performance.now();
+    if (nowMs - this.lastTimeHudPushMs >= 160 || this.planetDestroyed) {
+      this.lastTimeHudPushMs = nowMs;
+      this.callbacks.onTimeHudChange?.({
+        localClock: formatLocalClock(solar.localHour),
+        phaseLabel: solar.phaseLabel,
+        dayFactor: solar.dayFactor,
+        planetDestroyed: this.planetDestroyed,
+        planetDestroyedCause: this.planetDestroyedCause,
+      });
+    }
+  }
+
   private tick = (): void => {
     if (this.disposed || !this.renderer) return;
     const now = performance.now();
@@ -5107,6 +7012,7 @@ export class SurfaceWorldEngine {
     this.lastFrameMs = now;
 
     this.updatePlayer(deltaSec);
+    this.updateOrbitalAndDayNightSync(deltaSec);
     if (this.skyUniforms) {
       this.skyUniforms.uTime.value = this.elapsedTime;
     }
@@ -5147,14 +7053,22 @@ export class SurfaceWorldEngine {
         typeof document !== 'undefined' &&
         document.pointerLockElement === this.renderer?.domElement;
       if (this.isMouseFiring) {
-        this.fireActiveWeapon(!pointerLocked);
+        this.fireActiveWeapon(!pointerLocked && !this.sniperScoped);
       } else if (this.isButtonFiring || this.isKeyFiring) {
         this.fireActiveWeapon(false);
       }
     }
     this.updatePeople(deltaSec);
+    this.updateLivingEcosystem(deltaSec);
     const gFactor = THREE.MathUtils.clamp(this.planet.surfaceGravityG, 0.32, 2.2);
     const gravityAccel = 15.5 * (0.45 + gFactor * 0.55);
+    const maxR = this.getWalkMaxRadius();
+    const ballisticEnv = getPlanetBallisticEnv(
+      this.planet.id,
+      this.planet.surfaceStyle,
+      this.planet.surfaceGravityG,
+      this.elapsedTime
+    );
     this.weaponFx.update(
       Math.min(deltaSec, 0.05),
       (x, z) => this.groundHeightAt(x, z),
@@ -5164,12 +7078,21 @@ export class SurfaceWorldEngine {
       this.handleRadialExplosion,
       this.handleAntiGravLift,
       this.staticColliders,
-      this.isGasGiant ? 31 : 52,
+      maxR,
       gravityAccel,
       this.handleDiscBounce,
       this.handleMiniNukeDetonate,
       this.checkSurfaceDiscNpcHit,
       this.getNpcAttachPos
+    );
+    this.weaponFx.updateBallistics(
+      Math.min(deltaSec, 0.05),
+      ballisticEnv,
+      (x, z) => this.groundHeightAt(x, z),
+      maxR,
+      this.checkBallisticRoundHit,
+      this.handleGrenadeDetonate,
+      this.handleOrbitalStrikeImpact
     );
     this.updateSummitPlume(deltaSec);
     const vmYawDelta = wrapAngleDelta(this.yaw - this.prevVmYaw);
@@ -5346,7 +7269,9 @@ export class SurfaceWorldEngine {
       }
     }
     this.activePointers.clear();
+    this.mouseButtons = createSurfaceMouseButtonState();
     this.dragMode = 'none';
+    this.setSniperScoped(false);
   };
 
   private handleContextMenu = (e: MouseEvent): void => {
@@ -5356,6 +7281,12 @@ export class SurfaceWorldEngine {
   private handleWheel = (e: WheelEvent): void => {
     e.preventDefault();
     const dir = -Math.sign(e.deltaY);
+    if (this.activeWeapon === 'sniper-rifle') {
+      if (dir !== 0) {
+        this.adjustSniperZoom(dir);
+      }
+      return;
+    }
     this.camera.getWorldDirection(_camForward);
     _camForward.y = 0;
     if (_camForward.lengthSq() < 0.0001) _camForward.set(0, 0, -1);
@@ -5383,7 +7314,9 @@ export class SurfaceWorldEngine {
           this.fireActiveWeapon(false);
         }
       } else if (e.button === 2) {
-        if (this.activeWeapon === 'sticky-c4' && this.weaponFx.getPlantedC4Count() > 0) {
+        if (this.activeWeapon === 'sniper-rifle') {
+          this.toggleSniperScope();
+        } else if (this.activeWeapon === 'sticky-c4' && this.weaponFx.getPlantedC4Count() > 0) {
           this.detonateStickyC4();
         } else {
           document.exitPointerLock?.();
@@ -5392,13 +7325,65 @@ export class SurfaceWorldEngine {
       return;
     }
 
-    if (
-      this.activeWeapon === 'sticky-c4' &&
-      e.pointerType === 'mouse' &&
-      e.button === 2 &&
-      this.weaponFx.getPlantedC4Count() > 0
-    ) {
-      this.detonateStickyC4();
+    if (e.pointerType === 'mouse') {
+      if (
+        this.activeWeapon === 'sticky-c4' &&
+        e.button === 2 &&
+        this.weaponFx.getPlantedC4Count() > 0
+      ) {
+        this.detonateStickyC4();
+        return;
+      }
+
+      const wasIdle =
+        !this.mouseButtons.leftDown &&
+        !this.mouseButtons.rightDown &&
+        !this.mouseButtons.middleDown;
+      if (wasIdle) {
+        try {
+          this.renderer.domElement.setPointerCapture(e.pointerId);
+        } catch {
+          void 0;
+        }
+        this.pointerDownX = e.clientX;
+        this.pointerDownY = e.clientY;
+        this.lastPointerX = e.clientX;
+        this.lastPointerY = e.clientY;
+      }
+      this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (this.activeWeapon === 'sniper-rifle' && e.button === 2) {
+        if (!this.sniperScoped) {
+          this.setSniperScoped(true);
+          this.sniperScopeOpenedOnDown = true;
+        } else {
+          this.sniperScopeOpenedOnDown = false;
+        }
+      }
+
+      const hasWeapon = this.activeWeapon !== 'none';
+      this.mouseButtons = applySurfaceMouseDown(this.mouseButtons, e.button, hasWeapon, e.shiftKey);
+      this.dragMode = this.mouseButtons.lookActive
+        ? 'look'
+        : this.mouseButtons.moveActive
+          ? 'move'
+          : 'none';
+
+      if (hasWeapon && e.button === 0) {
+        if (this.sniperScoped) {
+          this.aimPointerNdc.set(0, 0);
+        } else {
+          this.updateAimNdc(e);
+        }
+        if (this.activeWeapon === 'force-shove') {
+          this.repulsorCharging = true;
+          this.repulsorChargeSec = 0;
+          this.repulsorChargeUseCursor = !this.sniperScoped;
+        } else {
+          this.isMouseFiring = true;
+          this.fireActiveWeapon(!this.sniperScoped);
+        }
+      }
       return;
     }
 
@@ -5411,28 +7396,7 @@ export class SurfaceWorldEngine {
       this.pointerDownY = e.clientY;
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
-
-      if (this.activeWeapon !== 'none' && e.pointerType === 'mouse' && e.button === 0) {
-        this.updateAimNdc(e);
-        this.dragMode = 'none';
-        if (this.activeWeapon === 'force-shove') {
-          this.repulsorCharging = true;
-          this.repulsorChargeSec = 0;
-          this.repulsorChargeUseCursor = true;
-        } else {
-          this.isMouseFiring = true;
-          this.fireActiveWeapon(true);
-        }
-        return;
-      }
-
-      // When armed on PC, Right-click looks freely; Middle-click or Shift moves.
-      // When unarmed or on touch, 1-finger drag / Left-click looks freely.
-      if (this.activeWeapon !== 'none' && e.pointerType === 'mouse') {
-        this.dragMode = e.button === 1 || e.shiftKey ? 'move' : 'look';
-      } else {
-        this.dragMode = e.button === 2 || e.button === 1 || e.shiftKey ? 'move' : 'look';
-      }
+      this.dragMode = 'look';
     } else if (this.activePointers.size === 2) {
       this.isMouseFiring = false;
       this.touchHadMulti = true;
@@ -5445,9 +7409,12 @@ export class SurfaceWorldEngine {
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
+    const scopeSens = this.sniperScoped
+      ? computeSniperSensitivityScale(this.currentCameraFov)
+      : 1;
     const isPointerLocked = document.pointerLockElement === this.renderer.domElement;
     if (isPointerLocked) {
-      const sens = 0.0024;
+      const sens = 0.0024 * scopeSens;
       this.aimPointerNdc.set(0, 0);
       this.targetYaw -= e.movementX * sens;
       this.targetPitch = THREE.MathUtils.clamp(
@@ -5459,16 +7426,16 @@ export class SurfaceWorldEngine {
     }
 
     if (this.activeWeapon !== 'none' && e.pointerType === 'mouse') {
-      this.updateAimNdc(e);
-    }
-    if (this.isMouseFiring && e.pointerType === 'mouse') {
-      return;
+      if (this.sniperScoped) {
+        this.aimPointerNdc.set(0, 0);
+      } else {
+        this.updateAimNdc(e);
+      }
     }
 
     if (!this.activePointers.has(e.pointerId)) return;
     this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-    // MOBILE-FIRST 2-FINGER DRAG MOVEMENT ON PLANET SURFACE!
     if (this.activePointers.size === 2) {
       const pts = Array.from(this.activePointers.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
@@ -5489,7 +7456,6 @@ export class SurfaceWorldEngine {
       _camForward.normalize();
       _camRight.crossVectors(_camForward, _worldUp).normalize();
 
-      // Drag 2 fingers UP to walk forward, DOWN to walk back, LEFT/RIGHT to strafe
       const forwardMove = -dragDy * 0.058 + pinchDelta * 0.04;
       const strafeMove = dragDx * 0.052;
       const moveX = _camForward.x * forwardMove + _camRight.x * strafeMove;
@@ -5507,8 +7473,7 @@ export class SurfaceWorldEngine {
     this.lastPointerY = e.clientY;
 
     if (this.dragMode === 'look') {
-      // Standard non-inverted PC FPS mouse look: move right -> look right, move up -> look up
-      const sens = e.pointerType === 'touch' ? 0.0052 : 0.0038;
+      const sens = (e.pointerType === 'touch' ? 0.0052 : 0.0038) * scopeSens;
       this.targetYaw -= dx * sens;
       this.targetPitch = THREE.MathUtils.clamp(
         this.targetPitch - dy * sens,
@@ -5529,19 +7494,67 @@ export class SurfaceWorldEngine {
   };
 
   private handlePointerUp = (e: PointerEvent): void => {
-    const wasMouseFiring = this.isMouseFiring && e.pointerType === 'mouse';
-    if (wasMouseFiring) {
-      this.isMouseFiring = false;
-    }
-    const wasChargingRepulsor =
-      this.repulsorCharging &&
-      e.pointerType === 'mouse' &&
-      (e.button === 0 || e.type === 'pointercancel');
-    if (wasChargingRepulsor) {
-      this.releaseRepulsor();
+    if (document.pointerLockElement === this.renderer.domElement) {
+      if (e.pointerType === 'mouse' && (e.button === 0 || e.type === 'pointercancel')) {
+        this.isMouseFiring = false;
+        if (this.repulsorCharging) {
+          this.releaseRepulsor();
+        }
+      }
+      return;
     }
 
-    if (document.pointerLockElement === this.renderer.domElement) {
+    if (e.pointerType === 'mouse') {
+      const prevDragMode = this.dragMode;
+      const wasMouseFiring = this.isMouseFiring;
+      const hasWeapon = this.activeWeapon !== 'none';
+      const remainingMask = e.type === 'pointercancel' ? 0 : e.buttons;
+      this.mouseButtons = applySurfaceMouseUp(this.mouseButtons, e.button, remainingMask, hasWeapon);
+      this.isMouseFiring = this.mouseButtons.firing;
+
+      if (this.repulsorCharging && (e.button === 0 || e.type === 'pointercancel')) {
+        this.releaseRepulsor();
+      }
+
+      if (
+        this.activeWeapon === 'sniper-rifle' &&
+        e.button === 2 &&
+        this.sniperScoped &&
+        !this.sniperScopeOpenedOnDown
+      ) {
+        const dx = e.clientX - this.pointerDownX;
+        const dy = e.clientY - this.pointerDownY;
+        if (dx * dx + dy * dy < 100) {
+          this.setSniperScoped(false);
+        }
+      }
+
+      this.dragMode = this.mouseButtons.lookActive
+        ? 'look'
+        : this.mouseButtons.moveActive
+          ? 'move'
+          : 'none';
+
+      if (remainingMask === 0) {
+        this.activePointers.delete(e.pointerId);
+        try {
+          this.renderer.domElement.releasePointerCapture(e.pointerId);
+        } catch {
+          void 0;
+        }
+        const wasTap =
+          !wasMouseFiring &&
+          this.activeWeapon === 'none' &&
+          e.button === 0 &&
+          prevDragMode === 'look';
+        if (wasTap) {
+          const dx = e.clientX - this.pointerDownX;
+          const dy = e.clientY - this.pointerDownY;
+          if (dx * dx + dy * dy < 120) {
+            this.tryTapPerson(e);
+          }
+        }
+      }
       return;
     }
 
@@ -5550,7 +7563,7 @@ export class SurfaceWorldEngine {
     try {
       this.renderer.domElement.releasePointerCapture(e.pointerId);
     } catch {
-      // ignore
+      void 0;
     }
 
     if (this.activePointers.size === 1) {
@@ -5559,13 +7572,8 @@ export class SurfaceWorldEngine {
       this.lastPointerY = rem.y;
       this.dragMode = 'look';
     } else if (this.activePointers.size === 0) {
-      const wasTap =
-        !wasMouseFiring &&
-        this.activeWeapon === 'none' &&
-        (e.pointerType === 'touch' || e.button === 0) &&
-        this.dragMode === 'look';
+      const wasTap = this.activeWeapon === 'none' && this.dragMode === 'look';
       this.dragMode = 'none';
-
       if (wasSingle && wasTap) {
         const dx = e.clientX - this.pointerDownX;
         const dy = e.clientY - this.pointerDownY;

@@ -10,7 +10,7 @@ export {
   type OrbitalWeaponSpec,
 } from './orbitalWeaponCatalog';
 
-export type SurfaceWeaponCategoryId = 'guns' | 'physics' | 'chaos';
+export type SurfaceWeaponCategoryId = 'guns' | 'heavy' | 'physics' | 'chaos';
 
 export interface SurfaceWeaponCategorySpec {
   id: SurfaceWeaponCategoryId;
@@ -20,6 +20,7 @@ export interface SurfaceWeaponCategorySpec {
 
 export const SURFACE_WEAPON_CATEGORIES: readonly SurfaceWeaponCategorySpec[] = [
   { id: 'guns', label: 'Guns', accentHex: '#EF4444' },
+  { id: 'heavy', label: 'Heavy', accentHex: '#38BDF8' },
   { id: 'physics', label: 'Physics', accentHex: '#A855F7' },
   { id: 'chaos', label: 'Chaos', accentHex: '#F97316' },
 ] as const;
@@ -30,6 +31,10 @@ export type SurfaceWeaponId =
   | 'scatter-shot'
   | 'flamethrower'
   | 'sticky-c4'
+  | 'sniper-rifle'
+  | 'rotary-minigun'
+  | 'grenade-launcher'
+  | 'orbital-strike'
   | 'force-shove'
   | 'bounce-cannon'
   | 'grapple-hook'
@@ -60,10 +65,10 @@ export const SURFACE_WEAPONS: readonly SurfaceWeaponSpec[] = [
     shortLabel: 'Rifle',
     cooldownSec: 0.11,
     impulse: 15.0,
-    radius: 64.0,
+    radius: 165.0,
     continuous: true,
     accentHex: '#38BDF8',
-    description: 'Lethal hitscan rifle with 2.6x headshots',
+    description: 'Ballistic rifle affected by gravity & planetary wind',
   },
   {
     id: 'scatter-shot',
@@ -72,10 +77,10 @@ export const SURFACE_WEAPONS: readonly SurfaceWeaponSpec[] = [
     shortLabel: 'Breacher',
     cooldownSec: 0.44,
     impulse: 21.0,
-    radius: 26.0,
+    radius: 56.0,
     continuous: true,
     accentHex: '#FBBF24',
-    description: 'Close-range gibbing & biodome glass shatter',
+    description: 'Heavy buckshot spread that shatters domes & gibs',
   },
   {
     id: 'flamethrower',
@@ -87,7 +92,7 @@ export const SURFACE_WEAPONS: readonly SurfaceWeaponSpec[] = [
     radius: 15.0,
     continuous: true,
     accentHex: '#F97316',
-    description: 'Ignites colonists & sets colony ablaze',
+    description: 'Ignites colonists, aliens & sets colony ablaze',
   },
   {
     id: 'sticky-c4',
@@ -100,6 +105,54 @@ export const SURFACE_WEAPONS: readonly SurfaceWeaponSpec[] = [
     continuous: false,
     accentHex: '#EF4444',
     description: 'Stick to domes or NPCs; RMB / G to detonate',
+  },
+  {
+    id: 'sniper-rifle',
+    category: 'heavy',
+    name: 'Rail Sniper',
+    shortLabel: 'Sniper',
+    cooldownSec: 0.85,
+    impulse: 28.0,
+    radius: 320.0,
+    continuous: false,
+    accentHex: '#38BDF8',
+    description: 'Right-Click ADS scope; high-vel piercing ballistic slug',
+  },
+  {
+    id: 'rotary-minigun',
+    category: 'heavy',
+    name: 'Vulcan Minigun',
+    shortLabel: 'Minigun',
+    cooldownSec: 0.055,
+    impulse: 11.0,
+    radius: 155.0,
+    continuous: true,
+    accentHex: '#F59E0B',
+    description: 'High-ROF tracer storm shredding swarms & drones',
+  },
+  {
+    id: 'grenade-launcher',
+    category: 'heavy',
+    name: '40mm Frag Mortar',
+    shortLabel: 'Grenade',
+    cooldownSec: 0.62,
+    impulse: 25.0,
+    radius: 13.0,
+    continuous: false,
+    accentHex: '#10B981',
+    description: 'Bouncing gravity-arced frag grenades (watch blast!)',
+  },
+  {
+    id: 'orbital-strike',
+    category: 'heavy',
+    name: 'Orbital Targeter',
+    shortLabel: 'Orbital',
+    cooldownSec: 2.2,
+    impulse: 38.0,
+    radius: 26.0,
+    continuous: false,
+    accentHex: '#EC4899',
+    description: 'Laser-locks ground for a devastating sky beam strike',
   },
   {
     id: 'force-shove',

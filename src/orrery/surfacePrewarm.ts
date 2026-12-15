@@ -54,10 +54,7 @@ export function prewarmPlanetSurface(planet: PlanetData): void {
 
   const isGasGiant =
     planet.surfaceStyle === 'jupiter' ||
-    planet.surfaceStyle === 'saturn' ||
-    planet.surfaceStyle === 'uranus' ||
-    planet.surfaceStyle === 'neptune' ||
-    planet.surfaceStyle === 'subneptune';
+    planet.surfaceStyle === 'saturn';
   if (isGasGiant) return;
 
   if (bakedBuffersCache.has(planet.id) || pendingBakeIds.has(planet.id)) return;

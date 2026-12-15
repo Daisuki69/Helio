@@ -1,6 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Shield, Users } from 'lucide-react';
 import { ControlDock } from './components/ControlDock';
-import { OrreryViewport, type OrbitalWeaponActions } from './components/OrreryViewport';
+import {
+  OrreryViewport,
+  type OrbitalWeaponActions,
+  type SurfaceOrbitalBridge,
+} from './components/OrreryViewport';
 import { PerfOverlay } from './components/PerfOverlay';
 import { ThumbMovePad } from './components/ThumbMovePad';
 import { TopBar } from './components/TopBar';
@@ -10,6 +15,7 @@ import type {
   OrreryOptions,
   ProximityApproach,
 } from './orrery/OrreryEngine';
+import type { PlanetPopulationSnapshot } from './orrery/orbitalCivilization';
 import { audioEngine } from './orrery/audioEngine';
 import { playWeaponSfx } from './orrery/sfx';
 import type { SurfaceArrivalState } from './orrery/step4Mechanics';
@@ -57,6 +63,7 @@ export default function App() {
   const [armedOrbitalWeapon, setArmedOrbitalWeapon] = useState<OrbitalWeaponId | null>(null);
   const [weaponCharge, setWeaponCharge] = useState(0);
   const [planetIntegrity, setPlanetIntegrity] = useState<Record<string, PlanetIntegrityState>>({});
+  const [planetPopulations, setPlanetPopulations] = useState<Record<string, PlanetPopulationSnapshot>>({});
   const [isAudioMuted, setIsAudioMuted] = useState(() => initialPrefs.isAudioMuted);
 
   const [viewMode, setViewMode] = useState<'orbital' | 'surface'>('orbital');
@@ -70,6 +77,7 @@ export default function App() {
   const reentryTimerRef = useRef<number | null>(null);
   const movePadHandlerRef = useRef<((f: number, r: number, v?: number) => void) | null>(null);
   const weaponActionsRef = useRef<OrbitalWeaponActions | null>(null);
+  const surfaceOrbitalBridgeRef = useRef<SurfaceOrbitalBridge | null>(null);
 
   const [options, setOptions] = useState<OrreryOptions>({
     showOrbits: initialPrefs.showOrbits,
@@ -270,6 +278,20 @@ export default function App() {
       if (viewMode === 'surface') {
         if (e.key === 'Escape' && !document.pointerLockElement) {
           handleLaunchToOrbit();
+        } else if (e.key === 't' || e.key === 'T') {
+          setOptions((prev) => ({ ...prev, isPlaying: !prev.isPlaying }));
+        } else if (e.key === ']') {
+          setOptions((prev) => {
+            const sign = prev.timeScaleDaysPerSec < 0 ? -1 : 1;
+            const nextAbs = Math.min(365, Math.max(0.05, Math.abs(prev.timeScaleDaysPerSec) * 2.5));
+            return { ...prev, isPlaying: true, timeScaleDaysPerSec: nextAbs * sign };
+          });
+        } else if (e.key === '[') {
+          setOptions((prev) => {
+            const sign = prev.timeScaleDaysPerSec < 0 ? -1 : 1;
+            const nextAbs = Math.min(365, Math.max(0.05, Math.abs(prev.timeScaleDaysPerSec) / 2.5));
+            return { ...prev, timeScaleDaysPerSec: nextAbs * sign };
+          });
         }
         return;
       }
@@ -379,6 +401,11 @@ export default function App() {
   );
 
   const armedOrbitalSpec = armedOrbitalWeapon ? getOrbitalWeapon(armedOrbitalWeapon) : null;
+  const focusedPlanetObj = useMemo(
+    () => (focusedBodyId ? solarSystem.planets.find((p) => p.id === focusedBodyId) ?? null : null),
+    [focusedBodyId, solarSystem.planets]
+  );
+  const focusedPopulation = focusedBodyId ? planetPopulations[focusedBodyId] ?? null : null;
   const activeVeilOpacity = Math.max(
     viewMode === 'orbital' ? (proximityApproach?.cloudVeilOpacity ?? 0) : 0,
     entryFlashOpacity
@@ -402,12 +429,14 @@ export default function App() {
         planetIntegrity={planetIntegrity}
         moveInputHandlerRef={movePadHandlerRef}
         weaponActionsRef={weaponActionsRef}
+        surfaceOrbitalBridgeRef={surfaceOrbitalBridgeRef}
         onSelectBody={handleSelectBody}
         onTelemetryTick={() => {}}
         onProximityChange={setProximityApproach}
         onEnterPlanetSurface={handleEnterPlanetSurface}
         onPlanetIntegrityChange={setPlanetIntegrity}
         onWeaponChargeChange={setWeaponCharge}
+        onPopulationChange={setPlanetPopulations}
       />
 
       {viewMode === 'orbital' && (
@@ -417,6 +446,45 @@ export default function App() {
             onToggleAudioMute={handleToggleAudioMute}
             isHudCollapsed={isHudCollapsed}
           />
+
+          {focusedPlanetObj && focusedPopulation && (
+            <div
+              aria-label="Planetary population and orbital defenses"
+              className="fixed top-14 right-3 sm:right-4 z-30 pointer-events-none flex items-center gap-2.5 px-3 py-1.5 rounded-lg bg-[#090d16]/90 border border-slate-700/80 text-[11px] font-mono shadow-lg"
+            >
+              <span
+                aria-hidden="true"
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{ backgroundColor: focusedPlanetObj.swatchColor }}
+              />
+              <span className="font-sans font-semibold text-white truncate max-w-[105px]">
+                {focusedPlanetObj.name}
+              </span>
+              <span className="flex items-center gap-1 text-slate-200">
+                <Users className="w-3 h-3 text-sky-400 shrink-0" />
+                <span>{focusedPopulation.formatted}</span>
+              </span>
+              <span className="flex items-center gap-1 text-slate-300">
+                <Shield className="w-3 h-3 text-cyan-400 shrink-0" />
+                <span>
+                  {focusedPopulation.defenseSatsAlive}/{focusedPopulation.defenseSatsMax}
+                </span>
+              </span>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider ${
+                  focusedPopulation.status === 'extinct'
+                    ? 'bg-red-950/90 text-red-400 border border-red-500/60'
+                    : focusedPopulation.status === 'evacuating'
+                      ? 'bg-amber-950/90 text-amber-300 border border-amber-500/60 animate-pulse'
+                      : focusedPopulation.status === 'alert'
+                        ? 'bg-amber-950/70 text-amber-200 border border-amber-600/50'
+                        : 'bg-emerald-950/80 text-emerald-300 border border-emerald-600/50'
+                }`}
+              >
+                {focusedPopulation.status}
+              </span>
+            </div>
+          )}
 
           {/* Mobile Center Crosshair when Orbital Weapon is Equipped */}
           {isMobile && armedOrbitalSpec && (
@@ -536,9 +604,12 @@ export default function App() {
             planet={surfacePlanet}
             star={solarSystem.star}
             arrival={surfaceArrival}
+            options={options}
+            orbitalBridgeRef={surfaceOrbitalBridgeRef}
             isMobile={isMobile}
             isPadCollapsed={isPadCollapsed}
             isAudioMuted={isAudioMuted}
+            onUpdateOptions={handleUpdateOptions}
             onToggleAudioMute={handleToggleAudioMute}
             onTogglePadCollapse={() => setIsPadCollapsed((v) => !v)}
             onLaunchToOrbit={handleLaunchToOrbit}

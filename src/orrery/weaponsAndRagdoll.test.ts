@@ -24,11 +24,11 @@ import {
 } from './weaponsAndRagdoll';
 
 describe('orbital weapons, planet destruction, and black hole physics', () => {
-  it('exposes 16 deduplicated orbital weapons (4 categories x 4) and 12 categorized surface weapons (3 x 4)', () => {
+  it('exposes 16 deduplicated orbital weapons (4 categories x 4) and 16 categorized surface weapons (4 x 4)', () => {
     assert.equal(ORBITAL_WEAPON_CATEGORIES.length, 4);
     assert.equal(ORBITAL_WEAPONS.length, 16);
-    assert.equal(SURFACE_WEAPON_CATEGORIES.length, 3);
-    assert.equal(SURFACE_WEAPONS.length, 12);
+    assert.equal(SURFACE_WEAPON_CATEGORIES.length, 4);
+    assert.equal(SURFACE_WEAPONS.length, 16);
     for (const cat of ORBITAL_WEAPON_CATEGORIES) {
       assert.equal(getOrbitalWeaponsByCategory(cat.id).length, 4);
     }

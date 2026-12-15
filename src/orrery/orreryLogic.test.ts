@@ -109,6 +109,7 @@ describe('VaginaOrbitSimulator 2-body precessing orbit', () => {
       quaternion: new THREE.Quaternion(),
       stretchAmount: 0,
       thrustPulse: 0,
+      engulfmentFactor: 0,
       isClimaxWindow: false,
     };
     const poseB: VaginaMoonPose = {
@@ -116,6 +117,7 @@ describe('VaginaOrbitSimulator 2-body precessing orbit', () => {
       quaternion: new THREE.Quaternion(),
       stretchAmount: 0,
       thrustPulse: 0,
+      engulfmentFactor: 0,
       isClimaxWindow: false,
     };
 

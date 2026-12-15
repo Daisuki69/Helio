@@ -483,8 +483,14 @@ export class FirstPersonWeaponViewmodel {
     return out.copy(mainCamera.position).addScaledVector(_camDirScratch, worldDepth);
   }
 
+  private adsHidden = false;
+
+  public setAdsHidden(hidden: boolean): void {
+    this.adsHidden = hidden;
+  }
+
   public render(renderer: THREE.WebGLRenderer): void {
-    if (!this.pivotGroup.visible || !this.activeRig) return;
+    if (this.adsHidden || !this.pivotGroup.visible || !this.activeRig) return;
     const prevAutoClear = renderer.autoClear;
     renderer.autoClear = false;
     renderer.clearDepth();
@@ -1529,6 +1535,151 @@ export class FirstPersonWeaponViewmodel {
         root.add(nose);
 
         muzzleAnchor.position.set(0, 0.022, -0.53);
+        break;
+      }
+
+      case 'sniper-rifle': {
+        const chassis = new THREE.Mesh(
+          this.track(createBeveledBoxGeo(0.062, 0.078, 0.42, 0.007)),
+          this.matDarkAlloy
+        );
+        chassis.position.set(0, 0.004, -0.14);
+        root.add(chassis);
+
+        const barrel = new THREE.Mesh(
+          this.track(new THREE.CylinderGeometry(0.015, 0.02, 0.56, 12)),
+          this.matTitanium
+        );
+        barrel.rotation.x = Math.PI * 0.5;
+        barrel.position.set(0, 0.02, -0.48);
+        root.add(barrel);
+
+        const brake = new THREE.Mesh(
+          this.track(createBeveledBoxGeo(0.044, 0.036, 0.075, 0.005)),
+          this.matObsidian
+        );
+        brake.position.set(0, 0.02, -0.77);
+        root.add(brake);
+
+        const scopeTube = new THREE.Mesh(
+          this.track(new THREE.CylinderGeometry(0.022, 0.018, 0.24, 14)),
+          this.matObsidian
+        );
+        scopeTube.rotation.x = Math.PI * 0.5;
+        scopeTube.position.set(0, 0.076, -0.16);
+        root.add(scopeTube);
+
+        const scopeLens = new THREE.Mesh(
+          this.track(new THREE.CylinderGeometry(0.02, 0.02, 0.012, 14)),
+          accentMat
+        );
+        scopeLens.rotation.x = Math.PI * 0.5;
+        scopeLens.position.set(0, 0.076, -0.28);
+        root.add(scopeLens);
+
+        muzzleAnchor.position.set(0, 0.02, -0.81);
+        break;
+      }
+
+      case 'rotary-minigun': {
+        const receiver = new THREE.Mesh(
+          this.track(createBeveledBoxGeo(0.115, 0.11, 0.28, 0.01)),
+          this.matDarkAlloy
+        );
+        receiver.position.set(0, -0.01, -0.1);
+        root.add(receiver);
+
+        const drum = new THREE.Mesh(
+          this.track(new THREE.CylinderGeometry(0.068, 0.068, 0.12, 16)),
+          this.matObsidian
+        );
+        drum.position.set(0, -0.095, -0.12);
+        root.add(drum);
+
+        const spinCluster = new THREE.Group();
+        spinCluster.position.set(0, 0.008, -0.44);
+        const barrelGeo = this.track(new THREE.CylinderGeometry(0.011, 0.011, 0.44, 8));
+        barrelGeo.rotateX(Math.PI * 0.5);
+        for (let i = 0; i < 6; i++) {
+          const ang = (i / 6) * Math.PI * 2;
+          const b = new THREE.Mesh(barrelGeo, this.matTitanium);
+          b.position.set(Math.cos(ang) * 0.036, Math.sin(ang) * 0.036, 0);
+          spinCluster.add(b);
+        }
+        const clampRing = new THREE.Mesh(
+          this.track(new THREE.TorusGeometry(0.044, 0.009, 8, 18)),
+          accentMat
+        );
+        clampRing.position.set(0, 0, -0.14);
+        spinCluster.add(clampRing);
+        root.add(spinCluster);
+        spinGroup = spinCluster;
+
+        muzzleAnchor.position.set(0, 0.008, -0.68);
+        break;
+      }
+
+      case 'grenade-launcher': {
+        const frame = new THREE.Mesh(
+          this.track(createBeveledBoxGeo(0.088, 0.082, 0.34, 0.008)),
+          this.matDarkAlloy
+        );
+        frame.position.set(0, 0.01, -0.14);
+        root.add(frame);
+
+        const cylinder = new THREE.Mesh(
+          this.track(new THREE.CylinderGeometry(0.066, 0.066, 0.14, 12)),
+          this.matObsidian
+        );
+        cylinder.rotation.x = Math.PI * 0.5;
+        cylinder.position.set(0, -0.01, -0.2);
+        root.add(cylinder);
+        spinGroup = cylinder;
+
+        const barrel = new THREE.Mesh(
+          this.track(new THREE.CylinderGeometry(0.036, 0.038, 0.24, 14)),
+          this.matTitanium
+        );
+        barrel.rotation.x = Math.PI * 0.5;
+        barrel.position.set(0, 0.016, -0.39);
+        root.add(barrel);
+
+        const sight = new THREE.Mesh(
+          this.track(createBeveledBoxGeo(0.04, 0.03, 0.015, 0.003)),
+          accentMat
+        );
+        sight.position.set(0, 0.068, -0.3);
+        root.add(sight);
+
+        muzzleAnchor.position.set(0, 0.016, -0.52);
+        break;
+      }
+
+      case 'orbital-strike': {
+        const unit = new THREE.Mesh(
+          this.track(createBeveledBoxGeo(0.095, 0.085, 0.24, 0.01)),
+          this.matDarkAlloy
+        );
+        unit.position.set(0, 0.01, -0.12);
+        root.add(unit);
+
+        const dish = new THREE.Mesh(
+          this.track(new THREE.ConeGeometry(0.062, 0.038, 16, 1, true)),
+          this.matTitanium
+        );
+        dish.rotation.x = Math.PI * 0.5;
+        dish.position.set(0, 0.02, -0.27);
+        root.add(dish);
+
+        const emitter = new THREE.Mesh(
+          this.track(new THREE.OctahedronGeometry(0.022, 0)),
+          accentMat
+        );
+        emitter.position.set(0, 0.02, -0.29);
+        root.add(emitter);
+        spinGroup = emitter;
+
+        muzzleAnchor.position.set(0, 0.02, -0.34);
         break;
       }
 

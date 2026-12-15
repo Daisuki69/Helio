@@ -36,6 +36,16 @@ export type WeaponSfxKind =
   | 'planet-restore'
   | 'pulse-blaster'
   | 'scatter-shot'
+  | 'sniper-shot'
+  | 'minigun-shot'
+  | 'grenade-launch'
+  | 'orbital-designate'
+  | 'orbital-impact'
+  | 'drone-fire'
+  | 'drone-crash'
+  | 'player-hurt'
+  | 'player-death'
+  | 'alien-screech'
   | 'force-shove'
   | 'vortex-gun'
   | 'vortex-detonate'
@@ -1038,6 +1048,126 @@ export function playWeaponSfx(kind: WeaponSfxKind): void {
     osc.connect(g).connect(master);
     osc.start(now);
     osc.stop(now + 0.9);
+  } else if (kind === 'sniper-shot') {
+    playFilteredNoise(ctx, master, now, 0.42, 'highpass', 1800, 320, 0.65, 1.1);
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(240, now);
+    osc.frequency.exponentialRampToValueAtTime(38, now + 0.34);
+    g.gain.setValueAtTime(0.45, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+    osc.connect(g).connect(master);
+    osc.start(now);
+    osc.stop(now + 0.38);
+  } else if (kind === 'minigun-shot') {
+    playFilteredNoise(ctx, master, now, 0.075, 'bandpass', 1400, 620, 0.34, 1.6);
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(190, now);
+    osc.frequency.exponentialRampToValueAtTime(68, now + 0.06);
+    g.gain.setValueAtTime(0.22, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.068);
+    osc.connect(g).connect(master);
+    osc.start(now);
+    osc.stop(now + 0.072);
+  } else if (kind === 'grenade-launch') {
+    playFilteredNoise(ctx, master, now, 0.16, 'lowpass', 620, 140, 0.38, 1.2);
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(185, now);
+    osc.frequency.exponentialRampToValueAtTime(52, now + 0.15);
+    g.gain.setValueAtTime(0.42, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
+    osc.connect(g).connect(master);
+    osc.start(now);
+    osc.stop(now + 0.18);
+  } else if (kind === 'orbital-designate') {
+    [740, 1110, 1480].forEach((f, idx) => {
+      const t = now + idx * 0.12;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(f, t);
+      g.gain.setValueAtTime(0.22, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.11);
+      osc.connect(g).connect(master);
+      osc.start(t);
+      osc.stop(t + 0.12);
+    });
+  } else if (kind === 'orbital-impact') {
+    playFilteredNoise(ctx, master, now, 1.1, 'lowpass', 1400, 95, 0.72, 0.9);
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(140, now);
+    osc.frequency.exponentialRampToValueAtTime(24, now + 0.95);
+    g.gain.setValueAtTime(0.55, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.98);
+    osc.connect(g).connect(master);
+    osc.start(now);
+    osc.stop(now + 1.0);
+  } else if (kind === 'drone-fire') {
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(920, now);
+    osc.frequency.exponentialRampToValueAtTime(260, now + 0.12);
+    g.gain.setValueAtTime(0.2, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.13);
+    osc.connect(g).connect(master);
+    osc.start(now);
+    osc.stop(now + 0.14);
+  } else if (kind === 'drone-crash') {
+    playFilteredNoise(ctx, master, now, 0.65, 'lowpass', 950, 110, 0.54, 1.1);
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(220, now);
+    osc.frequency.exponentialRampToValueAtTime(34, now + 0.52);
+    g.gain.setValueAtTime(0.38, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.55);
+    osc.connect(g).connect(master);
+    osc.start(now);
+    osc.stop(now + 0.58);
+  } else if (kind === 'player-hurt') {
+    playFilteredNoise(ctx, master, now, 0.14, 'bandpass', 420, 160, 0.44, 1.2);
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(150, now);
+    osc.frequency.exponentialRampToValueAtTime(55, now + 0.14);
+    g.gain.setValueAtTime(0.36, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    osc.connect(g).connect(master);
+    osc.start(now);
+    osc.stop(now + 0.17);
+  } else if (kind === 'player-death') {
+    playFilteredNoise(ctx, master, now, 0.6, 'lowpass', 520, 80, 0.48, 0.9);
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(220, now);
+    osc.frequency.exponentialRampToValueAtTime(32, now + 0.72);
+    g.gain.setValueAtTime(0.42, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.76);
+    osc.connect(g).connect(master);
+    osc.start(now);
+    osc.stop(now + 0.78);
+  } else if (kind === 'alien-screech') {
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(640, now);
+    osc.frequency.exponentialRampToValueAtTime(1240, now + 0.08);
+    osc.frequency.exponentialRampToValueAtTime(340, now + 0.28);
+    g.gain.setValueAtTime(0.22, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+    osc.connect(g).connect(master);
+    osc.start(now);
+    osc.stop(now + 0.32);
   } else if (kind === 'ui-click') {
     const osc = ctx.createOscillator();
     const g = ctx.createGain();

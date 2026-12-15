@@ -12,6 +12,10 @@ export type ViewmodelArchetype =
   | 'scatter-shot'
   | 'flamethrower'
   | 'sticky-c4'
+  | 'sniper-rifle'
+  | 'rotary-minigun'
+  | 'grenade-launcher'
+  | 'orbital-strike'
   | 'bounce-cannon'
   | 'grapple-hook'
   | 'force-shove'
@@ -211,6 +215,46 @@ const PROFILES: Record<AnyActiveWeaponId, ViewmodelRecoilProfile> = {
     flashDuration: 0.15,
     spinBoost: 6,
     idleSpin: 0.7,
+  },
+  'sniper-rifle': {
+    archetype: 'sniper-rifle',
+    accentHex: '#38BDF8',
+    kickZ: 0.16,
+    kickPitch: 0.24,
+    kickRoll: -0.05,
+    flashDuration: 0.1,
+    spinBoost: 2,
+    idleSpin: 0.2,
+  },
+  'rotary-minigun': {
+    archetype: 'rotary-minigun',
+    accentHex: '#F59E0B',
+    kickZ: 0.04,
+    kickPitch: 0.045,
+    kickRoll: 0.025,
+    flashDuration: 0.055,
+    spinBoost: 34,
+    idleSpin: 1.5,
+  },
+  'grenade-launcher': {
+    archetype: 'grenade-launcher',
+    accentHex: '#10B981',
+    kickZ: 0.125,
+    kickPitch: 0.18,
+    kickRoll: -0.04,
+    flashDuration: 0.11,
+    spinBoost: 14,
+    idleSpin: 0.4,
+  },
+  'orbital-strike': {
+    archetype: 'orbital-strike',
+    accentHex: '#EC4899',
+    kickZ: 0.025,
+    kickPitch: 0.03,
+    kickRoll: 0.015,
+    flashDuration: 0.14,
+    spinBoost: 10,
+    idleSpin: 3.2,
   },
 
   'solar-lance': {

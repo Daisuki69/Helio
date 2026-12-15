@@ -21,6 +21,7 @@ import {
   Shield,
   Snowflake,
   Sun,
+  Target,
   Wind,
   Zap,
 } from 'lucide-react';
@@ -72,6 +73,8 @@ function renderCategoryIcon(id: string) {
       return <Shield className="w-3.5 h-3.5 shrink-0" />;
     case 'guns':
       return <Crosshair className="w-3.5 h-3.5 shrink-0" />;
+    case 'heavy':
+      return <Target className="w-3.5 h-3.5 shrink-0" />;
     case 'chaos':
       return <Flame className="w-3.5 h-3.5 shrink-0" />;
     default:
@@ -86,6 +89,14 @@ function renderWeaponIcon(id: string) {
       return <Zap className="w-3.5 h-3.5 shrink-0" />;
     case 'railgun':
       return <Crosshair className="w-3.5 h-3.5 shrink-0" />;
+    case 'sniper-rifle':
+      return <Target className="w-3.5 h-3.5 shrink-0" />;
+    case 'rotary-minigun':
+      return <Asterisk className="w-3.5 h-3.5 shrink-0" />;
+    case 'grenade-launcher':
+      return <Bomb className="w-3.5 h-3.5 shrink-0" />;
+    case 'orbital-strike':
+      return <Sun className="w-3.5 h-3.5 shrink-0" />;
     case 'death-beam':
       return <Sun className="w-3.5 h-3.5 shrink-0" />;
     case 'invasion-fleet':

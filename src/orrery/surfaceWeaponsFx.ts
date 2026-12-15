@@ -1,4 +1,9 @@
 import * as THREE from 'three';
+import {
+  stepBallisticRound,
+  type BallisticRound,
+  type PlanetBallisticEnv,
+} from './ballistics';
 import type { SurfaceCylinderCollider } from './collisions';
 import {
   createSurfaceFxPools,
@@ -30,6 +35,79 @@ const _discPos = new THREE.Vector3();
 const _discVel = new THREE.Vector3();
 const _dummy = new THREE.Object3D();
 const _instColor = new THREE.Color();
+const _bulletVelDir = new THREE.Vector3();
+const _bulletQuat = new THREE.Quaternion();
+
+function createSculptedBulletGeometry(): THREE.LatheGeometry {
+  const pts = [
+    new THREE.Vector2(0.0, -0.42),
+    new THREE.Vector2(0.055, -0.40),
+    new THREE.Vector2(0.058, -0.14),
+    new THREE.Vector2(0.050, -0.10),
+    new THREE.Vector2(0.058, -0.06),
+    new THREE.Vector2(0.058, 0.12),
+    new THREE.Vector2(0.044, 0.28),
+    new THREE.Vector2(0.022, 0.40),
+    new THREE.Vector2(0.0, 0.48),
+  ];
+  return new THREE.LatheGeometry(pts, 10);
+}
+
+function createBulletTextures(): { map: THREE.CanvasTexture; emissiveMap: THREE.CanvasTexture } {
+  const w = 64;
+  const h = 128;
+
+  const albedoCanvas = document.createElement('canvas');
+  albedoCanvas.width = w;
+  albedoCanvas.height = h;
+  const ctx = albedoCanvas.getContext('2d')!;
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0.0, '#ffe8b6');
+  grad.addColorStop(0.28, '#d97706');
+  grad.addColorStop(0.45, '#b45309');
+  grad.addColorStop(0.50, '#1e293b');
+  grad.addColorStop(0.55, '#eab308');
+  grad.addColorStop(0.84, '#ca8a04');
+  grad.addColorStop(1.0, '#fef08a');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.42)';
+  for (let x = 0; x < w; x += 6) {
+    ctx.fillRect(x, 60, 2, 10);
+  }
+  const map = new THREE.CanvasTexture(albedoCanvas);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = THREE.RepeatWrapping;
+
+  const emCanvas = document.createElement('canvas');
+  emCanvas.width = w;
+  emCanvas.height = h;
+  const eCtx = emCanvas.getContext('2d')!;
+  const eGrad = eCtx.createLinearGradient(0, 0, 0, h);
+  eGrad.addColorStop(0.0, '#444444');
+  eGrad.addColorStop(0.65, '#111111');
+  eGrad.addColorStop(0.85, '#cccccc');
+  eGrad.addColorStop(1.0, '#ffffff');
+  eCtx.fillStyle = eGrad;
+  eCtx.fillRect(0, 0, w, h);
+  const emissiveMap = new THREE.CanvasTexture(emCanvas);
+  emissiveMap.colorSpace = THREE.SRGBColorSpace;
+
+  return { map, emissiveMap };
+}
+
+interface ActiveOrbitalStrike {
+  x: number;
+  y: number;
+  z: number;
+  elapsed: number;
+  delay: number;
+  impacted: boolean;
+  beaconMesh: THREE.Mesh;
+  beaconMat: THREE.MeshBasicMaterial;
+  beamMesh: THREE.Mesh;
+  beamMat: THREE.MeshBasicMaterial;
+}
 
 export class SurfaceWeaponFx {
   private scene: THREE.Scene;
@@ -48,6 +126,15 @@ export class SurfaceWeaponFx {
   private debrisChunks: PooledSurfaceDebris[] = [];
   private flamePuffs: PooledFlamePuff[] = [];
   private c4Charges: PooledStickyC4[] = [];
+  private ballisticRounds: BallisticRound[] = [];
+  private orbitalStrikes: ActiveOrbitalStrike[] = [];
+
+  private bulletGeo: THREE.LatheGeometry;
+  private bulletTex: { map: THREE.CanvasTexture; emissiveMap: THREE.CanvasTexture };
+  private bulletMat: THREE.MeshStandardMaterial;
+  private bulletBatch: THREE.InstancedMesh;
+  private strikeBeaconGeo = new THREE.CylinderGeometry(0.06, 0.06, 180, 8, 1, true);
+  private strikeBeamGeo = new THREE.CylinderGeometry(2.4, 3.2, 220, 16, 1, true);
 
   private grapplePositions = new Float32Array(2 * 3);
   private grappleLine: THREE.Line;
@@ -88,6 +175,27 @@ export class SurfaceWeaponFx {
       this.pools.debrisBatch,
       this.pools.flamePuffBatch
     );
+
+    this.bulletGeo = createSculptedBulletGeometry();
+    this.bulletTex = createBulletTextures();
+    this.bulletMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: this.bulletTex.map,
+      emissiveMap: this.bulletTex.emissiveMap,
+      emissive: 0xffffff,
+      emissiveIntensity: 1.8,
+      metalness: 0.72,
+      roughness: 0.24,
+    });
+    this.bulletBatch = new THREE.InstancedMesh(this.bulletGeo, this.bulletMat, 160);
+    this.bulletBatch.count = 0;
+    this.bulletBatch.frustumCulled = false;
+    const initBCol = new THREE.Color(0xffffff);
+    for (let i = 0; i < 160; i++) this.bulletBatch.setColorAt(i, initBCol);
+    if (this.bulletBatch.instanceColor) this.bulletBatch.instanceColor.needsUpdate = true;
+    this.scene.add(this.bulletBatch);
+    this.strikeBeaconGeo.translate(0, 90, 0);
+    this.strikeBeamGeo.translate(0, 110, 0);
 
     const grappleGeo = new THREE.BufferGeometry();
     grappleGeo.setAttribute('position', new THREE.BufferAttribute(this.grapplePositions, 3));
@@ -464,6 +572,171 @@ export class SurfaceWeaponFx {
     this.flamePuffs.push(f);
   }
 
+  public spawnBallisticRound(round: BallisticRound): void {
+    if (this.ballisticRounds.length >= 160) {
+      this.ballisticRounds.shift();
+    }
+    this.ballisticRounds.push(round);
+  }
+
+  public spawnOrbitalStrikeBeacon(x: number, y: number, z: number): void {
+    const beaconMat = new THREE.MeshBasicMaterial({
+      color: 0xec4899,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const beaconMesh = new THREE.Mesh(this.strikeBeaconGeo, beaconMat);
+    beaconMesh.position.set(x, y, z);
+    this.scene.add(beaconMesh);
+
+    const beamMat = new THREE.MeshBasicMaterial({
+      color: 0xf9a8d4,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const beamMesh = new THREE.Mesh(this.strikeBeamGeo, beamMat);
+    beamMesh.position.set(x, y, z);
+    beamMesh.visible = false;
+    this.scene.add(beamMesh);
+
+    this.spawnRing(x, y + 0.08, z, 0xec4899, 0.8, 12.5, 1.75, 0.9);
+    this.orbitalStrikes.push({
+      x,
+      y,
+      z,
+      elapsed: 0,
+      delay: 1.75,
+      impacted: false,
+      beaconMesh,
+      beaconMat,
+      beamMesh,
+      beamMat,
+    });
+  }
+
+  public updateBallistics(
+    dt: number,
+    env: PlanetBallisticEnv,
+    groundHeightAt: (x: number, z: number) => number,
+    maxRadius: number,
+    onCheckRoundHit: (round: BallisticRound) => boolean,
+    onGrenadeDetonate: (x: number, y: number, z: number) => void,
+    onOrbitalImpact: (x: number, y: number, z: number) => void
+  ): void {
+    for (let i = this.ballisticRounds.length - 1; i >= 0; i--) {
+      const r = this.ballisticRounds[i];
+      const expired = stepBallisticRound(r, env, dt);
+      let remove = expired;
+
+      if (!remove && Math.hypot(r.x, r.z) > maxRadius * 1.25) {
+        remove = true;
+      }
+
+      if (!remove && onCheckRoundHit(r)) {
+        if (r.isGrenade) {
+          onGrenadeDetonate(r.x, r.y, r.z);
+          remove = true;
+        } else if (r.penetrationLeft > 0) {
+          r.penetrationLeft -= 1;
+          r.damage = Math.round(r.damage * 0.78);
+        } else {
+          remove = true;
+        }
+      }
+
+      if (!remove) {
+        const gy = groundHeightAt(r.x, r.z);
+        if (r.y <= gy + r.radius) {
+          r.y = gy + r.radius;
+          if (r.isGrenade && r.bouncesLeft > 0) {
+            r.bouncesLeft -= 1;
+            r.vy = Math.abs(r.vy) * 0.48;
+            r.vx *= 0.68;
+            r.vz *= 0.68;
+            this.spawnRing(r.x, gy + 0.06, r.z, 0x10b981, 0.25, 1.8, 0.22, 0.72);
+          } else if (r.isGrenade) {
+            onGrenadeDetonate(r.x, gy + 0.2, r.z);
+            remove = true;
+          } else {
+            this.spawnRing(r.x, gy + 0.05, r.z, r.colorHex, 0.16, 1.15, 0.2, 0.68);
+            remove = true;
+          }
+        }
+      }
+
+      if (remove) {
+        if (r.isGrenade && expired) {
+          onGrenadeDetonate(r.x, r.y, r.z);
+        }
+        this.ballisticRounds.splice(i, 1);
+      }
+    }
+
+    for (let i = 0; i < this.ballisticRounds.length; i++) {
+      const r = this.ballisticRounds[i];
+      const speed = Math.hypot(r.vx, r.vy, r.vz);
+      if (speed > 0.1) {
+        _bulletVelDir.set(r.vx / speed, r.vy / speed, r.vz / speed);
+      } else {
+        _bulletVelDir.set(0, 1, 0);
+      }
+      _bulletQuat.setFromUnitVectors(_up, _bulletVelDir);
+      _dummy.position.set(r.x, r.y, r.z);
+      _dummy.quaternion.copy(_bulletQuat);
+      if (r.isGrenade) {
+        _dummy.scale.set(2.4, 1.35, 2.4);
+      } else {
+        const stretch = Math.min(4.8, Math.max(1.25, speed * 0.022));
+        const girth = r.penetrationLeft > 0 ? 1.5 : 1.1;
+        _dummy.scale.set(girth, stretch, girth);
+      }
+      _dummy.updateMatrix();
+      this.bulletBatch.setMatrixAt(i, _dummy.matrix);
+      _instColor.setHex(r.colorHex);
+      this.bulletBatch.setColorAt(i, _instColor);
+    }
+    this.bulletBatch.count = this.ballisticRounds.length;
+    if (this.ballisticRounds.length > 0) {
+      this.bulletBatch.instanceMatrix.needsUpdate = true;
+      if (this.bulletBatch.instanceColor) this.bulletBatch.instanceColor.needsUpdate = true;
+    }
+
+    for (let i = this.orbitalStrikes.length - 1; i >= 0; i--) {
+      const st = this.orbitalStrikes[i];
+      st.elapsed += dt;
+      if (!st.impacted) {
+        const pulse = 0.5 + 0.5 * Math.sin(st.elapsed * 22);
+        st.beaconMat.opacity = 0.45 + pulse * 0.5;
+        st.beaconMesh.scale.set(1 + pulse * 0.6, 1, 1 + pulse * 0.6);
+        if (st.elapsed >= st.delay) {
+          st.impacted = true;
+          st.beaconMesh.visible = false;
+          st.beamMesh.visible = true;
+          st.beamMat.opacity = 0.96;
+          onOrbitalImpact(st.x, st.y, st.z);
+        }
+      } else {
+        const post = st.elapsed - st.delay;
+        const t = Math.min(1, post / 0.85);
+        st.beamMat.opacity = (1 - t) * 0.96;
+        const s = 1 + t * 1.4;
+        st.beamMesh.scale.set(s, 1, s);
+        if (t >= 1) {
+          this.scene.remove(st.beaconMesh, st.beamMesh);
+          st.beaconMat.dispose();
+          st.beamMat.dispose();
+          this.orbitalStrikes.splice(i, 1);
+        }
+      }
+    }
+  }
+
   public plantStickyC4(
     pos: THREE.Vector3,
     attachedNpcIdx = -1
@@ -552,6 +825,15 @@ export class SurfaceWeaponFx {
     this.pools.flamePuffBatch.count = 0;
     for (let i = 0; i < this.c4Charges.length; i++) this.pools.c4Charges.release(this.c4Charges[i]);
     this.c4Charges.length = 0;
+    this.ballisticRounds.length = 0;
+    this.bulletBatch.count = 0;
+    for (let i = 0; i < this.orbitalStrikes.length; i++) {
+      const st = this.orbitalStrikes[i];
+      this.scene.remove(st.beaconMesh, st.beamMesh);
+      st.beaconMat.dispose();
+      st.beamMat.dispose();
+    }
+    this.orbitalStrikes.length = 0;
     this.setGrappleTether(false);
   }
 
@@ -953,6 +1235,15 @@ export class SurfaceWeaponFx {
     this.grappleAnchorMat.dispose();
 
     this.pools.dispose();
+
+    this.scene.remove(this.bulletBatch);
+    this.bulletBatch.dispose();
+    this.bulletGeo.dispose();
+    this.bulletMat.dispose();
+    this.bulletTex.map.dispose();
+    this.bulletTex.emissiveMap.dispose();
+    this.strikeBeaconGeo.dispose();
+    this.strikeBeamGeo.dispose();
 
     this.boltGeo.dispose();
     this.ringGeo.dispose();

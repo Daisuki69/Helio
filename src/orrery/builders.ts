@@ -37,7 +37,11 @@ import {
   type BeltDestructionState,
   type RingDamageMask,
 } from './spaceDestruction';
-import { VaginaOrbitSimulator, type VaginaMoonPose } from './vaginaOrbit';
+import {
+  VAGINA_MOON_CLEARANCE_PROFILE,
+  VaginaOrbitSimulator,
+  type VaginaMoonPose,
+} from './vaginaOrbit';
 
 export interface VaginaMoonParts {
   leftOuter: THREE.Object3D;
@@ -1030,6 +1034,7 @@ function buildPlanetAssembly(
           quaternion: new THREE.Quaternion(),
           stretchAmount: 0,
           thrustPulse: 0,
+          engulfmentFactor: 0,
           isClimaxWindow: false,
         };
         orbitSim.evaluateAt(0, initPose);
@@ -1566,9 +1571,6 @@ export function buildBackgroundStarfield(isSoftwareGl = false): {
   };
 }
 
-/**
- * Shared sculpted Vagina Moon assembly used both in orbital view and planet-surface sky view.
- */
 export function buildVaginaMoonAssembly(
   r: number,
   maxAnisotropy: number,
@@ -1662,77 +1664,102 @@ export function buildVaginaMoonAssembly(
       });
   disposables.push(outerShellMat, innerFoldMat, cavityMat);
 
-  const sleeveProfile = [
-    new THREE.Vector2(0.0, -r * 1.48),
-    new THREE.Vector2(r * 0.56, -r * 1.45),
-    new THREE.Vector2(r * 0.84, -r * 1.18),
-    new THREE.Vector2(r * 0.94, -r * 0.65),
-    new THREE.Vector2(r * 0.91, -r * 0.12),
-    new THREE.Vector2(r * 0.95, r * 0.45),
-    new THREE.Vector2(r * 1.01, r * 0.98),
-    new THREE.Vector2(r * 1.09, r * 1.24),
-    new THREE.Vector2(r * 0.92, r * 1.28),
-  ];
-  const sleeveGeo = new THREE.LatheGeometry(sleeveProfile, 34);
-  sleeveGeo.rotateX(Math.PI / 2);
-  const sleeveMesh = new THREE.Mesh(sleeveGeo, outerShellMat);
-  sleeveMesh.castShadow = fog && !isSoftwareGl;
-  sleeveMesh.receiveShadow = fog && !isSoftwareGl;
+  const outerR = r * VAGINA_MOON_CLEARANCE_PROFILE.outerShellRadiusRatio;
+  const openR = r * VAGINA_MOON_CLEARANCE_PROFILE.openingInnerRadiusRatio;
+  const cavityDepth = r * VAGINA_MOON_CLEARANCE_PROFILE.cavityDepthRatio;
+  const bodyGeo = new THREE.SphereGeometry(outerR, 48, 36);
+  const posAttr = bodyGeo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < posAttr.count; i++) {
+    let vx = posAttr.getX(i);
+    let vy = posAttr.getY(i);
+    let vz = posAttr.getZ(i);
 
-  const innerLinerProfile = [
-    new THREE.Vector2(r * 0.92, r * 1.28),
-    new THREE.Vector2(r * 0.82, r * 1.16),
-    new THREE.Vector2(r * 0.81, r * 0.42),
-    new THREE.Vector2(r * 0.8, -r * 0.58),
-    new THREE.Vector2(r * 0.58, -r * 1.05),
-    new THREE.Vector2(0.0, -r * 1.14),
+    const nx = vx / outerR;
+    const ny = vy / outerR;
+    const nz = vz / outerR;
+
+    vx *= 1.02;
+    vy *= 1.12;
+    vz *= 1.16;
+
+    const frontMask = THREE.MathUtils.smoothstep(nz, 0.08, 0.92);
+    if (frontMask > 0) {
+      const radRatio = Math.hypot(nx / 0.78, ny / 0.86);
+      const insideOpening = 1 - THREE.MathUtils.smoothstep(radRatio, 0.72, 1.04);
+      const targetCavityZ = -cavityDepth * (0.92 + 0.08 * (1 - Math.min(1, radRatio)));
+      vz = THREE.MathUtils.lerp(vz, targetCavityZ, insideOpening * frontMask);
+
+      const lipRidge =
+        Math.exp(-Math.pow((radRatio - 0.98) / 0.22, 2)) *
+        Math.exp(-Math.pow(ny / 0.95, 2));
+      vz += lipRidge * r * 0.22 * frontMask;
+      vx += Math.sign(nx) * lipRidge * r * 0.08 * frontMask;
+    }
+
+    const backMask = THREE.MathUtils.smoothstep(-nz, 0.05, 0.92);
+    vz -= backMask * r * 0.24;
+    const organicWave = Math.sin(nx * 4.8 + ny * 3.1) * 0.02 * r;
+    vx += organicWave * (1 - frontMask);
+    vy += Math.cos(ny * 4.2 - nz * 2.6) * 0.018 * r * (1 - frontMask);
+
+    posAttr.setXYZ(i, vx, vy, vz);
+  }
+  bodyGeo.computeVertexNormals();
+  const bodyMesh = new THREE.Mesh(bodyGeo, outerShellMat);
+  bodyMesh.castShadow = fog && !isSoftwareGl;
+  bodyMesh.receiveShadow = fog && !isSoftwareGl;
+
+  const innerCanalProfile = [
+    new THREE.Vector2(openR, r * 0.94),
+    new THREE.Vector2(openR * 0.96, r * 0.42),
+    new THREE.Vector2(openR * 0.92, -r * 0.35),
+    new THREE.Vector2(openR * 0.84, -cavityDepth * 0.86),
+    new THREE.Vector2(0.0, -cavityDepth),
   ];
-  const innerLinerGeo = new THREE.LatheGeometry(innerLinerProfile, 30);
+  const innerLinerGeo = new THREE.LatheGeometry(innerCanalProfile, 34);
   innerLinerGeo.rotateX(Math.PI / 2);
+  innerLinerGeo.scale(1.0, 1.08, 1.0);
   const innerLinerMesh = new THREE.Mesh(innerLinerGeo, cavityMat);
 
-  const gripGeo = new THREE.TorusGeometry(r * 0.93, r * 0.036, 10, 32);
-  for (const zOff of [-r * 0.62, -r * 0.08, r * 0.44]) {
-    const grip = new THREE.Mesh(gripGeo, outerShellMat);
-    grip.position.z = zOff;
-    group.add(grip);
-  }
+  const rimGeo = new THREE.TorusGeometry(openR * 1.02, r * 0.072, 14, 34);
+  rimGeo.scale(1.0, 1.08, 0.72);
+  const rim = new THREE.Mesh(rimGeo, innerFoldMat);
+  rim.position.z = r * 0.9;
 
-  const rimGeo = new THREE.TorusGeometry(r * 0.95, r * 0.115, 14, 34);
-  const rim = new THREE.Mesh(rimGeo, outerShellMat);
-  rim.position.z = r * 1.22;
+  const outerX = r * VAGINA_MOON_CLEARANCE_PROFILE.outerFoldOffsetRatio;
+  const innerX = r * VAGINA_MOON_CLEARANCE_PROFILE.innerFoldOffsetRatio;
 
-  const outerFoldGeo = new THREE.SphereGeometry(r * 0.44, 20, 16);
+  const outerFoldGeo = new THREE.SphereGeometry(r * 0.48, 24, 18);
   const leftOuter = new THREE.Mesh(outerFoldGeo, outerShellMat);
-  leftOuter.position.set(-r * 0.44, 0, r * 1.2);
-  leftOuter.scale.set(0.52, 1.48, 0.56);
-  leftOuter.rotation.z = 0.09;
+  leftOuter.position.set(-outerX, 0, r * 0.94);
+  leftOuter.scale.set(0.52, 1.72, 0.56);
+  leftOuter.rotation.z = 0.06;
 
   const rightOuter = new THREE.Mesh(outerFoldGeo, outerShellMat);
-  rightOuter.position.set(r * 0.44, 0, r * 1.2);
-  rightOuter.scale.set(0.52, 1.48, 0.56);
-  rightOuter.rotation.z = -0.09;
+  rightOuter.position.set(outerX, 0, r * 0.94);
+  rightOuter.scale.set(0.52, 1.72, 0.56);
+  rightOuter.rotation.z = -0.06;
 
-  const innerFoldGeo = new THREE.SphereGeometry(r * 0.29, 18, 14);
+  const innerFoldGeo = new THREE.SphereGeometry(r * 0.3, 20, 16);
   const leftInner = new THREE.Mesh(innerFoldGeo, innerFoldMat);
-  leftInner.position.set(-r * 0.3, -r * 0.02, r * 1.28);
-  leftInner.scale.set(0.35, 1.34, 0.48);
+  leftInner.position.set(-innerX, -r * 0.02, r * 1.0);
+  leftInner.scale.set(0.36, 1.56, 0.46);
 
   const rightInner = new THREE.Mesh(innerFoldGeo, innerFoldMat);
-  rightInner.position.set(r * 0.3, -r * 0.02, r * 1.28);
-  rightInner.scale.set(0.35, 1.34, 0.48);
+  rightInner.position.set(innerX, -r * 0.02, r * 1.0);
+  rightInner.scale.set(0.36, 1.56, 0.46);
 
-  const hoodGeo = new THREE.SphereGeometry(r * 0.23, 16, 12);
+  const hoodGeo = new THREE.SphereGeometry(r * 0.25, 18, 14);
   const hood = new THREE.Mesh(hoodGeo, outerShellMat);
-  hood.position.set(0, r * 0.72, r * 1.24);
-  hood.scale.set(1.04, 0.72, 0.76);
+  hood.position.set(0, r * 0.92, r * 0.96);
+  hood.scale.set(1.08, 0.72, 0.72);
 
-  const pearlGeo = new THREE.SphereGeometry(r * 0.108, 16, 12);
+  const pearlGeo = new THREE.SphereGeometry(r * 0.115, 16, 12);
   const pearl = new THREE.Mesh(pearlGeo, innerFoldMat);
-  pearl.position.set(0, r * 0.62, r * 1.34);
+  pearl.position.set(0, r * 0.8, r * 1.06);
 
   group.add(
-    sleeveMesh,
+    bodyMesh,
     innerLinerMesh,
     rim,
     leftOuter,
@@ -1743,9 +1770,8 @@ export function buildVaginaMoonAssembly(
     pearl
   );
   disposables.push(
-    sleeveGeo,
+    bodyGeo,
     innerLinerGeo,
-    gripGeo,
     rimGeo,
     outerFoldGeo,
     innerFoldGeo,

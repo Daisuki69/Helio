@@ -1,6 +1,8 @@
 node_modules/
 build/
 dist/
+public/models/
+public/draco/
 coverage/
 .DS_Store
 *.log

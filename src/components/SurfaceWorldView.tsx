@@ -1,12 +1,38 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Bomb, Building2, Crosshair, Flame, Rocket, Skull, User, Volume2, VolumeX, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
+import {
+  Bomb,
+  Building2,
+  Crosshair,
+  FastForward,
+  Flame,
+  Heart,
+  Moon,
+  Pause,
+  Play,
+  Rewind,
+  Rocket,
+  Skull,
+  Sun,
+  Sunrise,
+  Target,
+  User,
+  Volume2,
+  VolumeX,
+  Wind,
+  X,
+} from 'lucide-react';
 import type { PlanetData, StarData } from '../data/systems';
+import type { OrreryOptions } from '../orrery/OrreryEngine';
 import { playWeaponSfx } from '../orrery/sfx';
+import { formatTimeScale, sliderToSpeed, speedToSlider } from '../orrery/shared';
 import type { SurfaceArrivalState } from '../orrery/step4Mechanics';
 import {
   SurfaceWorldEngine,
+  type SniperScopeHudState,
   type SurfaceColonyStats,
   type SurfacePersonInfo,
+  type SurfacePlayerHudState,
+  type SurfaceTimeHudState,
 } from '../orrery/SurfaceWorldEngine';
 import {
   getSurfaceWeapon,
@@ -15,6 +41,7 @@ import {
   type SurfaceWeaponCategoryId,
   type SurfaceWeaponId,
 } from '../orrery/weaponsAndRagdoll';
+import type { SurfaceOrbitalBridge } from './OrreryViewport';
 import { ThumbMovePad } from './ThumbMovePad';
 import { MobileFireButton, WeaponSidebar } from './WeaponSidebar';
 
@@ -22,9 +49,12 @@ interface SurfaceWorldViewProps {
   planet: PlanetData;
   star: StarData;
   arrival?: SurfaceArrivalState | null;
+  options: OrreryOptions;
+  orbitalBridgeRef?: MutableRefObject<SurfaceOrbitalBridge | null>;
   isMobile: boolean;
   isPadCollapsed: boolean;
   isAudioMuted: boolean;
+  onUpdateOptions: (partial: Partial<OrreryOptions>) => void;
   onToggleAudioMute: () => void;
   onTogglePadCollapse: () => void;
   onLaunchToOrbit: () => void;
@@ -35,9 +65,12 @@ export function SurfaceWorldView({
   planet,
   star,
   arrival,
+  options,
+  orbitalBridgeRef,
   isMobile,
   isPadCollapsed,
   isAudioMuted,
+  onUpdateOptions,
   onToggleAudioMute,
   onTogglePadCollapse,
   onLaunchToOrbit,
@@ -54,23 +87,53 @@ export function SurfaceWorldView({
   const [repulsorCharge, setRepulsorCharge] = useState(0);
   const [jetpackFuel, setJetpackFuel] = useState(1);
   const [jetpackActive, setJetpackActive] = useState(false);
+  const [playerSurvival, setPlayerSurvival] = useState<SurfacePlayerHudState>({
+    hp: 100,
+    maxHp: 100,
+    alive: true,
+    respawnTimer: 0,
+    hitFlash: 0,
+    deathCause: '',
+  });
+  const [sniperScope, setSniperScope] = useState<SniperScopeHudState>({
+    active: false,
+    zoomLevel: 4,
+    rangeMeters: 0,
+    gravityG: planet.surfaceGravityG,
+    windSpeed: 0,
+    windDeg: 0,
+    dropMeters: 0,
+    driftMeters: 0,
+  });
   const [colonyStats, setColonyStats] = useState<SurfaceColonyStats>({
-    alive: 12,
-    total: 12,
-    intactStructures: 5,
-    totalStructures: 5,
+    alive: 24,
+    total: 24,
+    intactStructures: 12,
+    totalStructures: 12,
     plantedC4: 0,
   });
+  const [timeHud, setTimeHud] = useState<SurfaceTimeHudState>({
+    localClock: '14:10',
+    phaseLabel: 'Day',
+    dayFactor: 1,
+    planetDestroyed: false,
+    planetDestroyedCause: '',
+  });
   const hitTimerRef = useRef<number | null>(null);
+  const planetDestroyReturnRef = useRef<number | null>(null);
 
   const planetRef = useRef(planet);
   const starRef = useRef(star);
   const arrivalRef = useRef(arrival);
+  const optionsRef = useRef(options);
   const onSurfaceReadyRef = useRef(onSurfaceReady);
+  const onLaunchToOrbitRef = useRef(onLaunchToOrbit);
   planetRef.current = planet;
   starRef.current = star;
   arrivalRef.current = arrival;
+  optionsRef.current = options;
   onSurfaceReadyRef.current = onSurfaceReady;
+  onLaunchToOrbitRef.current = onLaunchToOrbit;
 
   const handleSelectWeapon = useCallback((id: string | null) => {
     const next = (id ?? 'none') as SurfaceWeaponId;
@@ -131,8 +194,25 @@ export function SurfaceWorldView({
           setJetpackFuel(fuel);
           setJetpackActive(active);
         },
+        onPlayerSurvivalChange: (state) => setPlayerSurvival(state),
+        onSniperScopeChange: (scope) => setSniperScope(scope),
+        onTimeHudChange: (tState) => setTimeHud(tState),
+        onPlanetDestroyed: () => {
+          if (planetDestroyReturnRef.current !== null) {
+            window.clearTimeout(planetDestroyReturnRef.current);
+          }
+          planetDestroyReturnRef.current = window.setTimeout(() => {
+            planetDestroyReturnRef.current = null;
+            onLaunchToOrbitRef.current();
+          }, 3400);
+        },
       },
-      arrivalRef.current
+      arrivalRef.current,
+      {
+        isPlaying: optionsRef.current.isPlaying,
+        timeScaleDaysPerSec: optionsRef.current.timeScaleDaysPerSec,
+      },
+      orbitalBridgeRef?.current ?? null
     );
 
     engineRef.current = engine;
@@ -142,10 +222,18 @@ export function SurfaceWorldView({
         window.clearTimeout(hitTimerRef.current);
         hitTimerRef.current = null;
       }
+      if (planetDestroyReturnRef.current !== null) {
+        window.clearTimeout(planetDestroyReturnRef.current);
+        planetDestroyReturnRef.current = null;
+      }
       engineRef.current = null;
       engine.dispose();
     };
-  }, [handleSelectWeapon, planet.id, star.id]);
+  }, [handleSelectWeapon, orbitalBridgeRef, planet.id, star.id]);
+
+  useEffect(() => {
+    engineRef.current?.setTimeOptions(options.isPlaying, options.timeScaleDaysPerSec);
+  }, [options.isPlaying, options.timeScaleDaysPerSec]);
 
   const handleTogglePointerLock = useCallback(() => {
     engineRef.current?.togglePointerLock();
@@ -176,6 +264,14 @@ export function SurfaceWorldView({
     engineRef.current?.setJetpackHeld(held);
   }, []);
 
+  const handleToggleSniperScope = useCallback(() => {
+    engineRef.current?.toggleSniperScope();
+  }, []);
+
+  const handleAdjustSniperZoom = useCallback((delta: -1 | 1) => {
+    engineRef.current?.adjustSniperZoom(delta);
+  }, []);
+
   const categoryItems = useMemo(
     () =>
       SURFACE_WEAPON_CATEGORIES.map((c) => ({
@@ -198,21 +294,133 @@ export function SurfaceWorldView({
   );
 
   const activeSpec = getSurfaceWeapon(surfaceWeapon);
-  const showCenterCrosshair = isPointerLocked || (isMobile && Boolean(activeSpec));
+  const showCenterCrosshair =
+    !sniperScope.active && (isPointerLocked || (isMobile && Boolean(activeSpec)));
+  const hpPct = Math.max(0, Math.min(100, Math.round((playerSurvival.hp / Math.max(1, playerSurvival.maxHp)) * 100)));
 
   return (
     <div className="fixed inset-0 z-30 w-screen h-screen overflow-hidden bg-[#05070C]">
-      {/* Dedicated isolated WebGL canvas container */}
       <div
         ref={canvasMountRef}
         className={`w-full h-full ${
-          isPointerLocked
+          isPointerLocked || sniperScope.active
             ? 'cursor-none'
             : surfaceWeapon === 'none'
               ? 'cursor-grab active:cursor-grabbing'
               : 'cursor-crosshair'
         }`}
       />
+
+      {sniperScope.active && playerSurvival.alive && (
+        <div
+          aria-label="Sniper tactical scope"
+          className="fixed inset-0 z-30 pointer-events-none flex items-center justify-center"
+          style={{
+            background:
+              'radial-gradient(circle at center, rgba(14,165,233,0.04) 0%, rgba(14,165,233,0.08) 32%, rgba(2,6,23,0.97) 36%, rgba(2,6,23,0.995) 100%)',
+          }}
+        >
+          <div className="relative w-[min(74vh,74vw)] h-[min(74vh,74vw)] rounded-full border-2 border-cyan-400/55 shadow-[inset_0_0_48px_rgba(0,0,0,0.9)]">
+            <span className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-px bg-cyan-300/65" />
+            <span className="absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-px bg-cyan-300/65" />
+            <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full bg-rose-500 shadow-[0_0_8px_#f43f5e]" />
+            {[1, 2, 3, 4].map((tick) => (
+              <span
+                key={`v-${tick}`}
+                className="absolute left-1/2 -translate-x-1/2 h-px bg-cyan-200/80"
+                style={{
+                  top: `${50 + tick * 6.5}%`,
+                  width: `${18 - tick * 2}px`,
+                }}
+              />
+            ))}
+            {[-2, -1, 1, 2].map((tick) => (
+              <span
+                key={`h-${tick}`}
+                className="absolute top-1/2 -translate-y-1/2 w-px h-2.5 bg-cyan-200/75"
+                style={{ left: `${50 + tick * 8}%` }}
+              />
+            ))}
+
+            <div className="absolute left-4 top-6 sm:left-8 sm:top-10 px-2.5 py-1.5 rounded bg-slate-950/85 border border-cyan-500/40 font-mono text-[10px] sm:text-xs text-cyan-200 space-y-0.5">
+              <div className="text-amber-300 font-semibold">
+                ZOOM {sniperScope.zoomLevel.toFixed(1)}×
+              </div>
+              <div>RNG {sniperScope.rangeMeters}m</div>
+              <div>GRAV {sniperScope.gravityG.toFixed(2)}G</div>
+            </div>
+
+            <div className="absolute right-4 top-6 sm:right-8 sm:top-10 px-2.5 py-1.5 rounded bg-slate-950/85 border border-cyan-500/40 font-mono text-[10px] sm:text-xs text-cyan-200 flex items-center gap-1.5">
+              <Wind className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+              <span>{sniperScope.windSpeed.toFixed(1)} m/s</span>
+              <span
+                aria-hidden="true"
+                className="inline-block text-amber-300 font-bold"
+                style={{ transform: `rotate(${sniperScope.windDeg}deg)` }}
+              >
+                ↑
+              </span>
+            </div>
+
+            <div className="absolute bottom-6 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-slate-950/85 border border-cyan-500/40 font-mono text-[10px] sm:text-[11px] text-cyan-100 whitespace-nowrap">
+              DROP -{sniperScope.dropMeters.toFixed(2)}m · DRIFT{' '}
+              {sniperScope.driftMeters >= 0 ? '+' : ''}
+              {sniperScope.driftMeters.toFixed(2)}m {!isMobile ? '· SCROLL ZOOM' : ''}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {playerSurvival.hitFlash > 0.01 && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-30 pointer-events-none"
+          style={{
+            opacity: Math.min(0.85, playerSurvival.hitFlash * 0.78),
+            background:
+              'radial-gradient(circle at center, transparent 42%, rgba(220,38,38,0.85) 100%)',
+          }}
+        />
+      )}
+
+      {!playerSurvival.alive && (
+        <div
+          role="alert"
+          className={`fixed inset-0 z-40 flex items-center justify-center bg-red-950/50 backdrop-blur-[2px] ${
+            timeHud.planetDestroyed ? 'pointer-events-auto' : 'pointer-events-none'
+          }`}
+        >
+          <div className="px-6 py-4 rounded-xl bg-[#090d16]/95 border border-red-500/75 text-center shadow-2xl max-w-sm">
+            <div className="flex items-center justify-center gap-2 text-red-400 font-display text-lg font-bold tracking-wider uppercase">
+              <Skull className="w-5 h-5" />
+              <span>{timeHud.planetDestroyed ? 'Planet Destroyed' : 'Killed In Action'}</span>
+            </div>
+            <p className="mt-1.5 text-xs sm:text-sm text-slate-200 font-medium">
+              {timeHud.planetDestroyed
+                ? timeHud.planetDestroyedCause || 'Planet Shattered From Orbit'
+                : playerSurvival.deathCause || 'Fatal Impact'}
+            </p>
+            {timeHud.planetDestroyed ? (
+              <div className="mt-3 flex flex-col items-center gap-2">
+                <p className="font-mono text-[11px] text-amber-300">
+                  Returning to orbital debris field...
+                </p>
+                <button
+                  type="button"
+                  onClick={onLaunchToOrbit}
+                  className="px-3.5 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold"
+                >
+                  Return to Orbit Now
+                </button>
+              </div>
+            ) : (
+              <p className="mt-2 font-mono text-xs text-amber-300">
+                Respawning in {Math.max(0, playerSurvival.respawnTimer).toFixed(1)}s...
+              </p>
+            )}
+          </div>
+        </div>
+      )}
 
       {showCenterCrosshair && (
         <div
@@ -302,6 +510,81 @@ export function SurfaceWorldView({
           </div>
         </div>
 
+        <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-slate-900/90 border border-slate-800 shrink-0">
+          <button
+            type="button"
+            onClick={() => onUpdateOptions({ isPlaying: !options.isPlaying })}
+            title={options.isPlaying ? 'Pause Day/Night & Orbits (T)' : 'Resume Day/Night & Orbits (T)'}
+            aria-label={options.isPlaying ? 'Pause time' : 'Play time'}
+            className="flex items-center justify-center p-1 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 transition-colors"
+          >
+            {options.isPlaying ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onUpdateOptions({
+                timeScaleDaysPerSec: -options.timeScaleDaysPerSec,
+              })
+            }
+            title="Reverse time direction"
+            aria-label="Reverse time direction"
+            className={`p-1 rounded border transition-colors ${
+              options.timeScaleDaysPerSec < 0
+                ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                : 'text-slate-400 hover:text-white bg-slate-950 border-slate-800'
+            }`}
+          >
+            <Rewind className="w-3 h-3" />
+          </button>
+          {!isMobile && (
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={0.5}
+              value={speedToSlider(Math.abs(options.timeScaleDaysPerSec))}
+              aria-label="Surface time speed"
+              onChange={(e) => {
+                const dir = options.timeScaleDaysPerSec < 0 ? -1 : 1;
+                onUpdateOptions({
+                  timeScaleDaysPerSec: sliderToSpeed(Number(e.target.value)) * dir,
+                });
+              }}
+              className="orrery-slider w-16 sm:w-20"
+            />
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              const dir = options.timeScaleDaysPerSec < 0 ? -1 : 1;
+              const abs = Math.abs(options.timeScaleDaysPerSec);
+              const next = abs < 12 ? 12 : abs < 60 ? 60 : abs < 240 ? 240 : 4;
+              onUpdateOptions({ isPlaying: true, timeScaleDaysPerSec: next * dir });
+            }}
+            title="Fast-forward time speed (])"
+            aria-label="Fast-forward time"
+            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-slate-700/80 bg-slate-800/80 hover:bg-slate-700 text-[10px] font-mono text-amber-300 whitespace-nowrap"
+          >
+            <FastForward className="w-3 h-3 shrink-0" />
+            <span>{formatTimeScale(options.timeScaleDaysPerSec)}</span>
+          </button>
+          <span
+            title={`Local solar phase: ${timeHud.phaseLabel}`}
+            className="hidden sm:flex items-center gap-1 pl-1 border-l border-slate-800 text-[10px] font-mono text-slate-200 whitespace-nowrap"
+          >
+            {timeHud.phaseLabel === 'Night' ? (
+              <Moon className="w-3 h-3 text-indigo-300 shrink-0" />
+            ) : timeHud.phaseLabel === 'Sunset' || timeHud.phaseLabel === 'Dawn' ? (
+              <Sunrise className="w-3 h-3 text-amber-400 shrink-0" />
+            ) : (
+              <Sun className="w-3 h-3 text-yellow-300 shrink-0" />
+            )}
+            <span>{timeHud.localClock}</span>
+            <span className="text-slate-400">{timeHud.phaseLabel}</span>
+          </span>
+        </div>
+
         <div className="flex items-center gap-2 shrink-0">
           {!isMobile && (
             <button
@@ -383,6 +666,38 @@ export function SurfaceWorldView({
           )}
         </div>
       )}
+
+      <div
+        aria-label="Player health"
+        className={`fixed z-30 pointer-events-none flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#090d16]/88 border text-[11px] ${
+          hpPct <= 30 ? 'border-red-500/75' : 'border-slate-700/80'
+        } ${isMobile ? 'top-[52px] right-2' : 'bottom-14 left-4'}`}
+      >
+        <Heart
+          className={`w-3.5 h-3.5 shrink-0 ${
+            hpPct <= 30
+              ? 'text-red-500 animate-pulse'
+              : hpPct <= 60
+                ? 'text-amber-400'
+                : 'text-emerald-400'
+          }`}
+        />
+        <div className="w-20 h-1.5 rounded-full bg-slate-800 overflow-hidden">
+          <div
+            className={`h-full transition-[width] duration-100 ${
+              hpPct <= 30
+                ? 'bg-red-500'
+                : hpPct <= 60
+                  ? 'bg-amber-400'
+                  : 'bg-emerald-400'
+            }`}
+            style={{ width: `${hpPct}%` }}
+          />
+        </div>
+        <span className="font-mono text-[10px] text-slate-200 whitespace-nowrap">
+          {playerSurvival.hp} HP
+        </span>
+      </div>
 
       {!isMobile && (
         <div
@@ -485,6 +800,48 @@ export function SurfaceWorldView({
               <Bomb className="w-4 h-4 shrink-0" />
               <span>Detonate ({colonyStats.plantedC4})</span>
             </button>
+          )}
+          {surfaceWeapon === 'sniper-rifle' && (
+            <div
+              className={`fixed right-3 z-40 pointer-events-auto flex items-center gap-1.5 ${
+                isPadCollapsed ? 'bottom-[80px]' : 'bottom-[152px]'
+              }`}
+            >
+              {sniperScope.active && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleAdjustSniperZoom(-1)}
+                    aria-label="Zoom out sniper scope"
+                    className="w-9 h-9 rounded-full bg-[#090d16]/90 border-2 border-cyan-400/70 text-cyan-200 font-bold text-sm shadow-lg"
+                  >
+                    −
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAdjustSniperZoom(1)}
+                    aria-label="Zoom in sniper scope"
+                    className="w-9 h-9 rounded-full bg-[#090d16]/90 border-2 border-cyan-400/70 text-cyan-200 font-bold text-sm shadow-lg"
+                  >
+                    +
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={handleToggleSniperScope}
+                aria-label={sniperScope.active ? 'Exit sniper scope' : 'Open sniper scope'}
+                aria-pressed={sniperScope.active}
+                className={`flex items-center gap-1.5 px-3 py-2 rounded-full border-2 text-xs font-semibold shadow-lg ${
+                  sniperScope.active
+                    ? 'bg-cyan-500/90 border-cyan-200 text-slate-950'
+                    : 'bg-[#090d16]/90 border-cyan-400/70 text-cyan-200'
+                }`}
+              >
+                <Target className="w-4 h-4 shrink-0" />
+                <span>{sniperScope.active ? `${sniperScope.zoomLevel}×` : 'Scope'}</span>
+              </button>
+            </div>
           )}
           {activeSpec && (
             <MobileFireButton

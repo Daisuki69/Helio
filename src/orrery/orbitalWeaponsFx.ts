@@ -257,6 +257,37 @@ export class OrbitalWeaponSystem {
     }
   }
 
+  public interceptProjectileNear(
+    px: number,
+    py: number,
+    pz: number,
+    maxRange: number,
+    outPos: THREE.Vector3
+  ): boolean {
+    const maxSq = maxRange * maxRange;
+    let bestIdx = -1;
+    let bestDistSq = maxSq;
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const pr = this.projectiles[i];
+      const dx = pr.pos.x - px;
+      const dy = pr.pos.y - py;
+      const dz = pr.pos.z - pz;
+      const dSq = dx * dx + dy * dy + dz * dz;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) return false;
+    const hit = this.projectiles[bestIdx];
+    outPos.copy(hit.pos);
+    this.spawnShockwaveAt(hit.pos, 18, '#38BDF8', 0.45);
+    this.spawnImpactEjecta(hit.pos, _up, 12, '#7DD3FC', '#F97316', 10, 1.35);
+    this.pools.projectiles[hit.weaponId].release(hit);
+    this.projectiles.splice(bestIdx, 1);
+    return true;
+  }
+
   public spawnCustomBeam = (
     origin: THREE.Vector3,
     endPoint: THREE.Vector3,
