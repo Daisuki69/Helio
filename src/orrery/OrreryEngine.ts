@@ -3970,8 +3970,8 @@ export class OrreryEngine {
           this.cameraVelocity.lerp(_moveInput.multiplyScalar(flySpeed), accel);
         }
       } else {
-        this.wasdHoldSec = Math.max(0, this.wasdHoldSec - dt * 3.8);
-        const drag = Math.exp(-7.5 * dt);
+        this.wasdHoldSec = Math.max(0, this.wasdHoldSec - dt * 10000);
+        const drag = Math.exp(-100000 * dt);
         this.cameraVelocity.multiplyScalar(drag);
         if (this.cameraVelocity.lengthSq() < 0.0004) {
           this.cameraVelocity.set(0, 0, 0);
